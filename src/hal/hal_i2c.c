@@ -4,7 +4,7 @@
  *
  * 上层通过 i2c_open/write_reg/read_regs 统一调用，
  * 底层由 STM32 HAL 库驱动。
- * I2C1: PB6(SCL) / PB7(SDA), 400kHz Fast-mode
+ * I2C1: PB6(SCL) / PB7(SDA), 100kHz Standard-mode
  */
 
 #include "hal/hal_i2c.h"
@@ -19,7 +19,7 @@ I2C_HandleTypeDef hi2c1;
 void hal_i2c1_init(void)
 {
     hi2c1.Instance              = I2C1;
-    hi2c1.Init.Timing           = 0x00C04E6E;  /* 400kHz Fast-mode, PCLK1=64MHz */
+    hi2c1.Init.Timing           = 0x013F013F;  /* 100kHz Standard-mode, PCLK1=64MHz */
     hi2c1.Init.OwnAddress1      = 0;
     hi2c1.Init.AddressingMode   = I2C_ADDRESSINGMODE_7BIT;
     hi2c1.Init.DualAddressMode  = I2C_DUALADDRESS_DISABLE;
