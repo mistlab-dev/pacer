@@ -56,6 +56,22 @@ void imu_get_gyro_bias(vec3_t *out)
     if (g_driver.get_bias) g_driver.get_bias(out);
 }
 
+int imu_calibrate_accel(int samples)
+{
+    if (!g_driver.calibrate_accel) return -1;
+    return g_driver.calibrate_accel(samples);
+}
+
+void imu_set_accel_bias(const vec3_t *bias)
+{
+    if (g_driver.set_accel_bias) g_driver.set_accel_bias(bias);
+}
+
+void imu_get_accel_bias(vec3_t *out)
+{
+    if (g_driver.get_accel_bias) g_driver.get_accel_bias(out);
+}
+
 int imu_self_test(void)
 {
     if (!g_driver.self_test) return -1;

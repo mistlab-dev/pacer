@@ -39,6 +39,13 @@ typedef struct {
 /* ---------- 生命周期 ---------- */
 
 int  filter_init(const filter_config_t *cfg);
+
+/**
+ * @brief 用第一帧加速度数据初始化姿态 (上电后调用一次)
+ * @param first_sample  第一帧 IMU 数据
+ */
+void filter_init_with_accel(const imu_sample_t *first_sample);
+
 void filter_reset(void);
 
 /* ---------- 更新 ---------- */

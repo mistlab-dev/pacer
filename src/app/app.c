@@ -47,6 +47,7 @@ static struct {
     imu_sample_t  imu_sample;
     attitude_t    attitude;
     bool          imu_ok;
+    bool          attitude_initialized;  /* 是否已从加速度计初始化姿态 */
 
     /* 控制 */
     attitude_ctrl_t  att_ctrl;
@@ -77,7 +78,7 @@ static void check_safety(void)
 #if CFG_UART_PLAIN_DEBUG
         uart_puts("SAFETY EMERGENCY\r\n");
 #else
-        printf("[SAFETY] tilt %.1f > %d → EMERGENCY\r\n",
+        log_printf("[SAFETY] tilt %.1f > %d → EMERGENCY\r\n",
                tilt, CFG_QUAD_MAX_TILT_EMERGENCY);
 #endif
         quad_mixer_stop(&g.mixer);
@@ -94,12 +95,11 @@ static void check_safety(void)
 #if CFG_UART_PLAIN_DEBUG
         uart_puts("SAFETY BATTERY CRITICAL\r\n");
 #else
-        printf("[SAFETY] battery %.1fV CRITICAL → auto-land\r\n",
+        log_printf("[SAFETY] battery %.1fV CRITICAL → auto-land\r\n",
                battery_get_voltage());
 #endif
-        g.landing = true;  /* 进入自动降落模式 */
+        g.landing = true;
     } else if (bat == BATTERY_WARNING) {
-        /* 低压警告: 快闪 LED */
         if (g.flying) led_set_state(LED_BLINK_FAST);
     }
 }
@@ -111,7 +111,7 @@ static void handle_lost_signal(void)
 #if CFG_UART_PLAIN_DEBUG
             uart_puts("SAFETY SIGNAL LOST\r\n");
 #else
-            printf("[SAFETY] signal lost → auto-land\r\n");
+            log_printf("[SAFETY] signal lost → auto-land\r\n");
 #endif
             g.landing = true;
         }
@@ -123,11 +123,9 @@ static void update_landing(float dt)
 {
     if (!g.landing) return;
 
-    /* 油门按速率下降 */
     g.land_throttle -= CFG_LANDING_DESCENT_RATE * dt;
     if (g.land_throttle < 0.0f) g.land_throttle = 0.0f;
 
-    /* 用降落油门驱动，保持水平 */
     attitude_set_input(&g.att_ctrl, g.land_throttle, 0.0f, 0.0f, 0.0f);
     const attitude_output_t *out =
         attitude_update(&g.att_ctrl, &g.attitude, &g.imu_sample, CFG_CONTROL_DT);
@@ -142,12 +140,11 @@ static void update_landing(float dt)
     motor_set(MOTOR_RL, motors.motor[QUAD_RL]);
     motor_set(MOTOR_RR, motors.motor[QUAD_RR]);
 
-    /* 触地: 油门低于阈值 → 停机 */
     if (g.land_throttle <= CFG_LANDING_THROTTLE_MIN) {
 #if CFG_UART_PLAIN_DEBUG
         uart_puts("APP LANDING COMPLETE\r\n");
 #else
-        printf("[APP] landing complete\r\n");
+        log_printf("[APP] landing complete\r\n");
 #endif
         quad_mixer_stop(&g.mixer);
         motor_stop_all();
@@ -183,6 +180,15 @@ static void ctrl_task(void *arg)
             continue;
         }
         g.imu_ok = true;
+
+        /* 1b. 第一帧: 用加速度计初始化姿态 (避免上电倾斜时姿态跳变) */
+        if (!g.attitude_initialized) {
+            filter_init_with_accel(&g.imu_sample);
+#if !CFG_UART_PLAIN_DEBUG
+            log_printf("[CTRL] attitude initialized from accel\r\n");
+#endif
+            g.attitude_initialized = true;
+        }
 
         /* 2. 姿态估计 */
         g.attitude = filter_update(&g.imu_sample, CFG_CONTROL_DT);
@@ -274,11 +280,7 @@ static void rx_task(void *arg)
             if (emg_clear_start == 0) {
                 emg_clear_start = HAL_GetTick();
             } else if (HAL_GetTick() - emg_clear_start > 2000) {
-#if CFG_UART_PLAIN_DEBUG
-                uart_puts("APP EMERGENCY CLEARED\r\n");
-#else
-                printf("[APP] emergency cleared\r\n");
-#endif
+                log_printf("[APP] emergency cleared\r\n");
                 g.emergency = false;
                 g.armed = false;
                 emg_clear_start = 0;
@@ -298,40 +300,23 @@ static void rx_task(void *arg)
             battery_status_t bat = battery_get_status();
             if (bat == BATTERY_CRITICAL) {
                 arm_start = 0;
-#if CFG_UART_PLAIN_DEBUG
-                uart_puts("APP CANNOT ARM BATTERY\r\n");
-#else
-                printf("[APP] cannot arm: battery critical\r\n");
-#endif
+                log_printf("[APP] cannot arm: battery critical\r\n");
             } else {
                 if (arm_start == 0) {
                     arm_start = HAL_GetTick();
                 } else if (HAL_GetTick() - arm_start > (uint32_t)(CFG_ARM_STICK_TIMEOUT_SEC * 1000)) {
-                    /* 飞前检查 */
                     if (imu_self_test() != 0) {
-#if CFG_UART_PLAIN_DEBUG
-                        uart_puts("APP CANNOT ARM IMU\r\n");
-#else
-                        printf("[APP] cannot arm: IMU self-test failed\r\n");
-#endif
+                        log_printf("[APP] cannot arm: IMU self-test failed\r\n");
                         arm_start = 0;
                     } else {
                         float tilt = sqrtf(g.attitude.roll * g.attitude.roll +
                                            g.attitude.pitch * g.attitude.pitch);
                         if (tilt > CFG_PREFLIGHT_LEVEL_DEG) {
-#if CFG_UART_PLAIN_DEBUG
-                            uart_puts("APP CANNOT ARM TILT\r\n");
-#else
-                            printf("[APP] cannot arm: tilt %.1f > %.1f deg\r\n",
+                            log_printf("[APP] cannot arm: tilt %.1f > %.1f deg\r\n",
                                    tilt, CFG_PREFLIGHT_LEVEL_DEG);
-#endif
                             arm_start = 0;
                         } else {
-#if CFG_UART_PLAIN_DEBUG
-                            uart_puts("APP ARMING\r\n");
-#else
-                            printf("[APP] arming...\r\n");
-#endif
+                            log_printf("[APP] arming...\r\n");
                             motor_arm();
                             quad_mixer_arm(&g.mixer);
                             attitude_init(&g.att_ctrl);
@@ -343,18 +328,14 @@ static void rx_task(void *arg)
                 }
             }
         } else if (!g.armed) {
-            arm_start = 0;  /* 摇杆松开重置计时 */
+            arm_start = 0;
         }
 
         /* 上锁: 油门<5% + yaw 右满 */
         if (g.armed && !g.flying &&
             rc_new.throttle < 0.05f &&
             rc_new.yaw > 0.9f) {
-#if CFG_UART_PLAIN_DEBUG
-            uart_puts("APP DISARMING\r\n");
-#else
-            printf("[APP] disarming\r\n");
-#endif
+            log_printf("[APP] disarming\r\n");
             quad_mixer_disarm(&g.mixer);
             motor_disarm();
             g.armed = false;
@@ -363,25 +344,17 @@ static void rx_task(void *arg)
         /* 起飞: 油门>30% 且已解锁 */
         if (g.armed && !g.flying && !g.landing &&
             rc_new.throttle > 0.3f) {
-#if CFG_UART_PLAIN_DEBUG
-            uart_puts("APP TAKEOFF\r\n");
-#else
-            printf("[APP] takeoff!\r\n");
-#endif
+            log_printf("[APP] takeoff!\r\n");
             g.flying          = true;
-            g.takeoff_throttle = 0.0f;  /* 从 0 开始渐变 */
+            g.takeoff_throttle = 0.0f;
         }
 
         /* 降落: 油门<10% 且在飞 → 进入自动降落 */
         if (g.flying && !g.landing &&
             rc_new.throttle < 0.1f) {
-#if CFG_UART_PLAIN_DEBUG
-            uart_puts("APP LANDING\r\n");
-#else
-            printf("[APP] landing...\r\n");
-#endif
+            log_printf("[APP] landing...\r\n");
             g.landing       = true;
-            g.land_throttle = CFG_HOVER_THROTTLE;  /* 从悬停开始降 */
+            g.land_throttle = CFG_HOVER_THROTTLE;
         }
 
         /* 信号丢失 */
@@ -427,10 +400,13 @@ static void telem_task(void *arg)
             led_set_state(LED_BLINK_SLOW);
         }
 
+        /* 刷新环形缓冲区日志到串口 (非阻塞数据输出) */
+        log_flush();
+
 #if CFG_UART_PLAIN_DEBUG
         uart_puts("PACER ALIVE\r\n");
 #else
-        printf("[T] %s%s%s | R:%.1f P:%.1f Y:%.1f | thr:%.2f rc:%d | bat:%.1fV\r\n",
+        log_printf("[T] %s%s%s | R:%.1f P:%.1f Y:%.1f | thr:%.2f rc:%d | bat:%.1fV\r\n",
                g.armed ? "ARM" : "DIS",
                g.flying ? "+FLY" : "",
                g.emergency ? "+EMG" : "",
@@ -589,6 +565,14 @@ int app_init(void)
         printf("[APP] calibrating gyro...\r\n");
 #endif
         imu_calibrate_gyro(500);
+
+#if !CFG_UART_PLAIN_DEBUG
+        printf("[APP] calibrating accel...\r\n");
+#endif
+        imu_calibrate_accel(500);
+
+        /* 第一帧 IMU 数据在 ctrl_task 中读取, 初始姿态在那里完成 */
+
         g.imu_ok = true;
 #if CFG_UART_PLAIN_DEBUG && CFG_IMU_DEBUG
         if (imu_self_test() == 0) {
@@ -599,7 +583,7 @@ int app_init(void)
 #endif
     }
 
-    /* 滤波器 */
+    /* 滤波器 — 先初始化, 等第一帧 IMU 数据后再设置初始姿态 */
     filter_config_t fcfg = FILTER_CONFIG_DEFAULT;
 #if CFG_USE_MADGWICK
     fcfg.type  = FILTER_MADGWICK;
@@ -635,6 +619,7 @@ int app_init(void)
     g.armed     = false;
     g.flying    = false;
     g.emergency = false;
+    g.attitude_initialized = false;
 
 #if CFG_UART_PLAIN_DEBUG
     uart_puts("PACER INIT OK\r\n");

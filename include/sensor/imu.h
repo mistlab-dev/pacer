@@ -67,6 +67,18 @@ int  imu_calibrate_gyro(int samples);
 void imu_set_gyro_bias(const vec3_t *bias);
 void imu_get_gyro_bias(vec3_t *out);
 
+/* ---------- 加速度计校准 ---------- */
+
+/**
+ * @brief 加速度计零偏校准 (保持静止水平)
+ * @param samples  采样数量, 推荐 500
+ * @return 0=成功
+ */
+int  imu_calibrate_accel(int samples);
+
+void imu_set_accel_bias(const vec3_t *bias);
+void imu_get_accel_bias(vec3_t *out);
+
 /* ---------- 诊断 ---------- */
 
 /**
@@ -83,6 +95,9 @@ typedef struct {
     int  (*calibrate)(int samples);
     void (*set_bias)(const vec3_t *bias);
     void (*get_bias)(vec3_t *out);
+    int  (*calibrate_accel)(int samples);
+    void (*set_accel_bias)(const vec3_t *bias);
+    void (*get_accel_bias)(vec3_t *out);
     int  (*self_test)(void);
 } imu_driver_impl_t;
 

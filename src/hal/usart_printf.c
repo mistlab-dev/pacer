@@ -11,11 +11,69 @@
 #include "FreeRTOS.h"
 #include "semphr.h"
 #include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
 
 UART_HandleTypeDef huart2;
 extern UART_HandleTypeDef huart3;
 
+/* 调试串口 (printf/日志) 和 CLI 共用同一个 huart2,
+ * 但 CLI 用中断接收, printf 用阻塞发送.
+ * 控制环内避免直接 printf, 改用 buffer 推送到遥测任务.
+ *
+ * 如需物理分离: 将 CLI 切到 USART2 (PA2/PA3 TX, PA3/RX),
+ * 调试日志仍走 USART1 (PA9/PA10), 见 docs/BRINGUP.md.
+ */
+
 static SemaphoreHandle_t uart_tx_mtx;
+
+/* ----- 非阻塞环形日志缓冲区 (控制环安全输出) ----- */
+
+#define LOG_BUF_SIZE  512
+static char log_buf[LOG_BUF_SIZE];
+static volatile uint16_t log_wr = 0;
+static volatile uint16_t log_rd = 0;
+
+void log_printf(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+
+    char tmp[LOG_BUF_SIZE];
+    int len = vsnprintf(tmp, sizeof(tmp), fmt, args);
+    va_end(args);
+
+    if (len <= 0) return;
+    if (len >= (int)sizeof(tmp)) len = (int)sizeof(tmp) - 1;
+
+    /* 推入环形缓冲区 (ISR 安全, 无锁单消费者) */
+    for (int i = 0; i < len; i++) {
+        uint16_t next = (log_wr + 1) % LOG_BUF_SIZE;
+        if (next == log_rd) break;  /* 满则丢弃 */
+        log_buf[log_wr] = tmp[i];
+        log_wr = next;
+    }
+}
+
+/**
+ * @brief 从环形缓冲区拉取并输出到串口 (在遥测或空闲任务中调用)
+ * @return 实际输出的字节数
+ */
+uint16_t log_flush(void)
+{
+    if (log_rd == log_wr) return 0;
+
+    uint16_t avail = (log_wr >= log_rd)
+                      ? (log_wr - log_rd)
+                      : (LOG_BUF_SIZE - log_rd);
+
+    if (avail > 0) {
+        uart_write_bytes((const uint8_t *)&log_buf[log_rd], avail);
+        log_rd = (log_rd + avail) % LOG_BUF_SIZE;
+    }
+
+    return avail;
+}
 
 #if (CFG_DEBUG_UART_PORT == PACER_DEBUG_USART1)
 #  define DBG_UART_INSTANCE     USART1
@@ -34,6 +92,11 @@ static SemaphoreHandle_t uart_tx_mtx;
 #else
 #  error "CFG_DEBUG_UART_PORT must be PACER_DEBUG_USART1 or PACER_DEBUG_USART2"
 #endif
+
+UART_HandleTypeDef *get_debug_uart(void)
+{
+    return &huart2;
+}
 
 void usart_printf_init(void)
 {
@@ -169,7 +232,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (huart->Instance == DBG_UART_INSTANCE) {
         cli_rx_byte_cb(cli_rx_byte);
-        HAL_UART_Receive_IT(&huart2, &cli_rx_byte, 1);
+        HAL_UART_Receive_IT(get_debug_uart(), &cli_rx_byte, 1);
     } else if (huart->Instance == USART3) {
         remote_uart_rx_callback(rx_byte);
         HAL_UART_Receive_IT(&huart3, &rx_byte, 1);

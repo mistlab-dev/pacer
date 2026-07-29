@@ -25,8 +25,6 @@
 #include <string.h>
 #include <stdlib.h>
 
-extern UART_HandleTypeDef huart2;
-
 #define CLI_BUF_SIZE  128
 static char    cli_buf[CLI_BUF_SIZE];
 static uint8_t cli_idx = 0;
@@ -272,7 +270,7 @@ void cli_rx_byte_cb(uint8_t b)
 
     if (cli_idx < CLI_BUF_SIZE - 1) {
         cli_buf[cli_idx++] = (char)b;
-        HAL_UART_Transmit(&huart2, &b, 1, 10);
+        HAL_UART_Transmit(get_debug_uart(), &b, 1, 10);
     }
 }
 
@@ -283,5 +281,5 @@ void cli_init(void)
     cli_prompt();
 
     usart_debug_nvic_enable();
-    HAL_UART_Receive_IT(&huart2, &cli_rx_byte, 1);
+    HAL_UART_Receive_IT(get_debug_uart(), &cli_rx_byte, 1);
 }

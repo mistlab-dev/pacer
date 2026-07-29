@@ -83,6 +83,7 @@ static struct {
     float     accel_scale;
     float     gyro_scale;
     vec3_t    gyro_bias;
+    vec3_t    accel_bias;
     bool      ready;
 } self;
 
@@ -204,9 +205,9 @@ static int icm_read(imu_sample_t *out)
 
     out->timestamp_us = now_us();
 
-    out->accel.x = to_i16(raw[0], raw[1]) * self.accel_scale;
-    out->accel.y = to_i16(raw[2], raw[3]) * self.accel_scale;
-    out->accel.z = to_i16(raw[4], raw[5]) * self.accel_scale;
+    out->accel.x = to_i16(raw[0], raw[1]) * self.accel_scale - self.accel_bias.x;
+    out->accel.y = to_i16(raw[2], raw[3]) * self.accel_scale - self.accel_bias.y;
+    out->accel.z = to_i16(raw[4], raw[5]) * self.accel_scale - self.accel_bias.z;
 
     out->gyro.x = to_i16(raw[6],  raw[7])  * self.gyro_scale - self.gyro_bias.x;
     out->gyro.y = to_i16(raw[8],  raw[9])  * self.gyro_scale - self.gyro_bias.y;
@@ -270,18 +271,75 @@ static int icm_self_test(void)
     return (id == ICM20948_ID) ? 0 : -1;
 }
 
+/* ================ 加速度计校准 ================ */
+
+/**
+ * @brief 加速度计零偏校准
+ *
+ * 将板子水平静置, 采集 samples 帧加速度数据,
+ * 理想状态下 accel = {0, 0, +1g} (Z 轴向上).
+ * 实际读出值减去理想值即为零偏:
+ *   bias.x = mean(ax), bias.y = mean(ay), bias.z = mean(az) - 1g
+ *
+ * 调用后 icm_read() 会自动减去 accel_bias.
+ */
+static int icm_calibrate_accel(int samples)
+{
+    if (!self.ready) return -1;
+
+    LOG("[ICM20948] calibrating accel (%d samples)... keep level!\r\n", samples);
+
+    vec3_t sum = {0};
+    imu_sample_t sample;
+
+    for (int i = 0; i < samples; i++) {
+        if (icm_read(&sample) < 0) return -2;
+        sum.x += sample.accel.x + self.accel_bias.x;  /* undo current bias for raw sum */
+        sum.y += sample.accel.y + self.accel_bias.y;
+        sum.z += sample.accel.z + self.accel_bias.z;
+        hal_delay_us(5000);
+    }
+
+    vec3_t raw_mean;
+    raw_mean.x = sum.x / samples;
+    raw_mean.y = sum.y / samples;
+    raw_mean.z = sum.z / samples;
+
+    /* 理想: 水平静止时 Z=+1g (9.80665 m/s²), X=0, Y=0 */
+    self.accel_bias.x = raw_mean.x;
+    self.accel_bias.y = raw_mean.y;
+    self.accel_bias.z = raw_mean.z - 9.80665f;
+
+    LOG("[ICM20948] accel bias = [%.3f, %.3f, %.3f] m/s²\r\n",
+        self.accel_bias.x, self.accel_bias.y, self.accel_bias.z);
+    return 0;
+}
+
+static void icm_set_accel_bias(const vec3_t *bias)
+{
+    self.accel_bias = *bias;
+}
+
+static void icm_get_accel_bias(vec3_t *out)
+{
+    *out = self.accel_bias;
+}
+
 /* ================ 注册 ================ */
 
 void imu_icm20948_register(void)
 {
     static const imu_driver_impl_t impl = {
-        .init      = icm_init,
-        .deinit    = icm_deinit,
-        .read      = icm_read,
-        .calibrate = icm_calibrate,
-        .set_bias  = icm_set_bias,
-        .get_bias  = icm_get_bias,
-        .self_test = icm_self_test,
+        .init            = icm_init,
+        .deinit          = icm_deinit,
+        .read            = icm_read,
+        .calibrate       = icm_calibrate,
+        .set_bias        = icm_set_bias,
+        .get_bias        = icm_get_bias,
+        .calibrate_accel = icm_calibrate_accel,
+        .set_accel_bias  = icm_set_accel_bias,
+        .get_accel_bias  = icm_get_accel_bias,
+        .self_test       = icm_self_test,
     };
     imu_register_driver(&impl);
 }
