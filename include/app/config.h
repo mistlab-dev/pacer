@@ -157,6 +157,16 @@
 #define CFG_ARM_STICK_TIMEOUT_SEC  3.0f   /* 摇杆解锁窗口 */
 #define CFG_NO_SIGNAL_TIMEOUT_SEC  0.5f   /* 无信号超时自动降落 */
 
+/* ==================== 摇杆姿势检测 ==================== */
+
+#define CFG_STICK_THROTTLE_LOW      0.05f  /* 油门低位: 解锁/上锁/紧急取消 */
+#define CFG_STICK_THROTTLE_HIGH     0.30f  /* 油门高位: 起飞 */
+#define CFG_STICK_THROTTLE_IDLE     0.10f  /* 油门空闲: 进入自动降落 */
+#define CFG_STICK_YAW_LEFT         -0.90f  /* yaw 左满: 解锁 + 紧急取消 */
+#define CFG_STICK_YAW_RIGHT         0.90f  /* yaw 右满: 上锁 */
+#define CFG_STICK_PITCH_HALF        0.70f  /* pitch 前推: 紧急取消组合 */
+#define CFG_STICK_EMG_CLEAR_MS    2000     /* 紧急取消保持时长 (ms) */
+
 /* ==================== 看门狗 ==================== */
 
 #define CFG_WATCHDOG_TIMEOUT_MS    500     /* IWDG 超时 500ms */

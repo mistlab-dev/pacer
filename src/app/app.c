@@ -102,10 +102,8 @@ static void check_safety(void)
     } else if (bat == BATTERY_WARNING) {
         if (g.flying) led_set_state(LED_BLINK_FAST);
     }
-}
 
-static void handle_lost_signal(void)
-{
+    /* 3. 信号丢失保护 */
     if (!remote_is_connected()) {
         if (g.flying && !g.landing) {
 #if CFG_UART_PLAIN_DEBUG
@@ -271,15 +269,15 @@ static void rx_task(void *arg)
 
         /* ---- 解锁/上锁/起飞/降落 逻辑 ---- */
 
-        /* 紧急停止恢复: 油门<5% + yaw 左满 + pitch 前满 保持 2s */
+        /* 紧急停止恢复: 油门低位 + yaw 左满 + pitch 前推 保持 */
         static uint32_t emg_clear_start = 0;
         if (g.emergency &&
-            rc_new.throttle < 0.05f &&
-            rc_new.yaw < -0.9f &&
-            rc_new.pitch > 0.9f) {
+            rc_new.throttle < CFG_STICK_THROTTLE_LOW &&
+            rc_new.yaw < CFG_STICK_YAW_LEFT &&
+            rc_new.pitch > CFG_STICK_PITCH_HALF) {
             if (emg_clear_start == 0) {
                 emg_clear_start = HAL_GetTick();
-            } else if (HAL_GetTick() - emg_clear_start > 2000) {
+            } else if (HAL_GetTick() - emg_clear_start > CFG_STICK_EMG_CLEAR_MS) {
                 log_printf("[APP] emergency cleared\r\n");
                 g.emergency = false;
                 g.armed = false;
@@ -290,11 +288,11 @@ static void rx_task(void *arg)
             emg_clear_start = 0;
         }
 
-        /* 解锁: 油门<5% + yaw 左满 + 持续 3s + IMU正常 + 遥控已连接 */
+        /* 解锁: 油门低位 + yaw 左满 + 持续 + IMU正常 + 遥控已连接 */
         static uint32_t arm_start = 0;
         if (!g.armed &&
-            rc_new.throttle < 0.05f &&
-            rc_new.yaw < -0.9f &&
+            rc_new.throttle < CFG_STICK_THROTTLE_LOW &&
+            rc_new.yaw < CFG_STICK_YAW_LEFT &&
             g.imu_ok &&
             remote_is_connected()) {
             battery_status_t bat = battery_get_status();
@@ -331,34 +329,32 @@ static void rx_task(void *arg)
             arm_start = 0;
         }
 
-        /* 上锁: 油门<5% + yaw 右满 */
+        /* 上锁: 油门低位 + yaw 右满 */
         if (g.armed && !g.flying &&
-            rc_new.throttle < 0.05f &&
-            rc_new.yaw > 0.9f) {
+            rc_new.throttle < CFG_STICK_THROTTLE_LOW &&
+            rc_new.yaw > CFG_STICK_YAW_RIGHT) {
             log_printf("[APP] disarming\r\n");
             quad_mixer_disarm(&g.mixer);
             motor_disarm();
             g.armed = false;
         }
 
-        /* 起飞: 油门>30% 且已解锁 */
+        /* 起飞: 油门高位且已解锁 */
         if (g.armed && !g.flying && !g.landing &&
-            rc_new.throttle > 0.3f) {
+            rc_new.throttle > CFG_STICK_THROTTLE_HIGH) {
             log_printf("[APP] takeoff!\r\n");
             g.flying          = true;
             g.takeoff_throttle = 0.0f;
         }
 
-        /* 降落: 油门<10% 且在飞 → 进入自动降落 */
+        /* 降落: 油门空闲且飞行中 → 自动降落 */
         if (g.flying && !g.landing &&
-            rc_new.throttle < 0.1f) {
+            rc_new.throttle < CFG_STICK_THROTTLE_IDLE) {
             log_printf("[APP] landing...\r\n");
             g.landing       = true;
             g.land_throttle = CFG_HOVER_THROTTLE;
         }
 
-        /* 信号丢失 */
-        handle_lost_signal();
     }
 
     vTaskDelete(NULL);

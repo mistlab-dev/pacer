@@ -19,6 +19,7 @@
 #include "stm32h7xx_hal.h"
 #include "app/app.h"
 #include "hal/led.h"
+#include "hal/panic.h"
 #include "usart_printf.h"
 #include "app/config.h"
 #include "FreeRTOS.h"
@@ -45,7 +46,7 @@ void SystemClock_Config(void)
     osc.PLL.PLLR       = 2;
 
     if (HAL_RCC_OscConfig(&osc) != HAL_OK) {
-        while (1) { /* 死循环 */ }
+        panic("PACER CLOCK INIT FAIL");
     }
 
     /* SYSCLK 256MHz, HCLK 128MHz, APB1/2/3/4 64MHz */
@@ -64,7 +65,7 @@ void SystemClock_Config(void)
     clk.APB4CLKDivider = RCC_APB4_DIV2;     /* 64MHz */
 
     if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_2) != HAL_OK) {
-        while (1) { }
+        panic("PACER CLOCK CONFIG FAIL");
     }
 
     SystemCoreClockUpdate();
@@ -80,32 +81,19 @@ int main(void)
 
     /* 2. 应用初始化 */
     if (app_init() != 0) {
-#if CFG_UART_PLAIN_DEBUG
-        uart_puts("PACER MAIN INIT FAIL\r\n");
-#else
-        printf("[MAIN] init failed!\r\n");
-#endif
-        while (1) {
-            HAL_Delay(500);
-            led_tick();
-        }
+        panic("[MAIN] init failed!");
     }
 
     /* 3. 启动 FreeRTOS (不返回) */
     app_run();
 
     /* 不应该到这里 */
-    while (1) { }
+    panic(NULL);
 }
 
 /* ================ STM32 HAL 错误回调 ================ */
 
 void Error_Handler(void)
 {
-#if CFG_UART_PLAIN_DEBUG
-    uart_puts("PACER FATAL ERROR\r\n");
-#else
-    printf("[FATAL] HAL Error\r\n");
-#endif
-    while (1) { }
+    panic("[FATAL] HAL Error");
 }

@@ -64,6 +64,7 @@ set(PACER_SOURCES
     src/hal/led.c
     src/hal/watchdog.c
     src/hal/battery.c
+    src/hal/panic.c
 
     stm32hal/hal/Src/stm32h7xx_hal.c
     stm32hal/hal/Src/stm32h7xx_hal_cortex.c
