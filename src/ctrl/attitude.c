@@ -15,20 +15,12 @@
  */
 
 #include "ctrl/attitude.h"
+#include "hal/math_util.h"
 #include "app/config.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
-/* ---------- 内部辅助 ---------- */
-
-static float clampf(float v, float lo, float hi)
-{
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
 
 /* ---------- 公开接口 ---------- */
 

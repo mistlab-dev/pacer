@@ -90,10 +90,9 @@ static attitude_t madgwick_update(const imu_sample_t *s, float dt)
      *      (假设地磁场只有北和垂直分量, 无东西分量)
      *   3. 将 b 旋转回体坐标系 → 估计磁方向
      */
-    float hx, hy, hz, bx, bz;
-    (void)hx; (void)hy; (void)hz; (void)bx; (void)bz;
-
     if (have_mag) {
+        float hx, hy, hz;
+
         /* 体坐标 → 世界坐标 */
         hx = 2.0f * mx_norm * (0.5f - y * y - z * z)
            + 2.0f * my_norm * (x * y - w * z)
@@ -106,8 +105,8 @@ static attitude_t madgwick_update(const imu_sample_t *s, float dt)
            + 2.0f * mz_norm * (0.5f - x * x - y * y);
 
         /* 地磁水平分量大小, yaw 参考 */
-        bx = sqrtf(hx * hx + hy * hy);
-        bz = hz;
+        float bx = sqrtf(hx * hx + hy * hy);
+        float bz = hz;
 
         /* 世界坐标 → 体坐标 (只用了 bx, bz) */
         float wbx = bx * (0.5f - y * y - z * z) + bz * (x * z - w * y);
@@ -261,12 +260,13 @@ int filter_init(const filter_config_t *cfg)
     g.comp_roll = g.comp_pitch = g.comp_yaw = 0.0f;
     g.att.roll = g.att.pitch = g.att.yaw = 0.0f;
 
-    const char *name = (cfg->type == FILTER_MADGWICK) ? "Madgwick" : "Complementary";
 #if !CFG_UART_PLAIN_DEBUG
-    printf("[FILTER] %s init (alpha=%.2f, beta=%.3f)\n",
-           name, cfg->alpha, cfg->beta);
+    {
+        const char *name = (cfg->type == FILTER_MADGWICK) ? "Madgwick" : "Complementary";
+        printf("[FILTER] %s init (alpha=%.2f, beta=%.3f)\n",
+               name, cfg->alpha, cfg->beta);
+    }
 #endif
-    (void)name;
     return 0;
 }
 

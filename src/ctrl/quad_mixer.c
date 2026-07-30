@@ -10,16 +10,10 @@
  */
 
 #include "ctrl/quad_mixer.h"
+#include "hal/math_util.h"
 #include "app/config.h"
 #include <stdio.h>
 #include <string.h>
-
-static float clampf(float v, float lo, float hi)
-{
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
 
 int quad_mixer_init(quad_mixer_t *m, const mixer_config_t *cfg)
 {
