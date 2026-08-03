@@ -15,6 +15,7 @@
  */
 
 #include "remote/remote.h"
+#include "remote/remote_fsm.h"
 #include "app/config.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
@@ -31,78 +32,35 @@
 /* ================ 内部状态 ================ */
 
 static struct {
-    remote_cmd_t cmd;
     uint32_t     last_rx_ms;     /* 最后收到数据的毫秒时间 */
-    bool         connected;
-    bool         new_data;       /* 有新命令 */
-    uint32_t     frame_count;    /* 收到的完整帧计数 */
-    uint32_t     drop_count;     /* 丢帧/校验失败计数 */
+    bool         connected;      /* 是否已建立遥控连接 */
 } g;
+
+/* 帧解析状态机 (纯 C, 无锁; 与 g 一起受临界区保护) */
+static remote_fsm_t g_fsm;
 
 /* ================ 帧解析 ================ */
 
-#define FRAME_HEADER0   0xAA
-#define FRAME_HEADER1   0x55
-#define FRAME_SIZE      19        /* 18 字节数据 + 1 字节 XOR 校验 */
-#define FRAME_CRC_IDX   (FRAME_SIZE - 1)
-
-static void parse_frame(const uint8_t *frame)
-{
-    if (frame[0] != FRAME_HEADER0 || frame[1] != FRAME_HEADER1) {
-        g.drop_count++;
-        return;
-    }
-
-    /* XOR 校验: 前 18 字节异或 → 第 19 字节 */
-    uint8_t crc = 0;
-    for (int i = 0; i < FRAME_SIZE - 1; i++)
-        crc ^= frame[i];
-    if (crc != frame[FRAME_CRC_IDX]) {
-        g.drop_count++;
-        return;
-    }
-
-    float throttle, roll, pitch, yaw;
-
-    memcpy(&throttle, &frame[2],  4);
-    memcpy(&roll,     &frame[6],  4);
-    memcpy(&pitch,    &frame[10], 4);
-    memcpy(&yaw,      &frame[14], 4);
-
-    /* 钳位 */
-    if (throttle < 0.0f) throttle = 0.0f;
-    if (throttle > 1.0f) throttle = 1.0f;
-    if (roll < -1.0f) roll = -1.0f;
-    if (roll > 1.0f)  roll = 1.0f;
-    if (pitch < -1.0f) pitch = -1.0f;
-    if (pitch > 1.0f)  pitch = 1.0f;
-    if (yaw < -1.0f) yaw = -1.0f;
-    if (yaw > 1.0f)  yaw = 1.0f;
-
-    /* 在 ISR 上下文中使用 FromISR 版本 */
-    uint32_t saved = taskENTER_CRITICAL_FROM_ISR();
-    g.cmd.throttle = throttle;
-    g.cmd.roll     = roll;
-    g.cmd.pitch    = pitch;
-    g.cmd.yaw      = yaw;
-    g.cmd.valid    = true;
-    g.new_data     = true;
-    g.last_rx_ms   = HAL_GetTick();
-    g.connected    = true;
-    g.frame_count++;
-    taskEXIT_CRITICAL_FROM_ISR(saved);
-}
-
-/* ================ UART 接收 ================ */
-
 /*
- * 方式: USART3 中断接收, 每次收 1 字节, 状态机拼帧。
- * 优点: 简单可靠, 不需要 DMA 配置。
+ * 帧解析由 remote_fsm 状态机完成 (纯 C, 可单测):
+ *   字节流 -> 19 字节帧 -> XOR 校验 -> 浮点命令 + 统计
+ * 这里负责: UART 中断字节喂入 fsm, 并维护连接/时间戳。
  */
 
+void remote_uart_rx_callback(uint8_t b)
+{
+    bool completed = remote_fsm_push_byte(&g_fsm, b);
+    if (completed) {
+        g.last_rx_ms  = HAL_GetTick();
+        g.connected   = true;
+    }
+}
+
+/* ---- UART 接收 ---- */
+
+/* 方式: USART3 中断接收, 每收 1 字节喂给 fsm */
+
 uint8_t  rx_byte;   /* 去掉 static — usart_printf.c ErrorCallback 需 extern */
-static uint8_t  rx_buf[FRAME_SIZE];
-static uint8_t  rx_idx = 0;
 
 UART_HandleTypeDef huart3;  /* USART3 全局句柄 */
 
@@ -134,34 +92,7 @@ static void remote_uart_init(void)
 
 static void remote_uart_start(void)
 {
-    rx_idx = 0;
     HAL_UART_Receive_IT(&huart3, &rx_byte, 1);
-}
-
-/* 中断回调: 每收到 1 字节由 HAL 调用 */
-void remote_uart_rx_callback(uint8_t b)
-{
-    switch (rx_idx) {
-    case 0:
-        if (b == FRAME_HEADER0) {
-            rx_buf[rx_idx++] = b;
-        }
-        break;
-    case 1:
-        if (b == FRAME_HEADER1) {
-            rx_buf[rx_idx++] = b;
-        } else {
-            rx_idx = 0;  /* 帧头不匹配, 重新找 */
-        }
-        break;
-    default:
-        rx_buf[rx_idx++] = b;
-        if (rx_idx >= FRAME_SIZE) {
-            parse_frame(rx_buf);
-            rx_idx = 0;
-        }
-        break;
-    }
 }
 
 /* ================ 公开接口 ================ */
@@ -169,11 +100,7 @@ void remote_uart_rx_callback(uint8_t b)
 void remote_init(void)
 {
     memset(&g, 0, sizeof(g));
-    g.cmd.throttle = 0.0f;
-    g.cmd.roll     = 0.0f;
-    g.cmd.pitch    = 0.0f;
-    g.cmd.yaw      = 0.0f;
-    g.cmd.valid    = false;
+    remote_fsm_init(&g_fsm);
 
     remote_uart_init();
     remote_uart_start();
@@ -186,16 +113,14 @@ void remote_deinit(void)
     HAL_NVIC_DisableIRQ(USART3_IRQn);
 }
 
+/* fsm 自身无锁, 读取时加临界区与 ISR 写的 g_fsm 互斥 */
 int remote_poll(remote_cmd_t *out)
 {
-    if (!g.new_data) return -1;
-
+    int r;
     taskENTER_CRITICAL();
-    *out = g.cmd;
-    g.new_data = false;
+    r = remote_fsm_poll(&g_fsm, out);
     taskEXIT_CRITICAL();
-
-    return 0;
+    return r;
 }
 
 bool remote_is_connected(void)
@@ -213,15 +138,15 @@ void remote_disconnect(void)
 void remote_get_cmd(remote_cmd_t *out)
 {
     taskENTER_CRITICAL();
-    *out = g.cmd;
+    *out = g_fsm.cmd;
     taskEXIT_CRITICAL();
 }
 
 void remote_get_stats(remote_stats_t *out)
 {
     taskENTER_CRITICAL();
-    out->frame_count = g.frame_count;
-    out->drop_count  = g.drop_count;
+    out->frame_count = g_fsm.frame_count;
+    out->drop_count  = g_fsm.drop_count;
     out->last_rx_ms  = g.last_rx_ms;
     out->connected   = remote_is_connected();
     taskEXIT_CRITICAL();

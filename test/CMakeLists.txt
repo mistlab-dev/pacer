@@ -4,6 +4,8 @@ project(pacer-test C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+enable_testing()
+
 add_compile_definitions(CFG_UART_PLAIN_DEBUG=1)
 
 include_directories(
@@ -47,3 +49,13 @@ add_executable(test_flight_data test_flight_data.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/ctrl/attitude.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/ctrl/quad_mixer.c)
 target_link_libraries(test_flight_data m)
+
+# Remote FSM (遥控帧解析状态机)
+add_executable(test_remote_fsm test_remote_fsm.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/remote/remote_fsm.c)
+target_link_libraries(test_remote_fsm m)
+
+# 注册所有测试到 ctest
+foreach(t test_pid test_mixer test_protocol test_filter test_attitude test_integration test_flight_data test_remote_fsm)
+    add_test(NAME ${t} COMMAND ${t})
+endforeach()
