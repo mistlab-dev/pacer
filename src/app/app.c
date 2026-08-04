@@ -24,6 +24,7 @@
 #include "ctrl/quad_mixer.h"
 #include "motor/motor.h"
 #include "remote/remote.h"
+#include "telemetry/telemetry.h"
 #include "hal/hal_gpio.h"
 #include "hal/hal_i2c.h"
 #include "hal/hal_tim.h"
@@ -402,6 +403,26 @@ static void telem_task(void *arg)
 #if CFG_UART_PLAIN_DEBUG
         uart_puts("PACER ALIVE\r\n");
 #else
+        /* 二进制遥测帧 (20 字节) */
+        {
+            telemetry_data_t td;
+            td.roll_deg  = g.attitude.roll;
+            td.pitch_deg = g.attitude.pitch;
+            td.yaw_deg   = g.attitude.yaw;
+            td.throttle  = g.rc.throttle;
+            td.voltage   = battery_get_voltage();
+            td.armed     = g.armed;
+            td.flying    = g.flying;
+            td.emergency = g.emergency;
+            td.imu_ok    = g.imu_ok;
+
+            uint8_t frame[TELEM_FRAME_SIZE];
+            telemetry_encode(frame, &td);
+            uart_write_bytes(frame, TELEM_FRAME_SIZE);
+        }
+
+#ifdef TELEMETRY_FALLBACK_LOG
+        /* 保留文本日志作为调试冗余 (可选, 默认关闭) */
         log_printf("[T] %s%s%s | R:%.1f P:%.1f Y:%.1f | thr:%.2f rc:%d | bat:%.1fV\r\n",
                g.armed ? "ARM" : "DIS",
                g.flying ? "+FLY" : "",
@@ -410,6 +431,7 @@ static void telem_task(void *arg)
                g.rc.throttle,
                remote_is_connected(),
                battery_get_voltage());
+#endif
 #endif
     }
 

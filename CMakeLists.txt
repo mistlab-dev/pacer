@@ -104,6 +104,7 @@ set(PACER_SOURCES
     src/motor/motor.c
     src/remote/remote.c
     src/remote/remote_fsm.c
+    src/telemetry/telemetry.c
     src/app/app.c
     src/app/cli.c
 )

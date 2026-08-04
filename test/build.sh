@@ -94,10 +94,23 @@ echo "--- Run Flight Data ---"
 "$SCRIPT_DIR/test_flight_data" || exit 1
 echo ""
 
+# Telemetry
+
+echo "--- Compile Telemetry ---"
+gcc -I"$PACER_DIR/include" \
+    "$SCRIPT_DIR/test_telemetry.c" \
+    "$PACER_DIR/src/telemetry/telemetry.c" \
+    -lm -o "$SCRIPT_DIR/test_telemetry"
+
+echo "--- Run Telemetry ---"
+"$SCRIPT_DIR/test_telemetry" || exit 1
+echo ""
+
 echo "=== ALL TESTS PASSED ==="
 
 # 清理
 rm -f "$SCRIPT_DIR/test_pid" "$SCRIPT_DIR/test_mixer" \
       "$SCRIPT_DIR/test_protocol" "$SCRIPT_DIR/test_filter" \
       "$SCRIPT_DIR/test_attitude" "$SCRIPT_DIR/test_integration" \
-      "$SCRIPT_DIR/test_flight_data"
+      "$SCRIPT_DIR/test_flight_data" \
+      "$SCRIPT_DIR/test_telemetry"

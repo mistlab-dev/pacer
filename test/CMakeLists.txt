@@ -55,7 +55,12 @@ add_executable(test_remote_fsm test_remote_fsm.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/remote/remote_fsm.c)
 target_link_libraries(test_remote_fsm m)
 
+# Telemetry (遥测编解码)
+add_executable(test_telemetry test_telemetry.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/telemetry/telemetry.c)
+target_link_libraries(test_telemetry m)
+
 # 注册所有测试到 ctest
-foreach(t test_pid test_mixer test_protocol test_filter test_attitude test_integration test_flight_data test_remote_fsm)
+foreach(t test_pid test_mixer test_protocol test_filter test_attitude test_integration test_flight_data test_remote_fsm test_telemetry)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
