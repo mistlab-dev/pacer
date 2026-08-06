@@ -259,6 +259,14 @@ void uart_write_bytes(const uint8_t *buf, uint16_t len)
         return;
     }
 
+#ifdef CFG_WIRELESS_LOG_MIRROR
+    /* 无线日志镜像: 把调试口输出同时转发到 USART3 (机载 ESP32 → 电脑),
+     * 让远程地面站能看到 CLI 命令输出 / 日志. 与遥测帧共用一条回传链路. */
+    if (huart3.Instance != NULL) {
+        HAL_UART_Transmit(&huart3, (uint8_t *)buf, len, 10);
+    }
+#endif
+
 #ifdef CFG_UART_TX_DMA
     /* ---- DMA 发送路径: 入队即返回, 不阻塞 ---- */
 

@@ -169,6 +169,7 @@ func main() {
 	interactive := flag.Bool("i", true, "interactive stdin commands (t+/r-/z/q)")
 	keyboard := flag.Bool("keyboard", false, "keyboard remote control (raw mode)")
 	telem := flag.Bool("telem", false, "read & display telemetry frames from flight controller")
+	cmd := flag.String("cmd", "", "send one debug command frame (e.g. -cmd \"task\")")
 	flag.Parse()
 
 	if *portName == "" {
@@ -209,6 +210,18 @@ func main() {
 
 	if *telem {
 		go readTelemetry(rc)
+	}
+
+	/* 发一条调试命令 (如 task / flash / pid / mode ...) */
+	if *cmd != "" {
+		log.Printf("sending cmd: %s", *cmd)
+		if err := rc.SendCmdFrame(*cmd); err != nil {
+			log.Fatalf("send cmd: %v", err)
+		}
+		/* 若同时开了 -telem, 命令输出经无线日志镜像回传,
+		 * 但会与遥测帧混在一个串口流; 这里等几秒让用户看到 */
+		time.Sleep(2 * time.Second)
+		return
 	}
 
 	if *interactive {

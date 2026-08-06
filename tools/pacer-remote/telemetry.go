@@ -14,7 +14,13 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"os"
 )
+
+// isPrintText 是否是可回显的文本字节 (命令输出/日志)
+func isPrintText(b byte) bool {
+	return b == '\n' || b == '\r' || (b >= 0x20 && b <= 0x7E)
+}
 
 const (
 	telemHdr1   = 0xAA
@@ -110,6 +116,14 @@ func (p *telemParser) pushByte(b byte, withPrint bool) {
 	/* 半帧残留时遇到新帧头起始字节 (0xAA): 重新对齐 */
 	if p.have > 1 && p.have < telemSize && b == telemHdr1 {
 		p.have = 0
+	}
+
+	/* 收集并回显遥测帧之外的文本字节 (CLI 命令输出/日志镜像) */
+	if p.have == 0 && b != telemHdr1 {
+		if withPrint && isPrintText(b) {
+			os.Stdout.Write([]byte{b})
+		}
+		return
 	}
 
 	if p.have == 0 {

@@ -26,6 +26,10 @@
 #define TELEM_FRAME_HDR2   0xA5
 #define TELEM_FRAME_SIZE   20
 
+/* 命令帧头: 0xAA 0x5A | len | text | XOR */
+#define CMD_FRAME_HDR2      0x5A
+#define CMD_FRAME_MAX       67
+
 #ifndef UART_TX_PIN
 #define UART_TX_PIN  17
 #endif
@@ -41,7 +45,8 @@ uint8_t groundMac[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 static uint32_t rxCount = 0;      /* 收到的遥控帧 */
 static uint32_t badCount = 0;
-static uint32_t uartTx = 0;       /* 转发 STM32 的遥控帧 */
+static uint32_t uartTx = 0;       /* 转发 STM32 的帧 (遥控+命令) */
+static uint32_t cmdRx = 0;        /* 收到的命令帧 */
 static uint32_t telemRx = 0;      /* 收到的遥测帧 */
 static uint32_t telemTx = 0;      /* 回传地面的遥测帧 */
 static uint32_t telemBad = 0;
@@ -54,14 +59,29 @@ static int      tidx = 0;
 
 static void handleRemoteFrame(const uint8_t *data, int len)
 {
-    if (!pacer_frame_valid(data, (size_t)len)) {
+    /* 遥控帧 (0x55, 19B) 校验后转发 */
+    if (len >= 2 && data[0] == PACER_FRAME_HDR1 && data[1] == PACER_FRAME_HDR2) {
+        if (pacer_frame_valid(data, (size_t)len)) {
+            size_t n = Serial2.write(data, PACER_FRAME_SIZE);
+            if (n == PACER_FRAME_SIZE) uartTx++;
+            rxCount++;
+            return;
+        }
         badCount++;
         return;
     }
-    size_t n = Serial2.write(data, PACER_FRAME_SIZE);
-    if (n == PACER_FRAME_SIZE)
-        uartTx++;
-    rxCount++;
+
+    /* 命令帧 (0x5A): 直接转发, 由 STM32 校验执行 */
+    if (len >= 3 && data[0] == PACER_FRAME_HDR1 && data[1] == CMD_FRAME_HDR2) {
+        size_t n = Serial2.write(data, (size_t)len);
+        if (n == (size_t)len) {
+            uartTx++;
+            cmdRx++;
+        }
+        return;
+    }
+
+    badCount++;
 }
 
 /* ================ 遥测上行: UART → ESP-NOW ================ */
@@ -149,8 +169,9 @@ void loop()
     static uint32_t last = 0;
     if (millis() - last > 2000) {
         last = millis();
-        Serial.printf("rc: rx=%lu uart_tx=%lu bad=%lu | telem: rx=%lu esp_tx=%lu bad=%lu\r\n",
-                      (unsigned long)rxCount, (unsigned long)uartTx,
+        Serial.printf("rc: rx=%lu cmd=%lu uart_tx=%lu bad=%lu | telem: rx=%lu esp_tx=%lu bad=%lu\r\n",
+                      (unsigned long)rxCount, (unsigned long)cmdRx,
+                      (unsigned long)uartTx,
                       (unsigned long)badCount,
                       (unsigned long)telemRx, (unsigned long)telemTx,
                       (unsigned long)telemBad);

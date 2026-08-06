@@ -879,6 +879,20 @@ static void cli_process_line(char *line)
     cli_prompt();
 }
 
+/* ---------- 公开命令执行入口 (供无线命令帧调用) ---------- */
+
+void cli_exec_command(const char *line)
+{
+    if (!line) return;
+
+    char saved[CLI_BUF_SIZE];
+    strncpy(saved, line, CLI_BUF_SIZE - 1);
+    saved[CLI_BUF_SIZE - 1] = '\0';
+
+    /* 复用静态解析+执行 (输出走 printf) */
+    cli_process_line(saved);
+}
+
 void cli_rx_byte_cb(uint8_t b)
 {
     if (b == '\r' || b == '\n') {

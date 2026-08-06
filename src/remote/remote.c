@@ -18,6 +18,7 @@
 #include "remote/remote_fsm.h"
 #include "app/config.h"
 #include "app/runtime_config.h"
+#include "app/cli.h"
 #include "usart_printf.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
@@ -25,6 +26,14 @@
 #include <string.h>
 
 #define LOG_TAG "RC"
+
+/* ================ 无线命令帧协议 ================
+ * [0]=0xAA [1]=0x5A [2]=文本长度N [3..3+N-1]=命令文本 [末位]=XOR(前 3+N 字节)
+ * 与遥控帧 (0xAA 0x55) 通过第 2 字节区分.
+ */
+#define CMD_FRAME_HDR1    0xAA
+#define CMD_FRAME_HDR2    0x5A
+#define CMD_FRAME_MAX     64   /* 命令文本最大长度 */
 
 /* ================ 内部状态 ================ */
 
@@ -46,12 +55,70 @@ static remote_fsm_t g_fsm;
 
 void remote_uart_rx_callback(uint8_t b)
 {
+    /* 两个解析器都喂: 各按帧头第 2 字节自行同步,
+     * 遥控帧 (0x55) / 命令帧 (0x5A) 互不干扰 */
     bool completed = remote_fsm_push_byte(&g_fsm, b);
     if (completed) {
         g.last_rx_ms  = HAL_GetTick();
         g.connected   = true;
     }
+
+    remote_cmd_rx_callback(b);
 }
+
+/* ================ 无线命令帧解析 ================ */
+
+static struct {
+    uint8_t buf[CMD_FRAME_MAX + 4];
+    uint8_t idx;
+    uint8_t len;      /* 命令文本长度 */
+    uint8_t stage;    /* 0=等帧头1, 1=等帧头2/长度, 2=收文本, 3=收校验 */
+} g_cmd;
+
+void remote_cmd_rx_callback(uint8_t b)
+{
+    switch (g_cmd.stage) {
+    case 0:
+        if (b == CMD_FRAME_HDR1) { g_cmd.buf[0] = b; g_cmd.stage = 1; }
+        return;
+    case 1:
+        if (b != CMD_FRAME_HDR2) { g_cmd.stage = 0; return; }
+        g_cmd.buf[1] = b;
+        g_cmd.stage = 2;
+        return;
+    case 2: /* 长度字节 */
+        g_cmd.len = b;
+        if (g_cmd.len == 0 || g_cmd.len > CMD_FRAME_MAX) { g_cmd.stage = 0; return; }
+        g_cmd.buf[2] = b;
+        g_cmd.idx  = 3;
+        g_cmd.stage = 3;
+        return;
+    case 3: /* 命令文本 */
+        if (g_cmd.idx < CMD_FRAME_MAX + 3) {
+            g_cmd.buf[g_cmd.idx++] = b;
+        }
+        if (g_cmd.idx < (uint8_t)(3 + g_cmd.len)) return;
+        g_cmd.stage = 4;
+        return;
+    case 4: /* 校验字节 */
+    {
+        uint8_t crc = 0;
+        for (uint8_t i = 0; i < 3 + g_cmd.len; i++) crc ^= g_cmd.buf[i];
+        if (crc == b) {
+            g_cmd.buf[3 + g_cmd.len] = '\0';
+            cli_exec_command((const char *)&g_cmd.buf[3]);
+        } else {
+            printf("[RC] cmd CRC fail\r\n");
+        }
+        g_cmd.stage = 0;
+        return;
+    }
+    default:
+        g_cmd.stage = 0;
+        return;
+    }
+}
+
 
 /* ---- UART 接收 ---- */
 

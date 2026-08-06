@@ -29,6 +29,12 @@
 #define TELEM_FRAME_HDR2   0xA5
 #define TELEM_FRAME_SIZE   20
 
+/* 命令帧头 (与 STM32 remote.c 一致): 0xAA 0x5A | len | text | XOR
+ * 遥控帧: 0xAA 0x55 + 4×float (PACER_FRAME_SIZE=19)
+ * ESP-NOW 转发按帧头区分长度 */
+#define CMD_FRAME_HDR2      0x5A
+#define CMD_FRAME_MAX       67   /* 3 + 64 文本 + 校验 */
+
 #ifndef DEMO_JOYSTICK
 #define DEMO_JOYSTICK 0
 #endif
@@ -57,8 +63,9 @@ uint8_t airMac[] = PACER_AIR_MAC;
 uint8_t airMac[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 #endif
 
-static uint8_t  rxBuf[PACER_FRAME_SIZE];
+static uint8_t  rxBuf[CMD_FRAME_MAX];
 static int      rxIdx = 0;
+static int      rxLen = 0;    /* 当前帧总长度 (解析到帧头后确定) */
 static uint32_t txCount = 0;
 static uint32_t txFail = 0;
 static uint32_t rxTelemCount = 0;
@@ -66,9 +73,9 @@ static uint32_t rxBadCount = 0;
 
 /* ================ 发送 ================ */
 
-static void sendFrame(const uint8_t *frame)
+static void sendFrame(const uint8_t *frame, size_t len)
 {
-    esp_err_t r = esp_now_send(airMac, frame, PACER_FRAME_SIZE);
+    esp_err_t r = esp_now_send(airMac, frame, len);
     if (r == ESP_OK)
         txCount++;
     else
@@ -121,18 +128,48 @@ static void feedByte(uint8_t b)
         return;
     }
     if (rxIdx == 1) {
-        if (b != PACER_FRAME_HDR2) {
-            rxIdx = 0;
-            return;
-        }
+        /* 第 2 字节决定帧类型和长度 */
+        rxBuf[rxIdx++] = b;
+        if (b == PACER_FRAME_HDR2)        /* 遥控帧 19B */
+            rxLen = PACER_FRAME_SIZE;
+        else if (b == CMD_FRAME_HDR2)     /* 命令帧: 得等下个字节 (len) */
+            rxLen = 0; /* 占位, 稍后置 */
+        else
+            rxIdx = 0; /* 非法帧头 */
+        return;
     }
+    if (rxLen == 0) {
+        /* 命令帧: 第 3 字节是文本长度 len, 总长 = 3 + len + 1 */
+        rxBuf[rxIdx++] = b;
+        rxLen = 3 + (int)b + 1;
+        if (rxLen > CMD_FRAME_MAX) { rxIdx = 0; rxLen = 0; return; }
+        return;
+    }
+
     rxBuf[rxIdx++] = b;
-    if (rxIdx < PACER_FRAME_SIZE)
+    if (rxIdx < rxLen)
         return;
 
+    /* 一帧收齐, 校验后转发 */
+    int frameLen = rxIdx;
     rxIdx = 0;
-    if (pacer_frame_valid(rxBuf, PACER_FRAME_SIZE))
-        sendFrame(rxBuf);
+    rxLen = 0;
+
+    if (frameLen == PACER_FRAME_SIZE &&
+        rxBuf[1] == PACER_FRAME_HDR2 && pacer_frame_valid(rxBuf, PACER_FRAME_SIZE)) {
+        sendFrame(rxBuf, PACER_FRAME_SIZE);
+    } else if (rxBuf[1] == CMD_FRAME_HDR2) {
+        /* 命令帧: 校验 XOR = 前 3+len 字节异或 == 末字节 */
+        int txtLen = (int)rxBuf[2];
+        uint8_t crc = 0;
+        for (int i = 0; i < 3 + txtLen; i++) crc ^= rxBuf[i];
+        if (crc == rxBuf[3 + txtLen])
+            sendFrame(rxBuf, frameLen);
+        else
+            rxBadCount++;
+    } else {
+        rxBadCount++;
+    }
 }
 
 /* ================ 摇杆模式 ================ */
@@ -166,7 +203,7 @@ static void demoSend()
     float pitch = 0.2f * cosf(t * 0.7f);
     float yaw = 0.1f * sinf(t * 0.5f);
     buildFrame(f, thr, roll, pitch, yaw);
-    sendFrame(f);
+    sendFrame(f, PACER_FRAME_SIZE);
 }
 #endif
 
@@ -179,7 +216,7 @@ static void adcSend()
     float pitch = mapAdc(JOY_PITCH_PIN, -1.0f, 1.0f);
     float yaw = mapAdc(JOY_YAW_PIN, -1.0f, 1.0f);
     buildFrame(f, thr, roll, pitch, yaw);
-    sendFrame(f);
+    sendFrame(f, PACER_FRAME_SIZE);
 }
 #endif
 

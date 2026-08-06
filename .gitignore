@@ -63,3 +63,4 @@ Thumbs.db
 
 # Config overrides
 config/local.conf
+tools/pacer-remote/pacer-remote
