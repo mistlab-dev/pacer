@@ -167,6 +167,8 @@ func main() {
 	yaw := flag.Float64("y", 0, "initial yaw -1~1")
 	demo := flag.Bool("demo", false, "run demo mode (auto oscillate)")
 	interactive := flag.Bool("i", true, "interactive stdin commands (t+/r-/z/q)")
+	keyboard := flag.Bool("keyboard", false, "keyboard remote control (raw mode)")
+	telem := flag.Bool("telem", false, "read & display telemetry frames from flight controller")
 	flag.Parse()
 
 	if *portName == "" {
@@ -198,6 +200,15 @@ func main() {
 
 	if *demo {
 		go runDemo(rc)
+	}
+
+	if *keyboard {
+		runKeyboardMode(rc)
+		return
+	}
+
+	if *telem {
+		go readTelemetry(rc)
 	}
 
 	if *interactive {

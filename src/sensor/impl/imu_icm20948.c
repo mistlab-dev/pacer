@@ -11,6 +11,8 @@
  * 寄存器定义、校准逻辑、磁力计读取完全不变。
  */
 
+#define LOG_TAG "ICM"
+
 #include "sensor/imu.h"
 #include "sensor/imu_icm20948.h"
 #include "hal/hal_i2c.h"
@@ -18,13 +20,6 @@
 #include "app/config.h"
 
 #include <string.h>
-
-#if CFG_ENABLE_CONSOLE_LOG && !CFG_UART_PLAIN_DEBUG
-#include "usart_printf.h"
-#define LOG(fmt, ...)  printf(fmt, ##__VA_ARGS__)
-#else
-#define LOG(fmt, ...)  ((void)0)
-#endif
 
 /* ================ 寄存器定义 ================ */
 
@@ -115,7 +110,7 @@ static int icm_init(const imu_config_t *cfg)
 
     /* 1. 打开 I2C */
     if (i2c_open(&self.i2c, cfg->i2c_bus, cfg->i2c_addr) != 0) {
-        LOG("[ICM20948] I2C open failed\r\n");
+        LOGE("[ICM20948] I2C open failed\r\n");
         return -1;
     }
 
@@ -130,11 +125,11 @@ static int icm_init(const imu_config_t *cfg)
     uint8_t id = 0;
     i2c_read_reg(&self.i2c, R0_WHO_AM_I, &id);
     if (id != ICM20948_ID) {
-        LOG("[ICM20948] WHO_AM_I=0x%02x, expected 0x%02x\r\n", id, ICM20948_ID);
+        LOGE("[ICM20948] WHO_AM_I=0x%02x, expected 0x%02x\r\n", id, ICM20948_ID);
         i2c_close(&self.i2c);
         return -2;
     }
-    LOG("[ICM20948] detected, ID=0x%02x\r\n", id);
+    LOGI("[ICM20948] detected, ID=0x%02x\r\n", id);
 
     /* 4. Bank 2: 传感器配置 */
     select_bank(2);
@@ -180,7 +175,7 @@ static int icm_init(const imu_config_t *cfg)
     i2c_write_reg(&self.i2c, R0_PWR_MGMT_2, 0x00);
 
     self.ready = true;
-    LOG("[ICM20948] accel=%dg, gyro=%ddps, rate=%dHz\r\n",
+    LOGI("[ICM20948] accel=%dg, gyro=%ddps, rate=%dHz\r\n",
         cfg->accel_range_g, cfg->gyro_range_dps, cfg->sample_rate_hz);
     return 0;
 }
@@ -199,7 +194,8 @@ static int icm_read(imu_sample_t *out)
 
     uint8_t raw[14];
 
-    select_bank(0);
+    /* Bank 0 已在 icm_init 结束时选定, 无需重复 select_bank(0)
+     * 节省一次 I2C 写事务 (~10μs @400kHz) */
     if (i2c_read_regs(&self.i2c, R0_ACCEL_XOUT_H, raw, 14) < 0)
         return -2;
 
@@ -231,7 +227,7 @@ static int icm_calibrate(int samples)
 {
     if (!self.ready) return -1;
 
-    LOG("[ICM20948] calibrating gyro (%d samples)... keep still!\r\n", samples);
+    LOGI("[ICM20948] calibrating gyro (%d samples)... keep still!\r\n", samples);
 
     vec3_t sum = {0};
     imu_sample_t sample;
@@ -248,7 +244,7 @@ static int icm_calibrate(int samples)
     self.gyro_bias.y = sum.y / samples;
     self.gyro_bias.z = sum.z / samples;
 
-    LOG("[ICM20948] bias = [%.3f, %.3f, %.3f] deg/s\r\n",
+    LOGI("[ICM20948] bias = [%.3f, %.3f, %.3f] deg/s\r\n",
         self.gyro_bias.x, self.gyro_bias.y, self.gyro_bias.z);
     return 0;
 }
@@ -287,7 +283,7 @@ static int icm_calibrate_accel(int samples)
 {
     if (!self.ready) return -1;
 
-    LOG("[ICM20948] calibrating accel (%d samples)... keep level!\r\n", samples);
+    LOGI("[ICM20948] calibrating accel (%d samples)... keep level!\r\n", samples);
 
     vec3_t sum = {0};
     imu_sample_t sample;
@@ -310,7 +306,7 @@ static int icm_calibrate_accel(int samples)
     self.accel_bias.y = raw_mean.y;
     self.accel_bias.z = raw_mean.z - 9.80665f;
 
-    LOG("[ICM20948] accel bias = [%.3f, %.3f, %.3f] m/s²\r\n",
+    LOGI("[ICM20948] accel bias = [%.3f, %.3f, %.3f] m/s²\r\n",
         self.accel_bias.x, self.accel_bias.y, self.accel_bias.z);
     return 0;
 }

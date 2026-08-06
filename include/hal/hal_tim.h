@@ -50,4 +50,11 @@ void hal_tim_pwm_stop_all(void);
  */
 void hal_tim_pwm_start_all(void);
 
+/**
+ * @brief 读取 ESC 通道当前脉宽
+ * @param channel  HAL_ESC_CH_FL / FR / RL / RR
+ * @return 当前脉宽 (μs)
+ */
+uint16_t hal_tim_pwm_get_pulse(int channel);
+
 #endif /* PACER_HAL_TIM_H */

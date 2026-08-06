@@ -39,10 +39,11 @@ float pid_compute(pacer_pid_t *pid, float error, float dt)
     }
     float i = pid->ki * pid->integral;
 
-    /* D (后向差分) */
+    /* D (后向差分, 用乘法代替除法) */
     float d = 0.0f;
     if (dt > 1e-6f) {
-        d = pid->kd * (error - pid->prev_error) / dt;
+        float inv_dt = 1.0f / dt;
+        d = pid->kd * (error - pid->prev_error) * inv_dt;
     }
     pid->prev_error = error;
 

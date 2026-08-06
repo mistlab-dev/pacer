@@ -54,4 +54,18 @@ int  motor_arm(void);
 void motor_disarm(void);
 bool motor_is_armed(void);
 
+/**
+ * @brief ESC 行程校准 (标准 BLHeli 流程)
+ *
+ * motor_calibrate_start():
+ *   输出最大脉宽 (2000us) 到所有通道
+ *   用户断电后重新上电, ESC 记录上限
+ *
+ * motor_calibrate_finish():
+ *   输出最低脉宽 (1000us) 到所有通道
+ *   ESC 记录下限, 校准完成
+ */
+void motor_calibrate_start(void);
+void motor_calibrate_finish(void);
+
 #endif /* PACER_MOTOR_H */

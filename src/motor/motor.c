@@ -98,3 +98,24 @@ bool motor_is_armed(void)
 {
     return esc_armed;
 }
+
+/* ================ ESC 行程校准 ================ */
+
+void motor_calibrate_start(void)
+{
+    /* 校准模式: 直接输出最大脉宽, 不受 arm 状态限制 */
+    for (int i = 0; i < HAL_ESC_CH_COUNT; i++) {
+        hal_tim_pwm_set_pulse(i, CFG_ESC_PULSE_MAX);
+    }
+    printf("[MOTOR] CALIB START: MAX pulse (2000us) to all ESCs\r\n");
+}
+
+void motor_calibrate_finish(void)
+{
+    /* 输出最低脉宽完成校准 */
+    for (int i = 0; i < HAL_ESC_CH_COUNT; i++) {
+        hal_tim_pwm_set_pulse(i, CFG_ESC_PULSE_MIN);
+    }
+    esc_armed = false;
+    printf("[MOTOR] CALIB FINISH: MIN pulse (1000us) set\r\n");
+}

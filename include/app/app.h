@@ -32,6 +32,12 @@ const imu_sample_t *app_get_imu(void);
 bool app_is_emergency(void);
 bool app_is_armed(void);
 bool app_is_flying(void);
+bool app_is_landing(void);
 attitude_ctrl_t   *app_get_att_ctrl(void);
+
+/* 遥测控制 */
+void app_telem_set_enabled(bool enabled);
+bool app_telem_is_enabled(void);
+void app_telem_set_hz(uint8_t hz);
 
 #endif /* PACER_APP_H */

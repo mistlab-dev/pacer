@@ -12,6 +12,13 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/* STM32 HAL 类型前向声明 */
+struct __I2C_HandleTypeDef;
+typedef struct __I2C_HandleTypeDef I2C_HandleTypeDef;
+
+/* I2C1 全局句柄 (定义在 hal_i2c.c) */
+extern I2C_HandleTypeDef hi2c1;
+
 /* I2C 设备句柄 */
 typedef struct {
     void    *hi2c;      /* STM32 I2C_HandleTypeDef* */

@@ -16,6 +16,7 @@
 
 #include "app/app.h"
 #include "app/config.h"
+#include "app/runtime_config.h"
 #include "app/cli.h"
 #include "sensor/imu.h"
 #include "sensor/imu_icm20948.h"
@@ -40,6 +41,8 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+
+#include "hal/dwt.h"
 
 /* ================ 全局状态 ================ */
 
@@ -72,15 +75,19 @@ static struct {
 
 static void check_safety(void)
 {
+    /* 缓存电池状态, 避免重复计算 */
+    battery_status_t bat = battery_get_status();
+    float bat_voltage = battery_get_voltage();
+
     /* 1. 倾斜保护 */
     float tilt = sqrtf(g.attitude.roll * g.attitude.roll +
                        g.attitude.pitch * g.attitude.pitch);
-    if (tilt > CFG_QUAD_MAX_TILT_EMERGENCY && g.flying) {
+    if (tilt > runtime_config_get()->max_tilt_emergency && g.flying) {
 #if CFG_UART_PLAIN_DEBUG
         uart_puts("SAFETY EMERGENCY\r\n");
 #else
-        log_printf("[SAFETY] tilt %.1f > %d → EMERGENCY\r\n",
-               tilt, CFG_QUAD_MAX_TILT_EMERGENCY);
+        log_printf("[SAFETY] tilt %.1f > %.0f → EMERGENCY\r\n",
+               tilt, runtime_config_get()->max_tilt_emergency);
 #endif
         quad_mixer_stop(&g.mixer);
         motor_stop_all();
@@ -91,13 +98,11 @@ static void check_safety(void)
     }
 
     /* 2. 电池低压保护 */
-    battery_status_t bat = battery_get_status();
     if (bat == BATTERY_CRITICAL && g.flying) {
 #if CFG_UART_PLAIN_DEBUG
         uart_puts("SAFETY BATTERY CRITICAL\r\n");
 #else
-        log_printf("[SAFETY] battery %.1fV CRITICAL → auto-land\r\n",
-               battery_get_voltage());
+        log_printf("[SAFETY] battery %.1fV CRITICAL → auto-land\r\n", bat_voltage);
 #endif
         g.landing = true;
     } else if (bat == BATTERY_WARNING) {
@@ -162,12 +167,16 @@ static void ctrl_task(void *arg)
 
     TickType_t last = xTaskGetTickCount();
     const TickType_t period = pdMS_TO_TICKS(1000 / CFG_CONTROL_HZ);
+    uint32_t frame_count = 0;
+    uint32_t overrun_count = 0;
+    uint32_t max_us = 0;
 
     while (g.running) {
 #if !CFG_UART_PLAIN_DEBUG
         watchdog_kick();
 #endif
 
+        uint32_t t0 = DWT->CYCCNT;
         vTaskDelayUntil(&last, period);
 
         /* 1. IMU */
@@ -244,6 +253,22 @@ static void ctrl_task(void *arg)
             motor_stop_all();
         }
         /* emergency: 已停机, 等待重启 */
+
+        /* 控制环耗时统计 (每 500 帧输出一次) */
+        {
+            uint32_t elapsed_us = dwt_cyc_to_us_u32(DWT->CYCCNT - t0);
+            frame_count++;
+            if (elapsed_us > max_us) max_us = elapsed_us;
+            /* 2.5ms = 2500μs 是 400Hz 的预算 */
+            if (elapsed_us > 2500) overrun_count++;
+            if ((frame_count % 500) == 0) {
+                log_printf("[CTRL] frame=%lu max=%luus overrun=%lu\r\n",
+                       (unsigned long)frame_count,
+                       (unsigned long)max_us,
+                       (unsigned long)overrun_count);
+                max_us = 0;
+            }
+        }
     }
 
     motor_stop_all();
@@ -363,6 +388,24 @@ static void rx_task(void *arg)
 
 /* ================ 遥测任务 (1Hz 固定字符串) ================ */
 
+/* 遥测流式输出状态 (定义在 telem_task/tprintf 前, 避免未声明使用) */
+typedef struct {
+    bool     enabled;
+    uint8_t  hz;
+    uint32_t last_ms;
+    uint32_t frame_id;
+} telem_state_t;
+
+static telem_state_t g_telem = {
+    .enabled  = false,
+    .hz       = 10,
+    .last_ms  = 0,
+    .frame_id = 0,
+};
+
+static void telem_send_frame(void);      /* CSV 流 (联调模式) */
+static void telem_send_wireless(void);   /* 二进制帧 → USART3 无线回传 */
+
 static void telem_task(void *arg)
 {
     (void)arg;
@@ -373,7 +416,17 @@ static void telem_task(void *arg)
 
     while (g.running) {
 #if CFG_UART_PLAIN_DEBUG
-        uart_puts("PACER ALIVE\r\n");
+        /* PLAIN_DEBUG: 遥测流式输出 */
+        if (g_telem.enabled) {
+            uint32_t now = HAL_GetTick();
+            uint32_t interval = 1000 / g_telem.hz;
+            if ((now - g_telem.last_ms) >= interval) {
+                telem_send_frame();
+                g_telem.last_ms = now;
+            }
+        } else {
+            uart_puts("PACER ALIVE\r\n");
+        }
 #endif
 #if !CFG_UART_PLAIN_DEBUG
         watchdog_kick();
@@ -403,7 +456,7 @@ static void telem_task(void *arg)
 #if CFG_UART_PLAIN_DEBUG
         uart_puts("PACER ALIVE\r\n");
 #else
-        /* 二进制遥测帧 (20 字节) */
+        /* 二进制遥测帧 (20 字节) → USART1 调试口 */
         {
             telemetry_data_t td;
             td.roll_deg  = g.attitude.roll;
@@ -421,6 +474,11 @@ static void telem_task(void *arg)
             uart_write_bytes(frame, TELEM_FRAME_SIZE);
         }
 
+#endif
+
+        /* 二进制遥测帧 → USART3 (机载 ESP32 → 电脑), 无线回传 */
+        telem_send_wireless();
+
 #ifdef TELEMETRY_FALLBACK_LOG
         /* 保留文本日志作为调试冗余 (可选, 默认关闭) */
         log_printf("[T] %s%s%s | R:%.1f P:%.1f Y:%.1f | thr:%.2f rc:%d | bat:%.1fV\r\n",
@@ -431,7 +489,6 @@ static void telem_task(void *arg)
                g.rc.throttle,
                remote_is_connected(),
                battery_get_voltage());
-#endif
 #endif
     }
 
@@ -485,6 +542,75 @@ static void remote_debug_print_status(void)
     uart_puts(buf);
 }
 
+void app_telem_set_enabled(bool enabled) { g_telem.enabled = enabled; }
+bool app_telem_is_enabled(void)          { return g_telem.enabled; }
+void app_telem_set_hz(uint8_t hz)        { if (hz >= 1 && hz <= 100) g_telem.hz = hz; }
+
+/**
+ * @brief CSV 遥测帧输出
+ *
+ * T,<frame_id>,<ms>,<arm>,<fly>,<emg>,
+ * <roll>,<pitch>,<yaw>,
+ * <ax>,<ay>,<az>,<gx>,<gy>,<gz>,
+ * <thr>,<rc_r>,<rc_p>,<rc_y>,
+ * <fl>,<fr>,<rl>,<rr>,
+ * <bat_v>,<bat_st>
+ */
+static void telem_send_frame(void)
+{
+    const attitude_t *att = app_get_attitude();
+    const imu_sample_t *imu = app_get_imu();
+    remote_cmd_t rc;
+    remote_get_cmd(&rc);
+
+    printf(
+        "T,%lu,%lu,%d,%d,%d,"
+        "%.2f,%.2f,%.2f,"
+        "%.3f,%.3f,%.3f,"
+        "%.2f,%.2f,%.2f,"
+        "%.2f,%.2f,%.2f,%.2f,"
+        "%d,%d,%d,%d,"
+        "%.2f,%d"
+        "\r\n",
+        (unsigned long)g_telem.frame_id,
+        (unsigned long)HAL_GetTick(),
+        app_is_armed() ? 1 : 0,
+        app_is_flying() ? 1 : 0,
+        app_is_emergency() ? 1 : 0,
+        att->roll, att->pitch, att->yaw,
+        imu->accel.x, imu->accel.y, imu->accel.z,
+        imu->gyro.x, imu->gyro.y, imu->gyro.z,
+        rc.throttle, rc.roll, rc.pitch, rc.yaw,
+        hal_tim_pwm_get_pulse(0), hal_tim_pwm_get_pulse(1),
+        hal_tim_pwm_get_pulse(2), hal_tim_pwm_get_pulse(3),
+        battery_get_voltage(), (int)battery_get_status()
+    );
+    g_telem.frame_id++;
+}
+
+/**
+ * @brief 二进制遥测帧 → USART3 TX (机载 ESP32 无线回传电脑)
+ * @note 复用 telemetry_encode (20B 帧), 与 USART1 调试口帧一致.
+ *       调用频率受 telem_task 的 1s 循环节流 (~1Hz).
+ */
+static void telem_send_wireless(void)
+{
+    telemetry_data_t td;
+    td.roll_deg  = g.attitude.roll;
+    td.pitch_deg = g.attitude.pitch;
+    td.yaw_deg   = g.attitude.yaw;
+    td.throttle  = g.rc.throttle;
+    td.voltage   = battery_get_voltage();
+    td.armed     = g.armed;
+    td.flying    = g.flying;
+    td.emergency = g.emergency;
+    td.imu_ok    = g.imu_ok;
+
+    uint8_t frame[TELEM_FRAME_SIZE];
+    telemetry_encode(frame, &td);
+    remote_send_telem(frame, TELEM_FRAME_SIZE);
+}
+
 static void link_debug_run_loop(void)
 {
     const uint32_t imu_hz = CFG_IMU_DEBUG ? (uint32_t)CFG_IMU_DEBUG_HZ : 0U;
@@ -492,17 +618,83 @@ static void link_debug_run_loop(void)
     const uint32_t loop_hz = (imu_hz > rc_hz) ? imu_hz : rc_hz;
     const uint32_t delay_ms = (loop_hz > 0U) ? (1000U / loop_hz) : 100U;
     const float dt = 1.0f / (float)loop_hz;
-    uint32_t imu_tick = 0;
-    uint32_t rc_tick  = 0;
+    uint32_t tick = 0;
     uint32_t err_count = 0;
 
-    uart_puts("PACER LINK DEBUG ON\r\n");
-    while (g.running) {
-        imu_tick++;
-        rc_tick++;
+    /* CLI 缓冲 */
+    static char cli_buf[128];
+    static uint8_t cli_idx = 0;
 
+    uart_puts("PACER LINK DEBUG ON\r\n");
+    uart_puts("Type 'help' for CLI commands\r\n");
+
+    while (g.running) {
+        tick++;
+
+        /* --- CLI 处理 (每个 tick 都检查) --- */
+        {
+            uint8_t b;
+            while (HAL_UART_Receive(get_debug_uart(), &b, 1, 0) == HAL_OK) {
+                if (b == '\r' || b == '\n') {
+                    if (cli_idx > 0) {
+                        cli_buf[cli_idx] = '\0';
+                        /* 重用 cli_process_line — 但它在 cli.c 中是 static。
+                         * 这里直接调用 printf 提示，用户需用正式 CLI。
+                         * 改进: 直接内联简单命令处理 */
+                        if (strcmp(cli_buf, "help") == 0 || strcmp(cli_buf, "?") == 0) {
+                            uart_puts("\r\nCommands: help status scan sysinfo mem\r\n"
+                                       "  pid set reset imu motor calib reboot\r\n");
+                        } else if (strcmp(cli_buf, "status") == 0) {
+                            printf("R=%.1f P=%.1f Y=%.1f arm=%d fly=%d bat=%.1fV\r\n",
+                                   g.attitude.roll, g.attitude.pitch, g.attitude.yaw,
+                                   g.armed, g.flying, battery_get_voltage());
+                        } else if (strcmp(cli_buf, "scan") == 0) {
+                            I2C_HandleTypeDef *hi2c = &hi2c1;
+                            uart_puts("I2C1: ");
+                            for (uint8_t a = 1; a < 127; a++) {
+                                if (HAL_I2C_IsDeviceReady(hi2c, (a<<1), 1, 50) == HAL_OK) {
+                                    char tb[8];
+                                    snprintf(tb, sizeof(tb), "0x%02X ", a);
+                                    uart_puts(tb);
+                                }
+                            }
+                            uart_puts("\r\n");
+                        } else if (strcmp(cli_buf, "sysinfo") == 0) {
+                            printf("MCU=%s MHz=%lu tick=%lu CYCCNT=%lu\r\n",
+                                   TARGET_MCU,
+                                   (unsigned long)(SystemCoreClock/1000000UL),
+                                   (unsigned long)HAL_GetTick(),
+                                   (unsigned long)DWT->CYCCNT);
+                        } else if (strcmp(cli_buf, "imu") == 0) {
+                            imu_sample_t s;
+                            uint32_t t0 = DWT->CYCCNT;
+                            if (imu_read(&s) == 0) {
+                                attitude_t a = filter_get_attitude();
+                                uint32_t us = dwt_cyc_to_us_u32(DWT->CYCCNT - t0);
+                                printf("ax=%.3f ay=%.3f az=%.3f gx=%.2f gy=%.2f gz=%.2f "
+                                       "R=%.1f P=%.1f Y=%.1f (%lu us)\r\n",
+                                       s.accel.x, s.accel.y, s.accel.z,
+                                       s.gyro.x, s.gyro.y, s.gyro.z,
+                                       a.roll, a.pitch, a.yaw, (unsigned long)us);
+                            }
+                        } else {
+                            uart_puts("?\r\n");
+                        }
+                        uart_puts("> ");
+                        cli_idx = 0;
+                    }
+                } else if (b == 0x7F || b == '\b') {
+                    if (cli_idx > 0) cli_idx--;
+                } else if (cli_idx < sizeof(cli_buf) - 1) {
+                    cli_buf[cli_idx++] = (char)b;
+                }
+            }
+        }
+
+        /* --- IMU 数据输出 --- */
 #if CFG_IMU_DEBUG
-        if (g.imu_ok && (imu_hz == 0U || (imu_tick % (loop_hz / imu_hz)) == 0U)) {
+        if (g.imu_ok && (imu_hz == 0U || (tick % (loop_hz / imu_hz)) == 0U)) {
+            uint32_t t0 = DWT->CYCCNT;
             if (imu_read(&g.imu_sample) != 0) {
                 err_count++;
                 if ((err_count % loop_hz) == 1U) {
@@ -510,13 +702,17 @@ static void link_debug_run_loop(void)
                 }
             } else {
                 g.attitude = filter_update(&g.imu_sample, dt);
+                uint32_t us = dwt_cyc_to_us_u32(DWT->CYCCNT - t0);
                 imu_debug_print_sample(&g.imu_sample, &g.attitude);
+                /* 追加读取耗时 */
+                printf(" T_read=%luus\r\n", (unsigned long)us);
             }
         }
 #endif
 
+        /* --- 遥控状态输出 --- */
 #if CFG_REMOTE_DEBUG
-        if (rc_hz == 0U || (rc_tick % (loop_hz / rc_hz)) == 0U) {
+        if (rc_hz == 0U || (tick % (loop_hz / rc_hz)) == 0U) {
             remote_cmd_t rc_new;
             if (remote_poll(&rc_new) == 0) {
                 g.rc = rc_new;
@@ -527,6 +723,9 @@ static void link_debug_run_loop(void)
 #endif
 
         HAL_Delay(delay_ms);
+
+        /* 刷新环形日志缓冲区 (非阻塞输出) */
+        log_flush();
     }
 }
 
@@ -538,11 +737,32 @@ int app_init(void)
 {
     memset(&g, 0, sizeof(g));
 
+    /* DWT 周期计数器 — 精确计时 */
+    dwt_init();
+
     /* HAL 基础 */
     hal_gpio_init();
     usart_printf_init();
 #if CFG_UART_PLAIN_DEBUG
     uart_puts("PACER INIT START\r\n");
+    /* PLAIN_DEBUG 模式也启用 CLI — 方便调试交互 */
+    cli_init();
+    /* I2C 自动扫描 — 快速验证传感器连接 */
+    {
+        I2C_HandleTypeDef *hi2c = &hi2c1;
+        uint8_t found = 0;
+        uart_puts("I2C1 scan: ");
+        for (uint8_t addr = 1; addr < 127; addr++) {
+            if (HAL_I2C_IsDeviceReady(hi2c, (addr << 1), 1, 50) == HAL_OK) {
+                char buf[16];
+                snprintf(buf, sizeof(buf), "0x%02X ", addr);
+                uart_puts(buf);
+                found++;
+            }
+        }
+        if (found == 0) uart_puts("(none)");
+        uart_puts("\r\n");
+    }
 #else
     printf("\r\n=== PACER v3.0 (STM32H743) ===\r\n");
 #endif
@@ -628,7 +848,8 @@ int app_init(void)
 #endif
 #endif
 
-    /* CLI (排查串口阶段先关闭，避免 printf 干扰) */
+    /* CLI (排查串口阶段先关闭，避免 printf 干扰)
+     * PLAIN_DEBUG 模式已在前面初始化 */
 #if !CFG_UART_PLAIN_DEBUG
     cli_init();
 #endif
@@ -648,7 +869,7 @@ int app_init(void)
 
     /* 空板联调阶段暂不启 IWDG，避免阻塞外设导致反复复位 */
 #if !CFG_UART_PLAIN_DEBUG
-    watchdog_init(CFG_WATCHDOG_TIMEOUT_MS);
+    watchdog_init((uint32_t)runtime_config_get()->watchdog_timeout_ms);
 #endif
 
     return 0;
@@ -721,4 +942,5 @@ const imu_sample_t *app_get_imu(void)    { return &g.imu_sample; }
 bool app_is_emergency(void)              { return g.emergency; }
 bool app_is_armed(void)                  { return g.armed; }
 bool app_is_flying(void)                 { return g.flying; }
+bool app_is_landing(void)                { return g.landing; }
 attitude_ctrl_t *app_get_att_ctrl(void)  { return &g.att_ctrl; }

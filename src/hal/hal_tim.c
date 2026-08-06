@@ -148,3 +148,9 @@ void hal_tim_pwm_start_all(void)
     __HAL_TIM_MOE_ENABLE(&htim1);
     pwm_running = true;
 }
+
+uint16_t hal_tim_pwm_get_pulse(int channel)
+{
+    if (channel < 0 || channel >= HAL_ESC_CH_COUNT) return 0;
+    return esc_pulse[channel];
+}

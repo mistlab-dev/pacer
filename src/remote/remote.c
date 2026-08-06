@@ -17,17 +17,14 @@
 #include "remote/remote.h"
 #include "remote/remote_fsm.h"
 #include "app/config.h"
+#include "app/runtime_config.h"
+#include "usart_printf.h"
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include <string.h>
 
-#if CFG_ENABLE_CONSOLE_LOG && !CFG_UART_PLAIN_DEBUG
-#include "usart_printf.h"
-#define LOG(fmt, ...)  printf(fmt, ##__VA_ARGS__)
-#else
-#define LOG(fmt, ...)  ((void)0)
-#endif
+#define LOG_TAG "RC"
 
 /* ================ 内部状态 ================ */
 
@@ -79,7 +76,7 @@ static void remote_uart_init(void)
     huart3.Init.OverSampling = UART_OVERSAMPLING_16;
 
     if (HAL_UART_Init(&huart3) != HAL_OK) {
-        LOG("[REMOTE] UART3 init FAILED!\r\n");
+        LOGE("[REMOTE] UART3 init FAILED!\r\n");
         return;
     }
 
@@ -87,7 +84,7 @@ static void remote_uart_init(void)
     HAL_NVIC_SetPriority(USART3_IRQn, 6, 0);
     HAL_NVIC_EnableIRQ(USART3_IRQn);
 
-    LOG("[REMOTE] UART3 init OK\r\n");
+    LOGI("[REMOTE] UART3 init OK\r\n");
 }
 
 static void remote_uart_start(void)
@@ -104,7 +101,7 @@ void remote_init(void)
 
     remote_uart_init();
     remote_uart_start();
-    LOG("[REMOTE] UART3 ready, baud=%d\r\n", CFG_REMOTE_UART_BAUD);
+    LOGI("[REMOTE] UART3 ready, baud=%d\r\n", CFG_REMOTE_UART_BAUD);
 }
 
 void remote_deinit(void)
@@ -126,7 +123,7 @@ int remote_poll(remote_cmd_t *out)
 bool remote_is_connected(void)
 {
     uint32_t elapsed = (HAL_GetTick() - g.last_rx_ms);
-    uint32_t timeout_ms = (uint32_t)(CFG_NO_SIGNAL_TIMEOUT_SEC * 1000.0f);
+    uint32_t timeout_ms = (uint32_t)(runtime_config_get()->no_signal_timeout_s * 1000.0f);
     return g.connected && (elapsed < timeout_ms);
 }
 
@@ -151,3 +148,18 @@ void remote_get_stats(remote_stats_t *out)
     out->connected   = remote_is_connected();
     taskEXIT_CRITICAL();
 }
+
+/* ================ 遥测回传 (USART3 TX → 机载 ESP32) ================ */
+
+/* 简单的发送互斥: USART3 TX 只由遥测任务调用, 与 RX 中断不冲突 */
+bool remote_send_telem(const uint8_t *frame, uint16_t len)
+{
+    if (!frame || len == 0) {
+        return false;
+    }
+    if (HAL_UART_Transmit(&huart3, (uint8_t *)frame, len, 20) != HAL_OK) {
+        return false;
+    }
+    return true;
+}
+

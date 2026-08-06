@@ -63,4 +63,14 @@ void remote_get_stats(remote_stats_t *out);
 void remote_uart_rx_callback(uint8_t b);
 extern uint8_t rx_byte;
 
+/* ---- USART3 发送 (遥测回传) ---- */
+
+/**
+ * @brief 通过 USART3 TX 发送遥测帧 (机载 ESP32 转发回电脑)
+ * @param frame  遥测帧 buffer
+ * @param len    帧长度 (应 = TELEM_FRAME_SIZE 20)
+ * @retval true  成功
+ */
+bool remote_send_telem(const uint8_t *frame, uint16_t len);
+
 #endif /* PACER_REMOTE_H */

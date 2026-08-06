@@ -37,7 +37,16 @@ void imu_deinit(void)
 int imu_read(imu_sample_t *out)
 {
     if (!g_driver.read) return -1;
-    return g_driver.read(out);
+
+    /* I2C 偶发错误重试 (工厂噪声、总线竞争等) */
+    static const int k_max_retries = 2;
+    int rc;
+    for (int attempt = 0; attempt <= k_max_retries; attempt++) {
+        rc = g_driver.read(out);
+        if (rc == 0) break;
+    }
+
+    return rc;
 }
 
 int imu_calibrate_gyro(int samples)

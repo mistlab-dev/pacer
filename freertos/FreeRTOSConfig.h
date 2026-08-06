@@ -55,9 +55,19 @@
 #define configMAX_COROUTINE_PRIORITIES          2
 
 /* ============ 调试配置 ============ */
-#define configGENERATE_RUN_TIME_STATS           0
-#define configUSE_TRACE_FACILITY                0
-#define configUSE_STATS_FORMATTING_FUNCTIONS    0
+#define configGENERATE_RUN_TIME_STATS           1
+#define configUSE_TRACE_FACILITY                1
+#define configUSE_STATS_FORMATTING_FUNCTIONS    1
+
+/* run time stats 时间戳: 用 DWT CYCCNT.
+ * 通过函数读取, 避免在 FreeRTOS 内核 (tasks.c) 里引入 HAL 依赖.
+ * 实现见 src/hal/dwt.c (新增) */
+extern unsigned long pacer_run_time_cnt(void);
+#define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS()  dwt_run_time_init()
+#define portGET_RUN_TIME_COUNTER_VALUE()          pacer_run_time_cnt()
+
+/* DWT 用 CYCCNT, 无需外部定时器; 该宏由 FreeRTOS 在调度器启动时调用一次 */
+extern void dwt_run_time_init(void);
 
 /* ============ 中断嵌套配置 ============ */
 #define configPRIO_BITS                         4       /* STM32H7 NVIC PRIO_BITS */
@@ -84,8 +94,6 @@
 #define INCLUDE_xTimerGetTimerDaemonTaskHandle  1
 #define INCLUDE_pcTaskGetName                   1
 
-/* ============ Cortex-M7 特定宏 ============ */
-#define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS()
-#define portGET_RUN_TIME_COUNTER_VALUE()         0
+/* run time stats 宏已在文件上方定义 (用 DWT CYCCNT) */
 
 #endif /* FREERTOS_CONFIG_H */

@@ -53,6 +53,7 @@ set(PACER_SOURCES
 
     src/main.c
     src/hal/usart_printf.c
+    src/hal/dwt.c
     src/hal/system_stm32h7xx.c
     src/hal/syscalls.c
     stm32hal/stm32h7xx_it.c
@@ -107,6 +108,7 @@ set(PACER_SOURCES
     src/telemetry/telemetry.c
     src/app/app.c
     src/app/cli.c
+    src/app/runtime_config.c
 )
 
 add_compile_definitions(

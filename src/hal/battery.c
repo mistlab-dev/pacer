@@ -15,6 +15,7 @@
  */
 
 #include "hal/battery.h"
+#include "app/runtime_config.h"
 #include "app/config.h"
 #include "stm32h7xx_hal.h"
 
@@ -99,7 +100,8 @@ float battery_get_voltage(void)
 
 battery_status_t battery_get_status(void)
 {
-    if (g_voltage < CFG_BATTERY_CRITICAL_V) return BATTERY_CRITICAL;
-    if (g_voltage < CFG_BATTERY_WARNING_V)  return BATTERY_WARNING;
+    runtime_config_t *cfg = runtime_config_get();
+    if (g_voltage < cfg->battery_crit_v) return BATTERY_CRITICAL;
+    if (g_voltage < cfg->battery_warn_v)  return BATTERY_WARNING;
     return BATTERY_OK;
 }

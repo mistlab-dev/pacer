@@ -133,6 +133,7 @@
 
 #define CFG_USE_MADGWICK           1      /* 1=Madgwick, 0=互补滤波 */
 #define CFG_ENABLE_CONSOLE_LOG     1      /* UART 调试打印 */
+#define CFG_UART_TX_DMA            1      /* 1=调试口发送用 DMA (不阻塞控制环); 0=阻塞轮询 */
 #define CFG_UART_PLAIN_DEBUG       1      /* 1=联调模式；IMU+遥控验证通过后改 0 启飞控 */
 #define CFG_IMU_DEBUG              1      /* PLAIN_DEBUG 时周期打印 IMU/姿态 */
 #define CFG_IMU_DEBUG_HZ           10     /* IMU 调试输出频率 (Hz) */
