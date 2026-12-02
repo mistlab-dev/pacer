@@ -39,5 +39,6 @@ attitude_ctrl_t   *app_get_att_ctrl(void);
 void app_telem_set_enabled(bool enabled);
 bool app_telem_is_enabled(void);
 void app_telem_set_hz(uint8_t hz);
+uint8_t app_telem_get_hz(void);
 
 #endif /* PACER_APP_H */

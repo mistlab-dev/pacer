@@ -545,6 +545,7 @@ static void remote_debug_print_status(void)
 void app_telem_set_enabled(bool enabled) { g_telem.enabled = enabled; }
 bool app_telem_is_enabled(void)          { return g_telem.enabled; }
 void app_telem_set_hz(uint8_t hz)        { if (hz >= 1 && hz <= 100) g_telem.hz = hz; }
+uint8_t app_telem_get_hz(void)           { return g_telem.hz; }
 
 /**
  * @brief CSV 遥测帧输出

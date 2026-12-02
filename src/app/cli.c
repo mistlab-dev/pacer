@@ -773,9 +773,9 @@ static void cmd_config(int argc, char **argv)
 static void cmd_telem(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("\r\n[TELEM] %s @ %d Hz\r\n",
+        printf("\r\n[TELEM] %s @ %u Hz\r\n",
                app_telem_is_enabled() ? "ON" : "OFF",
-               10);  /* TODO: 读取实际 Hz */
+               (unsigned)app_telem_get_hz());
         printf("  telem on [hz]   Enable CSV stream\r\n");
         printf("  telem off      Disable stream\r\n");
         printf("  telem hz <n>   Set rate (1~100)\r\n");
