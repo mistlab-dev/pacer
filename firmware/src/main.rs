@@ -20,6 +20,9 @@ use stm32h7xx_hal::{
     independent_watchdog::IndependentWatchdog, pac, prelude::*, pwr::PwrExt, time::Hertz,
 };
 
+/// USART1 @115200 (对应 CFG_DEBUG_UART_BAUD)
+const CFG_DEBUG_UART_BAUD: u32 = 115_200;
+
 /// IWDG 500ms (对应 CFG_WATCHDOG_TIMEOUT_MS)
 const WATCHDOG_TIMEOUT_MS: u32 = 500;
 

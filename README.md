@@ -32,7 +32,9 @@ firmware/             STM32H743 固件
 
 - [x] **阶段一（骨架）**：HSI→PLL 256MHz、PE1 LED、IWDG 500ms、DWT
 - [x] **阶段二（算法层）**：pacer-core 全部移植 + 单测通过（25 项）
-- [ ] **阶段三（传感器）**：I2C1 + ICM20948/AK09916 驱动（寄存器流程按 C 版）
+- [x] **阶段三（传感器）**：ICM20948/AK09916 驱动（embedded-hal I2c trait，
+  寄存器流程按 C 版；bank 感知 mock I2C 宿主机单测）+ 固件接入 I2C1 (PB6/PB7 @400kHz)
+  + USART1 (PA9/PA10 @115200) 输出 + I2C 总线扫描（对照 C 版联调流程）
 - [ ] **阶段四（执行器）**：TIM1 CH1-4 PWM（1MHz 计数 / 50Hz / 1000-2000μs）+ ADC1 电池
 - [ ] **阶段五（通信）**：USART1 CLI（协议不变）+ USART3 遥控/无线回传
 - [ ] **阶段六（闭环）**：RTIC 三任务（ctrl 400Hz / rx 200Hz / telem）+ 安全链

@@ -14,11 +14,9 @@ bench = false
 pacer-core = { path = "../crates/pacer-core" }
 cortex-m = "0.7"
 cortex-m-rt = "0.7"
-cortex-m-rtic = "1.1"
 stm32h7xx-hal = { version = "0.16", features = ["stm32h743v", "rt"] }
 embedded-hal = "1.0"
 libm = "0.2"
 panic-halt = "0.2"
-
-# 调试/遥测输出
 heapless = "0.8"
+nb = "1.1"

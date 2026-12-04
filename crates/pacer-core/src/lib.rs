@@ -5,9 +5,13 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 pub mod attitude;
 pub mod config;
 pub mod filter;
+pub mod icm20948;
 pub mod imu_types;
 pub mod math_util;
 pub mod pid;
