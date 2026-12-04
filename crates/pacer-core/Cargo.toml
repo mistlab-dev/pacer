@@ -1,0 +1,10 @@
+[package]
+name = "pacer-core"
+version.workspace = true
+edition.workspace = true
+description = "PACER flight control core: pure algorithms, no hardware dependency (port of C pid/filter/attitude/quad_mixer/telemetry/remote_fsm)"
+
+[dependencies]
+libm = "0.2"
+
+[dev-dependencies]

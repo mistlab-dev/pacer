@@ -1,0 +1,24 @@
+[package]
+name = "pacer-firmware"
+version.workspace = true
+edition.workspace = true
+description = "PACER flight control firmware for STM32H743 (Rust + RTIC + embedded-hal, replacement of C FreeRTOS firmware)"
+
+[[bin]]
+name = "pacer"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+pacer-core = { path = "../crates/pacer-core" }
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+cortex-m-rtic = "1.1"
+stm32h7xx-hal = { version = "0.16", features = ["stm32h743v", "rt"] }
+embedded-hal = "1.0"
+libm = "0.2"
+panic-halt = "0.2"
+
+# 调试/遥测输出
+heapless = "0.8"

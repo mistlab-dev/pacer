@@ -1,0 +1,331 @@
+//! 姿态滤波器 — 逐行移植自 C 版 `src/filter/filter.c`
+//!
+//! Madgwick 梯度下降姿态估计 (加速度 + 磁力计) 或一阶互补滤波。
+
+use crate::imu_types::{Attitude, ImuSample};
+use crate::math_util::{asinf, atan2f, cosf, deg2rad, fabsf, rad2deg, sinf, sqrtf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterType {
+    Madgwick,
+    Complementary,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FilterConfig {
+    pub kind: FilterType,
+    /// Madgwick beta (C 默认 0.1)
+    pub beta: f32,
+    /// 互补滤波 alpha (C 默认 0.98)
+    pub alpha: f32,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        // C: FILTER_CONFIG_DEFAULT + app_init 里 CFG_USE_MADGWICK=1 → beta 0.1
+        FilterConfig {
+            kind: FilterType::Madgwick,
+            beta: 0.1,
+            alpha: 0.98,
+        }
+    }
+}
+
+/// 滤波器状态 (对应 C filter.c 的 static struct g)
+#[derive(Debug, Clone)]
+pub struct Filter {
+    cfg: FilterConfig,
+    att: Attitude,
+    /// Madgwick 四元数 q = {w, x, y, z}
+    q: [f32; 4],
+    /// 互补滤波上一帧角度
+    comp_roll: f32,
+    comp_pitch: f32,
+    comp_yaw: f32,
+}
+
+impl Filter {
+    /// 对应 C `filter_init`
+    pub fn new(cfg: FilterConfig) -> Self {
+        Filter {
+            cfg,
+            att: Attitude::default(),
+            q: [1.0, 0.0, 0.0, 0.0],
+            comp_roll: 0.0,
+            comp_pitch: 0.0,
+            comp_yaw: 0.0,
+        }
+    }
+
+    /// 对应 C `filter_init_with_accel` — 用第一帧加速度估算初始姿态
+    pub fn init_with_accel(&mut self, first_sample: &ImuSample) {
+        self.init_attitude_from_accel(first_sample);
+    }
+
+    /// 对应 C `filter_reset`
+    pub fn reset(&mut self) {
+        self.q = [1.0, 0.0, 0.0, 0.0];
+        self.comp_roll = 0.0;
+        self.comp_pitch = 0.0;
+        self.comp_yaw = 0.0;
+        self.att = Attitude::default();
+    }
+
+    /// 对应 C `filter_update`
+    pub fn update(&mut self, sample: &ImuSample, dt: f32) -> Attitude {
+        match self.cfg.kind {
+            FilterType::Madgwick => self.madgwick_update(sample, dt),
+            FilterType::Complementary => self.complementary_update(sample, dt),
+        }
+    }
+
+    /// 对应 C `filter_get_attitude`
+    pub fn attitude(&self) -> Attitude {
+        self.att
+    }
+
+    /// 用加速度计估算初始姿态, 初始化四元数 (静止时 accel 即重力方向)
+    fn init_attitude_from_accel(&mut self, sample: &ImuSample) {
+        let ax = sample.accel.x;
+        let ay = sample.accel.y;
+        let az = sample.accel.z;
+
+        let norm = sqrtf(ax * ax + ay * ay + az * az);
+        if norm < 0.001 {
+            return;
+        }
+
+        let roll = rad2deg(atan2f(ay, az));
+        let pitch = rad2deg(atan2f(-ax, sqrtf(ay * ay + az * az)));
+
+        let roll_rad = deg2rad(roll);
+        let pitch_rad = deg2rad(pitch);
+
+        /* 从 roll/pitch 构造四元数: ZYX 顺序 (yaw=0) */
+        let cr = cosf(roll_rad * 0.5);
+        let sr = sinf(roll_rad * 0.5);
+        let cp = cosf(pitch_rad * 0.5);
+        let sp = sinf(pitch_rad * 0.5);
+
+        self.q = [cr * cp, sr * cp, cr * sp, -sr * sp];
+        self.comp_roll = roll;
+        self.comp_pitch = pitch;
+        self.comp_yaw = 0.0;
+        self.att = Attitude { roll, pitch, yaw: 0.0 };
+    }
+
+    /// Madgwick 梯度下降姿态估计 (完整版: 加速度 + 磁力计)
+    ///
+    /// 参考: Sebastian Madgwick 2010, beta 控制修正强度。
+    fn madgwick_update(&mut self, s: &ImuSample, dt: f32) -> Attitude {
+        let q = &mut self.q;
+        let mut w = q[0];
+        let mut x = q[1];
+        let mut y = q[2];
+        let mut z = q[3];
+
+        let gx = deg2rad(s.gyro.x);
+        let gy = deg2rad(s.gyro.y);
+        let gz = deg2rad(s.gyro.z);
+
+        let mut ax = s.accel.x;
+        let mut ay = s.accel.y;
+        let az = s.accel.z;
+        let mut mx = s.mag.x;
+        let mut my = s.mag.y;
+        let mz = s.mag.z;
+
+        /* 有磁力计数据才做磁融合 */
+        let mut have_mag = fabsf(mx) > 0.001 || fabsf(my) > 0.001 || fabsf(mz) > 0.001;
+
+        /* 加速度归一化 */
+        let a_norm = sqrtf(ax * ax + ay * ay + az * az);
+        if a_norm < 0.001 {
+            return self.att;
+        }
+        let inv_a = 1.0 / a_norm;
+        ax *= inv_a;
+        ay *= inv_a;
+
+        /* 磁力归一化 */
+        let mut mx_norm = mx;
+        let mut my_norm = my;
+        let mut mz_norm = mz;
+        if have_mag {
+            let m_norm = sqrtf(mx * mx + my * my + mz * mz);
+            if m_norm > 0.001 {
+                let inv_m = 1.0 / m_norm;
+                mx_norm *= inv_m;
+                my_norm *= inv_m;
+                mz_norm *= inv_m;
+            } else {
+                have_mag = false;
+            }
+        }
+
+        /* 重力方向在体坐标系的估计 */
+        let g_bx = 2.0 * (x * z - w * y);
+        let g_by = 2.0 * (w * x + y * z);
+        let g_bz = w * w - x * x - y * y + z * z;
+
+        /* 地磁场方向在体坐标系的估计 */
+        if have_mag {
+            let hx = 2.0 * mx_norm * (0.5 - y * y - z * z)
+                + 2.0 * my_norm * (x * y - w * z)
+                + 2.0 * mz_norm * (x * z + w * y);
+            let hy = 2.0 * mx_norm * (x * y + w * z)
+                + 2.0 * my_norm * (0.5 - x * x - z * z)
+                + 2.0 * mz_norm * (y * z - w * x);
+            let _hz = 2.0 * mx_norm * (x * z - w * y)
+                + 2.0 * my_norm * (y * z + w * x)
+                + 2.0 * mz_norm * (0.5 - x * x - y * y);
+
+            let bx = sqrtf(hx * hx + hy * hy);
+            let bz = _hz;
+
+            let wbx = bx * (0.5 - y * y - z * z) + bz * (x * z - w * y);
+            let wby = bx * (x * y - w * z) + bz * (y * z + w * x);
+            let wbz = bx * (w * y + x * z) + bz * (0.5 - x * x - y * y);
+
+            mx_norm = wbx;
+            my_norm = wby;
+            mz_norm = wbz;
+        }
+
+        /* 误差: 估计方向 × 实测方向 (叉积) */
+        let mut ex = ay * g_bz - az * g_by;
+        let mut ey = az * g_bx - ax * g_bz;
+        let mut ez = ax * g_by - ay * g_bx;
+
+        if have_mag {
+            ex += my_norm * g_bz - mz_norm * g_by;
+            ey += mz_norm * g_bx - mx_norm * g_bz;
+            ez += mx_norm * g_by - my_norm * g_bx;
+        }
+
+        /* 误差归一化 */
+        let e_norm = sqrtf(ex * ex + ey * ey + ez * ez);
+        if e_norm > 0.001 {
+            let inv_e = 1.0 / e_norm;
+            ex *= inv_e;
+            ey *= inv_e;
+            ez *= inv_e;
+        }
+
+        /* 梯度下降修正 + 陀螺仪积分 */
+        let beta = self.cfg.beta;
+        let gx = gx + beta * ex;
+        let gy = gy + beta * ey;
+        let gz = gz + beta * ez;
+
+        let half_dt = 0.5 * dt;
+        w += (-x * gx - y * gy - z * gz) * half_dt;
+        x += (w * gx + y * gz - z * gy) * half_dt;
+        y += (w * gy - x * gz + z * gx) * half_dt;
+        z += (w * gz + x * gy - y * gx) * half_dt;
+
+        /* 归一化四元数 */
+        let norm = sqrtf(w * w + x * x + y * y + z * z);
+        let inv_q = 1.0 / norm;
+        q[0] = w * inv_q;
+        q[1] = x * inv_q;
+        q[2] = y * inv_q;
+        q[3] = z * inv_q;
+
+        /* 四元数 → 欧拉角 */
+        let sinr = 2.0 * (q[0] * q[1] + q[2] * q[3]);
+        let cosr = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
+        self.att.roll = rad2deg(atan2f(sinr, cosr));
+
+        let mut sinp = 2.0 * (q[0] * q[2] - q[3] * q[1]);
+        if sinp > 1.0 {
+            sinp = 1.0;
+        }
+        if sinp < -1.0 {
+            sinp = -1.0;
+        }
+        self.att.pitch = rad2deg(asinf(sinp));
+
+        let siny = 2.0 * (q[0] * q[3] + q[1] * q[2]);
+        let cosy = 1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3]);
+        self.att.yaw = rad2deg(atan2f(siny, cosy));
+
+        self.att
+    }
+
+    /// 一阶互补滤波 (alpha 越大越信任陀螺仪, 典型 0.96~0.99)
+    fn complementary_update(&mut self, s: &ImuSample, dt: f32) -> Attitude {
+        let acc_roll = rad2deg(atan2f(s.accel.y, s.accel.z));
+        let acc_pitch = rad2deg(atan2f(
+            -s.accel.x,
+            sqrtf(s.accel.y * s.accel.y + s.accel.z * s.accel.z),
+        ));
+
+        let a = self.cfg.alpha;
+
+        self.comp_roll = a * (self.comp_roll + s.gyro.x * dt) + (1.0 - a) * acc_roll;
+        self.comp_pitch = a * (self.comp_pitch + s.gyro.y * dt) + (1.0 - a) * acc_pitch;
+        self.comp_yaw += s.gyro.z * dt; /* 无修正, 会漂移 */
+
+        self.att = Attitude {
+            roll: self.comp_roll,
+            pitch: self.comp_pitch,
+            yaw: self.comp_yaw,
+        };
+        self.att
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 静止水平: accel=(0,0,9.80665), gyro=0 → 姿态应保持接近 0
+    #[test]
+    fn madgwick_stationary_level() {
+        let mut f = Filter::new(FilterConfig::default());
+        let mut s = ImuSample {
+            accel: crate::imu_types::Vec3::new(0.0, 0.0, 9.80665),
+            gyro: crate::imu_types::Vec3::new(0.0, 0.0, 0.0),
+            mag: crate::imu_types::Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        let dt = 1.0 / 400.0;
+        for i in 0..4000 {
+            s.timestamp_us = i * 2500;
+            let att = f.update(&s, dt);
+            if i > 2000 {
+                assert!(att.roll.abs() < 1.0, "roll drift: {}", att.roll);
+                assert!(att.pitch.abs() < 1.0, "pitch drift: {}", att.pitch);
+            }
+        }
+    }
+
+    /// 恒定角速度积分: 100°/s 绕 roll 转 1s → roll ≈ 100° (修正前的短期行为)
+    #[test]
+    fn complementary_rate_tracking() {
+        let mut f = Filter::new(FilterConfig {
+            kind: FilterType::Complementary,
+            beta: 0.1,
+            alpha: 0.98,
+        });
+        let dt = 1.0 / 400.0;
+        let mut s = ImuSample {
+            accel: crate::imu_types::Vec3::new(0.0, 0.0, 9.80665),
+            gyro: crate::imu_types::Vec3::new(100.0, 0.0, 0.0),
+            mag: crate::imu_types::Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        let mut att = Attitude::default();
+        for i in 0..400 {
+            s.timestamp_us = i * 2500;
+            att = f.update(&s, dt);
+        }
+        // 陀螺仪积分主导短期行为；但加速度计每帧向 0° 回拉 2%（alpha=0.98, 400 帧）
+        // 稳态 ≈ 100°/s*dt/(1-alpha) = 12.5°，且滞后于纯积分 → 只断言方向与量级
+        assert!(att.roll > 5.0, "roll too small: {}", att.roll);
+    }
+}
