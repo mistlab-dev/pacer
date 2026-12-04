@@ -13,6 +13,7 @@ pub mod battery;
 pub mod cmd_frame;
 pub mod config;
 pub mod filter;
+pub mod flight;
 pub mod icm20948;
 pub mod imu_types;
 pub mod math_util;

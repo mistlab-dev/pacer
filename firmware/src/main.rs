@@ -18,7 +18,10 @@ use heapless::String;
 use pacer_core::battery::{BatteryFilter, BatteryStatus, voltage_to_status};
 use pacer_core::cmd_frame::CmdFrameParser;
 use pacer_core::config;
+use pacer_core::attitude::{AttMode, AttitudeCtrl};
 use pacer_core::filter::{Filter, FilterConfig};
+use pacer_core::flight::{FlightEvent, FlightManager, FlightState};
+use pacer_core::quad_mixer::{MixerConfig, QuadMixer};
 use pacer_core::icm20948::{DelayUs, I2cDev, Icm20948, ICM20948_ID};
 use pacer_core::motor::power_to_pulse;
 use pacer_core::remote_fsm::RemoteFsm;
@@ -66,6 +69,27 @@ impl I2cDev for HalI2c {
     fn read_regs(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), Self::Error> {
         self.0.write_read(IMU_ADDR, &[reg], buf).map_err(|_| ())
     }
+}
+
+/// ESC duty 换算 + 4 通道输出宏 (CH1-3 ComplementaryDisabled, CH4 ComplementaryImpossible)
+macro_rules! esc_set {
+    ($fl:expr, $fr:expr, $rl:expr, $rr:expr, $motor:expr) => {{
+        let unit = $fl.get_max_duty() / 20_000; // 1μs duty
+        $fl.set_duty(unit * power_to_pulse($motor[0]));
+        $fr.set_duty(unit * power_to_pulse($motor[1]));
+        $rl.set_duty(unit * power_to_pulse($motor[2]));
+        $rr.set_duty(unit * power_to_pulse($motor[3]));
+    }};
+}
+
+macro_rules! esc_idle {
+    ($fl:expr, $fr:expr, $rl:expr, $rr:expr) => {{
+        let duty_min = $fl.get_max_duty() / 20; // 1000μs
+        $fl.set_duty(duty_min);
+        $fr.set_duty(duty_min);
+        $rl.set_duty(duty_min);
+        $rr.set_duty(duty_min);
+    }};
 }
 
 fn uart_write_str(tx: &mut impl embedded_hal::serial::Write<u8>, s: &str) {
@@ -209,6 +233,17 @@ fn main() -> ! {
     let mut status_count: u32 = 0;
     let mut imu_err_count: u32 = 0;
     let mut bat_sample_count: u32 = 0;
+    let mut bat_status = pacer_core::battery::BatteryStatus::Ok;
+
+    // ---- 阶段六: 飞行状态机 + 姿态控制 + 混控 ----
+    let mut flight = FlightManager::new();
+    flight.imu_ok = imu_ok;
+    let mut att_ctrl = AttitudeCtrl::new();
+    // 默认 RATE 模式, 同 C 版 attitude_init
+    let mut mixer = QuadMixer::new(MixerConfig::default());
+    let mut stick_hold_ms: u32 = 0;
+    let mut emg_hold_ms: u32 = 0;
+    let mut last_sample = pacer_core::imu_types::ImuSample::default();
 
     // ---- 主循环 ~400Hz (阶段六改 RTIC) ----
     loop {
@@ -310,6 +345,7 @@ fn main() -> ! {
                         filter.init_with_accel(&sample);
                         attitude_initialized = true;
                     }
+                    last_sample = sample;
                     let _att = filter.update(&sample, CONTROL_DT);
                 }
                 Err(_) => {
@@ -331,6 +367,7 @@ fn main() -> ! {
             >>::read(&mut adc, &mut bat_pin)
             {
                 bat_voltage = bat_filter.push(raw as u16);
+                bat_status = voltage_to_status(bat_voltage);
             }
         }
 
@@ -377,8 +414,53 @@ fn main() -> ! {
             led.set_low();
         }
 
-        /* --- 联调锁死电机 (阶段六安全链) --- */
-        let _ = power_to_pulse(0.0);
+        /* --- 控制闭环 (解锁后才输出; 联调阶段 FlightManager 保持 Disarmed) --- */
+        {
+            let att = filter.attitude();
+            // 遥控命令 → flight manager (命令在 fsm.cmd, 阶段五已解析)
+            let rc = fsm.cmd();
+            flight.rc = pacer_core::flight::RemoteCmd {
+                throttle: rc.throttle,
+                roll: rc.roll,
+                pitch: rc.pitch,
+                yaw: rc.yaw,
+            };
+            flight.remote_connected = rc.valid; // 阶段六: 加超时判定
+
+            let tilt = flight.tilt(att.roll, att.pitch);
+            if let Some(_ev) = flight.handle_sticks(stick_hold_ms, tilt, bat_status) {
+                // 事件日志 (阶段六: log_printf)
+            }
+            if flight.handle_emergency_clear(emg_hold_ms) {
+                stick_hold_ms = 0;
+                emg_hold_ms = 0;
+            }
+
+            // 姿态控制 + 混控 → PWM (仅解锁后)
+            if flight.state == FlightState::Flying {
+                let eff_thr = flight.takeoff_ramp(rc.throttle, CONTROL_DT);
+                att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
+                let out = att_ctrl.update(&att, &last_sample, CONTROL_DT);
+                let motors = mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                esc_set!(ch_fl, ch_fr, ch_rl, ch_rr, &motors.motor);
+            } else if flight.state == FlightState::Landing {
+                let thr = flight.landing_step(CONTROL_DT);
+                att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
+                let out = att_ctrl.update(&att, &last_sample, CONTROL_DT);
+                let motors = mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                esc_set!(ch_fl, ch_fr, ch_rl, ch_rr, &motors.motor);
+            } else {
+                // Disarmed/Armed/Emergency: 电机停止 (1000μs)
+                esc_idle!(ch_fl, ch_fr, ch_rl, ch_rr);
+                if flight.state == FlightState::Armed {
+                    mixer.arm();
+                    att_ctrl.set_enabled(true);
+                } else {
+                    mixer.disarm();
+                    att_ctrl.set_enabled(false);
+                }
+            }
+        }
 
         DelayUs::delay_us(&mut delay, LOOP_US);
     }
