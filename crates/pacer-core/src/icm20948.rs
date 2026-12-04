@@ -7,7 +7,18 @@
 //! SLV1 写 CNTL2 连续测量模式)。
 
 use crate::imu_types::{ImuSample, Vec3};
-use embedded_hal::i2c::I2c;
+
+/* ================ I2C 抽象 ================
+ * 自带最小 trait，避免 embedded-hal 0.2/1.0 版本撕裂:
+ * 固件侧用 stm32h7xx-hal (0.2 API) 实现，宿主机测试用 mock 实现。
+ */
+pub trait I2cDev {
+    type Error;
+    /// 写寄存器: reg + val
+    fn write_reg(&mut self, reg: u8, val: u8) -> Result<(), Self::Error>;
+    /// 读寄存器组: 从 reg 起连续 len 字节
+    fn read_regs(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), Self::Error>;
+}
 
 /* ================ 寄存器定义 (与 C 版一致) ================ */
 
@@ -98,7 +109,7 @@ pub struct Icm20948<I2C> {
 
 impl<I2C> Icm20948<I2C>
 where
-    I2C: I2c,
+    I2C: I2cDev,
 {
     /// 创建未初始化的驱动（对应 C i2c_open）
     pub fn new(i2c: I2C, addr: u8) -> Self {
@@ -114,23 +125,17 @@ where
     }
 
     fn write_reg(&mut self, reg: u8, val: u8) -> Result<(), IcmError> {
-        self.i2c
-            .write(self.addr, &[reg, val])
-            .map_err(|_| IcmError::I2c)
+        self.i2c.write_reg(reg, val).map_err(|_| IcmError::I2c)
     }
 
     fn read_reg(&mut self, reg: u8) -> Result<u8, IcmError> {
         let mut buf = [0u8; 1];
-        self.i2c
-            .write_read(self.addr, &[reg], &mut buf)
-            .map_err(|_| IcmError::I2c)?;
+        self.read_regs(reg, &mut buf)?;
         Ok(buf[0])
     }
 
     fn read_regs(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), IcmError> {
-        self.i2c
-            .write_read(self.addr, &[reg], buf)
-            .map_err(|_| IcmError::I2c)
+        self.i2c.read_regs(reg, buf).map_err(|_| IcmError::I2c)
     }
 
     /// select_bank — 写 BANK_SEL 寄存器 (bank<<4)
@@ -342,47 +347,22 @@ mod tests {
         log: RefCell<Vec<(u8, u8, u8)>>, // (bank, reg, val)
     }
 
-    impl embedded_hal::i2c::ErrorType for MockI2c {
+    impl I2cDev for MockI2c {
         type Error = core::convert::Infallible;
-    }
-
-    impl I2c for MockI2c {
-        fn read(&mut self, _addr: u8, buf: &mut [u8]) -> Result<(), Self::Error> {
-            for b in buf.iter_mut() {
-                *b = 0;
+        fn write_reg(&mut self, reg: u8, val: u8) -> Result<(), Self::Error> {
+            if reg == R0_BANK_SEL {
+                self.bank.set((val >> 4) & 0x0F);
             }
+            self.log.borrow_mut().push((self.bank.get(), reg, val));
+            self.regs.borrow_mut().insert((self.bank.get(), reg), val);
             Ok(())
         }
-        fn write(&mut self, _addr: u8, bytes: &[u8]) -> Result<(), Self::Error> {
-            if bytes.len() == 2 {
-                let (reg, val) = (bytes[0], bytes[1]);
-                if reg == R0_BANK_SEL {
-                    self.bank.set((val >> 4) & 0x0F);
-                }
-                self.log.borrow_mut().push((self.bank.get(), reg, val));
-                self.regs.borrow_mut().insert((self.bank.get(), reg), val);
-            }
-            Ok(())
-        }
-        fn write_read(
-            &mut self,
-            _addr: u8,
-            bytes: &[u8],
-            buf: &mut [u8],
-        ) -> Result<(), Self::Error> {
+        fn read_regs(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), Self::Error> {
             let bank = self.bank.get();
-            let reg = bytes[0];
             let regs = self.regs.borrow();
             for (i, b) in buf.iter_mut().enumerate() {
                 *b = regs.get(&(bank, reg.wrapping_add(i as u8))).copied().unwrap_or(0);
             }
-            Ok(())
-        }
-        fn transaction(
-            &mut self,
-            _addr: u8,
-            _ops: &mut [embedded_hal::i2c::Operation<'_>],
-        ) -> Result<(), Self::Error> {
             Ok(())
         }
     }

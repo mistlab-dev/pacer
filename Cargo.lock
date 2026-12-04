@@ -177,7 +177,6 @@ checksum = "8d5439c4ad607c3c23abf66de8c8bf57ba8adcd1f129e699851a6e43935d339d"
 name = "pacer-core"
 version = "4.0.0"
 dependencies = [
- "embedded-hal 1.0.0",
  "heapless",
  "libm",
 ]
@@ -188,7 +187,7 @@ version = "4.0.0"
 dependencies = [
  "cortex-m",
  "cortex-m-rt",
- "embedded-hal 1.0.0",
+ "embedded-hal 0.2.7",
  "heapless",
  "libm",
  "nb 1.1.0",

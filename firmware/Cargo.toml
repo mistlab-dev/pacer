@@ -15,7 +15,7 @@ pacer-core = { path = "../crates/pacer-core" }
 cortex-m = "0.7"
 cortex-m-rt = "0.7"
 stm32h7xx-hal = { version = "0.16", features = ["stm32h743v", "rt"] }
-embedded-hal = "1.0"
+embedded-hal = "0.2"
 libm = "0.2"
 panic-halt = "0.2"
 heapless = "0.8"

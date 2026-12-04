@@ -35,7 +35,10 @@ firmware/             STM32H743 固件
 - [x] **阶段三（传感器）**：ICM20948/AK09916 驱动（embedded-hal I2c trait，
   寄存器流程按 C 版；bank 感知 mock I2C 宿主机单测）+ 固件接入 I2C1 (PB6/PB7 @400kHz)
   + USART1 (PA9/PA10 @115200) 输出 + I2C 总线扫描（对照 C 版联调流程）
-- [ ] **阶段四（执行器）**：TIM1 CH1-4 PWM（1MHz 计数 / 50Hz / 1000-2000μs）+ ADC1 电池
+- [x] **阶段四（执行器）**：TIM1 四通道 PWM（PA8/PE11/PE13/PE14, 50Hz, 联调锁死 1000μs）
+  + ADC1 电池采样（PA5, 12-bit, 分压 0.2326 + 8 点滑动平均）+ 纯逻辑层
+  battery.rs / motor.rs（8 项单测：脉宽映射/arm 门控/电压换算/滤波收敛）
+  + I2cDev 最小 trait（解耦 embedded-hal 0.2/1.0 版本撕裂）
 - [ ] **阶段五（通信）**：USART1 CLI（协议不变）+ USART3 遥控/无线回传
 - [ ] **阶段六（闭环）**：RTIC 三任务（ctrl 400Hz / rx 200Hz / telem）+ 安全链
   （倾斜保护 / 低压降落 / 信号丢失降落 / 摇杆解锁，逐条对照 C 版 app.c）

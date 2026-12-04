@@ -9,11 +9,13 @@
 extern crate std;
 
 pub mod attitude;
+pub mod battery;
 pub mod config;
 pub mod filter;
 pub mod icm20948;
 pub mod imu_types;
 pub mod math_util;
+pub mod motor;
 pub mod pid;
 pub mod quad_mixer;
 pub mod remote_fsm;
