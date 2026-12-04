@@ -10,6 +10,7 @@ extern crate std;
 
 pub mod attitude;
 pub mod battery;
+pub mod cmd_frame;
 pub mod config;
 pub mod filter;
 pub mod icm20948;
