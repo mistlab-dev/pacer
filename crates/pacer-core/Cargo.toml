@@ -6,7 +6,6 @@ description = "PACER flight control core: pure algorithms, no hardware dependenc
 
 [dependencies]
 libm = "0.2"
-
+heapless = "0.8"
 
 [dev-dependencies]
-heapless = "0.8"

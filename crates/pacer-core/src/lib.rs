@@ -11,6 +11,7 @@ extern crate std;
 pub mod attitude;
 pub mod battery;
 pub mod cmd_frame;
+pub mod cli;
 pub mod config;
 pub mod filter;
 pub mod flight;

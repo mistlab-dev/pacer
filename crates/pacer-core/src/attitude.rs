@@ -226,6 +226,49 @@ impl AttitudeCtrl {
         self.pid_pitch_rate.set_gains(pitch.0, pitch.1, pitch.2);
         self.pid_yaw_rate.set_gains(yaw.0, yaw.1, yaw.2);
     }
+
+    /// 单轴单参数读取 (CLI set/pid 查询用)。返回 Some((kp, ki, kd))。
+    /// 注意: yaw 无角度环 (同 C 版), (Yaw, angle) 返回 None。
+    pub fn rate_gains(
+        &self,
+        axis: crate::cli::Axis,
+        rate_mode: bool,
+    ) -> Option<(f32, f32, f32)> {
+        let pid = match (axis, rate_mode) {
+            (crate::cli::Axis::Roll, true) => &self.pid_roll_rate,
+            (crate::cli::Axis::Pitch, true) => &self.pid_pitch_rate,
+            (crate::cli::Axis::Yaw, true) => &self.pid_yaw_rate,
+            (crate::cli::Axis::Roll, false) => &self.pid_roll_angle,
+            (crate::cli::Axis::Pitch, false) => &self.pid_pitch_angle,
+            (crate::cli::Axis::Yaw, false) => return None,
+        };
+        Some((pid.kp, pid.ki, pid.kd))
+    }
+
+    /// 单轴单参数设置 (CLI set 用)。yaw+angle 组合无效返回 false。
+    pub fn set_rate_gain(
+        &mut self,
+        axis: crate::cli::Axis,
+        rate_mode: bool,
+        param: crate::cli::PidParam,
+        value: f32,
+    ) -> bool {
+        let pid = match (axis, rate_mode) {
+            (crate::cli::Axis::Roll, true) => &mut self.pid_roll_rate,
+            (crate::cli::Axis::Pitch, true) => &mut self.pid_pitch_rate,
+            (crate::cli::Axis::Yaw, true) => &mut self.pid_yaw_rate,
+            (crate::cli::Axis::Roll, false) => &mut self.pid_roll_angle,
+            (crate::cli::Axis::Pitch, false) => &mut self.pid_pitch_angle,
+            (crate::cli::Axis::Yaw, false) => return false,
+        };
+        let (kp, ki, kd) = (pid.kp, pid.ki, pid.kd);
+        pid.set_gains(
+            if param == crate::cli::PidParam::Kp { value } else { kp },
+            if param == crate::cli::PidParam::Ki { value } else { ki },
+            if param == crate::cli::PidParam::Kd { value } else { kd },
+        );
+        true
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +284,29 @@ mod tests {
             temperature: 25.0,
             timestamp_us: 0,
         }
+    }
+
+    #[test]
+    fn single_axis_gain_get_set() {
+        use crate::cli::{Axis, PidParam};
+        let mut ac = AttitudeCtrl::new();
+        // 默认 roll rate kp
+        let (kp, _, _) = ac.rate_gains(Axis::Roll, true).unwrap();
+        assert!((kp - crate::config::CFG_QUAD_ROLL_RATE_KP).abs() < 1e-6);
+        // set + readback
+        assert!(ac.set_rate_gain(Axis::Roll, true, PidParam::Kp, 0.77));
+        assert_eq!(ac.rate_gains(Axis::Roll, true).unwrap().0, 0.77);
+        // 其他参数不被波及
+        assert_eq!(
+            ac.rate_gains(Axis::Roll, true).unwrap().1,
+            crate::config::CFG_QUAD_ROLL_RATE_KI
+        );
+        // yaw angle 无效
+        assert!(ac.rate_gains(Axis::Yaw, false).is_none());
+        assert!(!ac.set_rate_gain(Axis::Yaw, false, PidParam::Kp, 1.0));
+        // angle 环有效
+        assert!(ac.set_rate_gain(Axis::Pitch, false, PidParam::Kd, 0.02));
+        assert_eq!(ac.rate_gains(Axis::Pitch, false).unwrap().2, 0.02);
     }
 
     #[test]
