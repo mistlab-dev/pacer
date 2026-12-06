@@ -51,6 +51,10 @@ pub struct AttitudeCtrl {
     target_pitch: f32,
     target_yaw_rate: f32,
 
+    /// 陀螺一阶低通时间常数（s），默认约 40Hz
+    pub gyro_tau: f32,
+    /// 陀螺低通状态
+    gyro_lp: [f32; 3],
     pub output: AttitudeOutput,
     pub debug: AttitudeDebug,
 }
@@ -106,6 +110,8 @@ impl AttitudeCtrl {
             target_roll: 0.0,
             target_pitch: 0.0,
             target_yaw_rate: 0.0,
+            gyro_tau: 0.004,
+            gyro_lp: [0.0; 3],
             output: AttitudeOutput::default(),
             debug: AttitudeDebug::default(),
         }
@@ -126,9 +132,20 @@ impl AttitudeCtrl {
             return &self.output;
         }
 
-        let roll_rate = sample.gyro.x;
-        let pitch_rate = sample.gyro.y;
-        let yaw_rate = sample.gyro.z;
+        /* 陀螺先低通再进速率环 */
+        //
+        // 速率环是 P + D，D 又是差分：400Hz 原始陀螺噪声经差分放大后会把 D 项顶到限幅，
+        // 四路电机每拍在 0/1 之间抖振（仿真第一版就是这样，平均推力比指令高 0.3）。
+        // 先在 40Hz 压一遍噪声，D 项才有意义。
+        let alpha = if self.gyro_tau > 1e-6 { dt / (self.gyro_tau + dt) } else { 1.0 };
+        let raw = [sample.gyro.x, sample.gyro.y, sample.gyro.z];
+        for i in 0..3 {
+            self.gyro_lp[i] += (raw[i] - self.gyro_lp[i]) * alpha;
+        }
+
+        let roll_rate = self.gyro_lp[0];
+        let pitch_rate = self.gyro_lp[1];
+        let yaw_rate = self.gyro_lp[2];
 
         let mut target_roll_rate = self.target_roll;
         let mut target_pitch_rate = self.target_pitch;

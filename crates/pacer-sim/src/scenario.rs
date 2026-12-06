@@ -34,6 +34,10 @@ pub struct Frame {
     pub plant_roll: f32,
     pub thrust: f32,
     pub altitude: f32,
+    /// 飞控估计的高度（对照刚体真值）
+    pub alt_est: f32,
+    /// 本拍定高是否在接管油门
+    pub hold: bool,
 }
 
 /// 仿真台架
@@ -46,6 +50,8 @@ pub struct Rig {
     /// 本场景跑过的状态与事件集合
     pub seen: Vec<FlightState>,
     pub last: TickOutput,
+    /// 是否接着 ToF（关掉用来验证传感器掉线时的降级）
+    pub tof_on: bool,
 }
 
 impl Rig {
@@ -61,18 +67,21 @@ impl Rig {
             frames: Vec::new(),
             seen: Vec::new(),
             last: first,
+            tof_on: true,
         }
     }
 
     /// 跑一拍：采样 → 控制 → 刚体积分
     pub fn tick(&mut self, rc: RemoteCmd, remote_valid: bool, battery_v: f32) -> TickOutput {
         let sample = synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise);
+        let tof_mm = if self.tof_on { self.plant.tof_mm(&mut self.noise) } else { None };
         let out = self.ctrl.step(
             TickInput {
                 sample: Some(sample),
                 rc,
                 remote_valid,
                 battery_raw: Some(volts_to_raw(battery_v)),
+                tof_mm,
             },
             DT,
         );
@@ -91,6 +100,8 @@ impl Rig {
                 plant_roll: self.plant.roll,
                 thrust,
                 altitude: self.plant.altitude,
+                alt_est: out.altitude,
+                hold: out.alt_hold_active,
             });
         }
         self.last = out;
@@ -314,6 +325,87 @@ pub fn no_imu() -> Report {
     }
 }
 
+/// 定高：锁住当前高度，被阵风往下压一记，必须自己爬回目标高度
+pub fn alt_hold() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(0.8, fly_pose(), true, bat_ok());
+    let engaged = r.ctrl.engage_alt_hold();
+    let target = r.ctrl.alt_hold.target;
+    // 手一直推着 0.6 油门：定高接管后这个杆量应该被忽略
+    r.run(3.0, fly_pose(), true, bat_ok());
+    let drift = r.plant.altitude - target;
+    let est_err = (r.ctrl.alt_est.z - r.plant.altitude).abs();
+
+    // 阵风：往下压 8 m/s² 持续 0.3s（加速度计看得见，不是凭空改速度）
+    r.plant.dist_az = -8.0;
+    r.run(0.3, fly_pose(), true, bat_ok());
+    r.plant.dist_az = 0.0;
+
+    let mut worst = 0.0f32;
+    let mut settle = None;
+    for i in 0..1600 {
+        r.tick(fly_pose(), true, bat_ok());
+        let e = (r.plant.altitude - target).abs();
+        if e > worst {
+            worst = e;
+        }
+        if settle.is_none() && i > 80 && e < 0.08 {
+            settle = Some((i as f32) * DT);
+        }
+    }
+    let final_err = (r.plant.altitude - target).abs();
+    let ok = engaged
+        && r.last.alt_hold_active
+        && drift.abs() < 0.12
+        && final_err < 0.08
+        && worst < 0.40
+        && est_err < 0.08;
+    Report {
+        name: "alt_hold",
+        ok,
+        detail: format!(
+            "锁定 {:.2}m, 稳态偏移 {:+.3}m, 阵风最大偏差 {:.2}m, 回正用时 {}, 终差 {:.3}m, 估计误差 {:.3}m",
+            target,
+            drift,
+            worst,
+            settle
+                .map(|s| format!("{:.1}s", s + 0.3))
+                .unwrap_or_else(|| "未回正".to_string()),
+            final_err,
+            est_err
+        ),
+        frames: r.frames,
+    }
+}
+
+/// ToF 掉线：0.3s 内没新鲜数据就必须交回手动，不能拿旧高度硬撑
+pub fn tof_dropout() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(0.8, fly_pose(), true, bat_ok());
+    r.ctrl.engage_alt_hold();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    let holding = r.last.alt_hold_active;
+
+    r.tof_on = false;
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let released = !r.ctrl.alt_hold_active();
+    // 交回手动后按 0.6 油门继续飞，不该掉地上
+    let alt = r.plant.altitude;
+    let still_flying = r.last.state == FlightState::Flying;
+    let ok = holding && released && still_flying && alt > 0.3;
+    Report {
+        name: "tof_drop",
+        ok,
+        detail: format!(
+            "掉线前定高={}, 0.5s 后交回手动={}, 高度 {:.2}m, 状态 {:?}",
+            holding, released, alt, r.last.state
+        ),
+        frames: r.frames,
+    }
+}
+
 /// 全部场景
 pub fn all() -> Vec<fn() -> Report> {
     vec![
@@ -321,6 +413,8 @@ pub fn all() -> Vec<fn() -> Report> {
         balance,
         rate_mode_no_level,
         tilt_shutdown,
+        alt_hold,
+        tof_dropout,
         battery_low,
         signal_lost,
         no_imu,

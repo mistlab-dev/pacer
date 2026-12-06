@@ -1,6 +1,6 @@
 //! pacer-core: PACER 飞控核心算法库
 //!
-//! 纯逻辑模块：pid / filter / attitude / quad_mixer / remote_fsm / telemetry / config
+//! 纯逻辑模块：pid / filter / attitude / altitude / quad_mixer / remote_fsm / telemetry / config
 //! 无硬件依赖，可在宿主机完整单测，embedded 目标 (thumbv7em-none-eabihf) 下使用 libm。
 
 #![no_std]
@@ -8,6 +8,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod altitude;
 pub mod attitude;
 pub mod battery;
 pub mod cmd_frame;
@@ -25,6 +26,7 @@ pub mod quad_mixer;
 pub mod remote_fsm;
 pub mod telemetry;
 
+pub use altitude::{AltitudeEstimator, AltitudeHold};
 pub use attitude::{AttMode, AttitudeCtrl};
 pub use control::{ControlLoop, TickInput, TickOutput};
 pub use filter::{Filter, FilterConfig, FilterType};

@@ -11,6 +11,7 @@ use crate::battery::{voltage_to_status, BatteryFilter, BatteryStatus};
 use crate::config::*;
 use crate::filter::{Filter, FilterConfig};
 use crate::flight::{FlightEvent, FlightManager, FlightState, RemoteCmd, SafetyEvent};
+use crate::altitude::{AltitudeEstimator, AltitudeHold};
 use crate::imu_types::{Attitude, ImuSample};
 use crate::quad_mixer::QuadMixer;
 
@@ -28,6 +29,8 @@ pub struct TickInput {
     pub remote_valid: bool,
     /// 本拍是否带电池 ADC 采样（固件按 10Hz 给出）
     pub battery_raw: Option<u16>,
+    /// 本拍 ToF 测距（mm），None 表示没装或没读到
+    pub tof_mm: Option<u16>,
 }
 
 /// 单拍输出
@@ -43,6 +46,10 @@ pub struct TickOutput {
     pub safety_ev: Option<SafetyEvent>,
     pub battery_status: BatteryStatus,
     pub battery_voltage: f32,
+    /// 估计的对地高度（m）
+    pub altitude: f32,
+    /// 本拍定高是否真的在接管油门
+    pub alt_hold_active: bool,
 }
 
 /// 飞控闭环状态
@@ -55,6 +62,8 @@ pub struct ControlLoop {
     pub battery_filter: BatteryFilter,
     pub battery_v: f32,
     pub battery_status: BatteryStatus,
+    pub alt_est: AltitudeEstimator,
+    pub alt_hold: AltitudeHold,
     /// 紧急倾斜阈值（度），CLI 可调
     pub tilt_max: f32,
     /// 滤波器是否已用首帧加速度初始化
@@ -90,6 +99,8 @@ impl ControlLoop {
             battery_filter: BatteryFilter::new(),
             battery_v: 0.0,
             battery_status: BatteryStatus::Ok,
+            alt_est: AltitudeEstimator::new(),
+            alt_hold: AltitudeHold::new(),
             tilt_max: CFG_QUAD_MAX_TILT_EMERGENCY,
             att_ready: false,
             imu_frames: 0,
@@ -145,7 +156,14 @@ impl ControlLoop {
             self.battery_status = voltage_to_status(self.battery_v);
         }
 
-        /* 3. 摇杆姿势计时（解锁 / 紧急恢复都需要持续按住） */
+        /* 3. 高度估计（ToF + 加速度互补） */
+        let a_vert = match input.sample {
+            Some(s) => AltitudeEstimator::vertical_accel(s.accel, att.roll, att.pitch),
+            None => 0.0,
+        };
+        self.alt_est.update(input.tof_mm, a_vert, dt);
+
+        /* 4. 摇杆姿势计时（解锁 / 紧急恢复都需要持续按住） */
         let rc = input.rc;
         let arm_pose = rc.throttle < CFG_STICK_THROTTLE_LOW && rc.yaw < CFG_STICK_YAW_LEFT;
         let emg_pose = arm_pose && rc.pitch > CFG_STICK_PITCH_HALF;
@@ -174,9 +192,19 @@ impl ControlLoop {
 
         /* 5. 姿态控制 + 混控 → 电机推力 */
         let mut motors = [0.0f32; 4];
+        let mut alt_hold_active = false;
+        // 定高开着但 ToF 失效 → 立刻交回手动，不允许拿旧高度硬撑
+        if self.alt_hold.enabled && !self.alt_est.valid && self.flight.state == FlightState::Flying {
+            self.alt_hold.disengage();
+        }
         match self.flight.state {
             FlightState::Flying => {
-                let eff_thr = self.flight.takeoff_ramp(rc.throttle, dt);
+                let eff_thr = if self.alt_hold.enabled && self.alt_est.valid {
+                    alt_hold_active = true;
+                    self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
+                } else {
+                    self.flight.takeoff_ramp(rc.throttle, dt)
+                };
                 self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
                 let out = self.att_ctrl.update(&att, &self.last_sample, dt);
                 let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
@@ -207,7 +235,32 @@ impl ControlLoop {
             safety_ev,
             battery_status: self.battery_status,
             battery_voltage: self.battery_v,
+            altitude: self.alt_est.z,
+            alt_hold_active,
         }
+    }
+
+    /// 锁定当前高度（定高接管油门）
+    pub fn engage_alt_hold(&mut self) -> bool {
+        if !self.alt_est.valid {
+            return false;
+        }
+        self.alt_hold.engage(self.alt_est.z);
+        true
+    }
+
+    pub fn disengage_alt_hold(&mut self) {
+        self.alt_hold.disengage();
+    }
+
+    /// 定高是否正在接管
+    pub fn alt_hold_active(&self) -> bool {
+        self.alt_hold.enabled && self.alt_est.valid
+    }
+
+    /// 目标高度微调（m）
+    pub fn nudge_altitude(&mut self, delta_m: f32) {
+        self.alt_hold.nudge(delta_m);
     }
 }
 
@@ -253,6 +306,7 @@ mod tests {
                 rc,
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
+                tof_mm: None,
             },
             DT,
         );
@@ -263,6 +317,7 @@ mod tests {
                     rc,
                     remote_valid: true,
                     battery_raw: Some(bat_ok()),
+                    tof_mm: None,
                 },
                 DT,
             );
@@ -339,6 +394,7 @@ mod tests {
                 rc: fly_pose(),
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
+                tof_mm: None,
             },
             DT,
         );
@@ -354,6 +410,7 @@ mod tests {
                 rc: RemoteCmd::default(),
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
+                tof_mm: None,
             },
             DT,
         );
@@ -377,6 +434,7 @@ mod tests {
                 rc: fly_pose(),
                 remote_valid: true,
                 battery_raw: Some(low),
+                tof_mm: None,
             },
             DT,
         );
@@ -388,6 +446,7 @@ mod tests {
                     rc: fly_pose(),
                     remote_valid: true,
                     battery_raw: Some(low),
+                    tof_mm: None,
                 },
                 DT,
             );
@@ -410,6 +469,7 @@ mod tests {
                 rc: fly_pose(),
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
+                tof_mm: None,
             },
             DT,
         );
@@ -432,6 +492,7 @@ mod tests {
                 rc: fly_pose(),
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
+                tof_mm: None,
             },
             DT,
         );
@@ -443,6 +504,7 @@ mod tests {
                     rc: fly_pose(),
                     remote_valid: true,
                     battery_raw: Some(bat_ok()),
+                    tof_mm: None,
                 },
                 DT,
             );

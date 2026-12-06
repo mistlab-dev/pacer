@@ -1,0 +1,315 @@
+//! 定高：ToF 测距 + 加速度互补融合，PI 高度保持
+//!
+//! 为什么不是直接用 ToF：激光 50Hz、有量化噪声，单靠它做速度环会因为微分噪声炸掉；
+//! 加速度短期准但会漂。所以照姿态滤波那套做互补：
+//!   加速度二次积分给短期动态，ToF 给长期绝对高度。
+//!
+//! 量程按 VL53L1X 给（4 cm 盲区 ~ 4 m），换传感器只改常量。
+
+use crate::imu_types::Vec3;
+use crate::math_util::{clampf, cosf, deg2rad, sinf};
+
+/// 重力加速度
+pub const G: f32 = 9.81;
+
+/// ToF 有效下限（mm）—— 低于这个是盲区
+pub const TOF_MIN_MM: u16 = 40;
+/// ToF 有效上限（mm）
+pub const TOF_MAX_MM: u16 = 4000;
+/// 超过这个偏差就当野值丢掉（m）
+pub const TOF_OUTLIER_M: f32 = 1.0;
+/// 连续丢帧多久判失效（s）
+pub const TOF_TIMEOUT_S: f32 = 0.3;
+
+/// 高度估计融合增益（1/s）
+const K_Z: f32 = 8.0;
+const K_VZ: f32 = 6.0;
+
+/// 高度 / 垂直速度估计
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AltitudeEstimator {
+    /// 对地高度（m）
+    pub z: f32,
+    /// 垂直速度（m/s，向上为正）
+    pub vz: f32,
+    /// ToF 数据是否新鲜可用
+    pub valid: bool,
+    /// 是否已用第一帧 ToF 对齐
+    pub initialized: bool,
+    /// 距上次有效 ToF 的时间（s）
+    pub since_tof: f32,
+    /// 累计野值帧数
+    pub outliers: u32,
+}
+
+impl AltitudeEstimator {
+    pub fn new() -> Self {
+        AltitudeEstimator {
+            since_tof: TOF_TIMEOUT_S,
+            ..Default::default()
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = AltitudeEstimator::new();
+    }
+
+    /// 机体加速度 → 竖直方向线加速度（去除重力分量）
+    ///
+    /// 加速度计静止时读数在机体系为 `(-g·sin p, g·sin r·cos p, g·cos r·cos p)`，
+    /// 也就是"上"方向在机体系的分量乘 g。这里把三轴读数点乘该单位向量投回竖直方向，再减 g。
+    /// 只拿 z 轴乘 cos 是不对的：z 轴本身已经是 `g·cos r·cos p`，再乘一次就把 1g 削掉了。
+    pub fn vertical_accel(accel: Vec3, roll_deg: f32, pitch_deg: f32) -> f32 {
+        let r = deg2rad(roll_deg);
+        let p = deg2rad(pitch_deg);
+        let up = -accel.x * sinf(p) + accel.y * sinf(r) * cosf(p) + accel.z * cosf(r) * cosf(p);
+        up - G
+    }
+
+    /// 推进一拍
+    ///
+    /// * `tof_mm` —— 本拍测距，`None` 表示没读到
+    /// * `a_vert` —— 竖直线加速度（用 [`vertical_accel`] 算）
+    pub fn update(&mut self, tof_mm: Option<u16>, a_vert: f32, dt: f32) {
+        /* 预测：加速度积分 */
+        self.vz += a_vert * dt;
+        self.z += self.vz * dt;
+
+        /* 修正：ToF 观测 */
+        match tof_mm {
+            Some(mm) if (TOF_MIN_MM..=TOF_MAX_MM).contains(&mm) => {
+                let meas = mm as f32 / 1000.0;
+                if !self.initialized {
+                    self.z = meas;
+                    self.vz = 0.0;
+                    self.initialized = true;
+                    self.valid = true;
+                    self.since_tof = 0.0;
+                } else if (meas - self.z).abs() <= TOF_OUTLIER_M {
+                    let err = meas - self.z;
+                    self.z += K_Z * err * dt;
+                    self.vz += K_VZ * err * dt;
+                    self.since_tof = 0.0;
+                    self.valid = true;
+                } else {
+                    /* 野值：不参与修正，但也不算"丢帧"——传感器还在，只是这帧不可信 */
+                    self.outliers = self.outliers.wrapping_add(1);
+                }
+            }
+            _ => {
+                self.since_tof += dt;
+                if self.since_tof > TOF_TIMEOUT_S {
+                    self.valid = false;
+                }
+            }
+        }
+
+        /* 防跑飞 */
+        if self.z < 0.0 {
+            self.z = 0.0;
+            if self.vz < 0.0 {
+                self.vz = 0.0;
+            }
+        }
+        if self.z > 20.0 {
+            self.z = 20.0;
+        }
+    }
+}
+
+/// 高度保持：位置 P → 目标垂直速度，速度 PI → 油门
+///
+/// 为什么串两级：直接"高度误差 → 油门"的单环，带宽一提就振荡——估计器的 z 自带
+/// 0.1~0.2s 滞后，单环增益一大就被这个滞后顶成周期振荡（仿真里实测 0.2m 上下摆）。
+/// 拆开后位置环是秒级慢环、速度环快一档，整定时只要速度环够阻尼，位置环就不会振。
+#[derive(Debug, Clone, Copy)]
+pub struct AltitudeHold {
+    pub enabled: bool,
+    /// 目标高度（m）
+    pub target: f32,
+    /// 位置环增益（1/s）：高度误差 → 目标垂直速度
+    pub kp_pos: f32,
+    /// 速度环增益（油门/(m/s)）
+    pub kv: f32,
+    /// 速度环积分增益（油门/(m·s)）
+    pub ki: f32,
+    /// 本拍给出的目标垂直速度（m/s）
+    pub vz_target: f32,
+    /// 积分项，用来吃掉真实悬停油门与标称值 0.5 的差
+    pub integral: f32,
+    /// 最后一拍油门输出，调试用
+    pub output: f32,
+}
+
+/// 目标垂直速度限幅（m/s）：定高只管高度，不允许它自己猛蹿
+pub const VZ_TARGET_LIMIT: f32 = 0.6;
+
+impl Default for AltitudeHold {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AltitudeHold {
+    pub fn new() -> Self {
+        AltitudeHold {
+            enabled: false,
+            target: 0.0,
+            kp_pos: 0.9,
+            kv: 0.15,
+            ki: 0.6,
+            vz_target: 0.0,
+            integral: 0.0,
+            output: 0.0,
+        }
+    }
+
+    /// 锁定在当前高度
+    pub fn engage(&mut self, z: f32) {
+        self.target = z;
+        self.integral = 0.0;
+        self.vz_target = 0.0;
+        self.enabled = true;
+    }
+
+    pub fn disengage(&mut self) {
+        self.enabled = false;
+        self.integral = 0.0;
+        self.vz_target = 0.0;
+        self.output = 0.0;
+    }
+
+    /// 给目标高度加减（摇杆微调）
+    pub fn nudge(&mut self, delta_m: f32) {
+        self.target = (self.target + delta_m).clamp(0.15, 6.0);
+    }
+
+    /// 算这一拍的油门
+    pub fn throttle(&mut self, z: f32, vz: f32, dt: f32) -> f32 {
+        /* 位置环：高度误差 → 目标垂直速度 */
+        let err = self.target - z;
+        self.vz_target = clampf(self.kp_pos * err, -VZ_TARGET_LIMIT, VZ_TARGET_LIMIT);
+        /* 速度环：PI → 油门 */
+        let ev = self.vz_target - vz;
+        self.integral = (self.integral + self.ki * ev * dt).clamp(-0.30, 0.30);
+        let out = crate::config::CFG_HOVER_THROTTLE + self.kv * ev + self.integral;
+        self.output = out.clamp(0.05, 0.95);
+        self.output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(e: &mut AltitudeEstimator, tof_mm: Option<u16>, a: f32, ticks: u32) {
+        for _ in 0..ticks {
+            e.update(tof_mm, a, 0.0025);
+        }
+    }
+
+    /// 机体倾斜时加速度计各轴分量按真实重力分配，投回竖直后必须仍为 0
+    fn level_accel(roll: f32, pitch: f32) -> Vec3 {
+        let r = deg2rad(roll);
+        let p = deg2rad(pitch);
+        Vec3::new(-G * sinf(p), G * sinf(r) * cosf(p), G * cosf(r) * cosf(p))
+    }
+
+    #[test]
+    fn vertical_accel_removes_gravity() {
+        let a = AltitudeEstimator::vertical_accel(Vec3::new(0.0, 0.0, G), 0.0, 0.0);
+        assert!(a.abs() < 0.01, "静止时应为 0，实际 {}", a);
+        for (roll, pitch) in [(30.0, 0.0), (0.0, 25.0), (-20.0, 35.0)] {
+            let a = AltitudeEstimator::vertical_accel(level_accel(roll, pitch), roll, pitch);
+            assert!(a.abs() < 0.02, "倾斜静止应为 0，实际 {}", a);
+        }
+        // 真爬升 2 m/s²：读数 = 静止读数 + 竖直加速度在机体系的分量
+        let mut acc = level_accel(0.0, 0.0);
+        acc.z += 2.0;
+        let a = AltitudeEstimator::vertical_accel(acc, 0.0, 0.0);
+        assert!((a - 2.0).abs() < 0.02, "应解出 2 m/s²，实际 {}", a);
+    }
+
+    #[test]
+    fn estimator_locks_onto_tof() {
+        let mut e = AltitudeEstimator::new();
+        feed(&mut e, Some(1000), 0.0, 2);
+        assert!(e.initialized);
+        assert!((e.z - 1.0).abs() < 0.01);
+        assert!(e.valid);
+    }
+
+    #[test]
+    fn estimator_follows_constant_accel() {
+        let mut e = AltitudeEstimator::new();
+        feed(&mut e, Some(1000), 0.0, 40);
+        // 持续 1 m/s² 上加速 → 速度应该涨起来，高度也被 ToF 拉住
+        for _ in 0..400 {
+            e.update(Some(((e.z) * 1000.0) as u16), 1.0, 0.0025);
+        }
+        assert!(e.vz > 0.3, "速度应积起来，实际 {}", e.vz);
+    }
+
+    #[test]
+    fn estimator_rejects_outlier() {
+        let mut e = AltitudeEstimator::new();
+        feed(&mut e, Some(1000), 0.0, 400);
+        let before = e.z;
+        // 一帧 2.5m 的野值（比如打到窗外的墙）
+        feed(&mut e, Some(2500), 0.0, 1);
+        assert!((e.z - before).abs() < 0.05, "野值不该拉动高度 {}", e.z);
+        assert_eq!(e.outliers, 1);
+        assert!(e.valid, "野值不算丢帧");
+    }
+
+    #[test]
+    fn estimator_goes_invalid_after_dropout() {
+        let mut e = AltitudeEstimator::new();
+        feed(&mut e, Some(1000), 0.0, 100);
+        assert!(e.valid);
+        feed(&mut e, None, 0.0, 80); // 0.2s
+        assert!(e.valid, "0.2s 内还算新鲜");
+        feed(&mut e, None, 0.0, 80); // 再 0.2s
+        assert!(!e.valid, "超过 0.3s 应判失效");
+    }
+
+    #[test]
+    fn estimator_ignores_out_of_range() {
+        let mut e = AltitudeEstimator::new();
+        feed(&mut e, Some(10), 0.0, 10); // 盲区内
+        assert!(!e.initialized, "盲区数据不该初始化");
+    }
+
+    /// 一阶竖直模型：推力直接映射成加速度，验证闭环能收敛且不振荡
+    #[test]
+    fn hold_converges_on_simple_plant() {
+        let mut h = AltitudeHold::new();
+        let mut e = AltitudeEstimator::new();
+        let mut z = 1.0f32;
+        let mut vz = 0.0f32;
+        h.engage(z);
+        h.nudge(0.5); // 目标 1.5m
+        let dt = 0.0025;
+        for _ in 0..8000 {
+            let thr = h.throttle(z, vz, dt);
+            // 悬停油门 0.62，推力偏差按 2g 折算
+            let a = (thr - 0.62) * 2.0 * G;
+            vz += a * dt;
+            z += vz * dt;
+            e.update(Some((z * 1000.0) as u16), 0.0, dt);
+        }
+        assert!((z - 1.5).abs() < 0.06, "应稳定在 1.5m，实际 {}", z);
+        assert!(vz.abs() < 0.15, "末速度应接近 0，实际 {}", vz);
+    }
+
+    #[test]
+    fn hold_output_is_clamped() {
+        let mut h = AltitudeHold::new();
+        h.engage(0.5);
+        // 目标远高于当前 → 输出不能超过 0.95
+        assert!(h.throttle(0.0, 0.0, 0.0025) <= 0.95);
+        // 目标远低于当前 → 不能低于 0.05
+        h.target = 0.0;
+        assert!(h.throttle(10.0, 0.0, 0.0025) >= 0.05);
+    }
+}

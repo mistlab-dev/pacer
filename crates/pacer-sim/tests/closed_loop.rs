@@ -2,7 +2,9 @@
 //!
 //! 这些用例覆盖的是"整套控制链"而不是单个函数——固件里跑的就是同一条链。
 
-use pacer_sim::scenario::{balance, battery_low, nominal, no_imu, signal_lost, tilt_shutdown};
+use pacer_sim::scenario::{
+    alt_hold, balance, battery_low, nominal, no_imu, signal_lost, tilt_shutdown, tof_dropout,
+};
 
 #[test]
 fn nominal_takeoff_and_land() {
@@ -46,4 +48,31 @@ fn remote_loss_lands_automatically() {
 fn missing_imu_never_arms() {
     let r = no_imu();
     assert!(r.ok, "{}", r.detail);
+}
+
+#[test]
+fn altitude_hold_rejects_gust() {
+    let r = alt_hold();
+    assert!(r.ok, "{}", r.detail);
+    // 定高接管的那一段：估计高度必须贴着刚体真值，不能自己飘
+    let holding: Vec<_> = r.frames.iter().filter(|f| f.hold).collect();
+    assert!(holding.len() > 20, "定高只接管了 {} 帧", holding.len());
+    for f in holding {
+        assert!(
+            (f.alt_est - f.altitude).abs() < 0.15,
+            "t={:.2} 估计 {:.2} vs 真值 {:.2}",
+            f.t,
+            f.alt_est,
+            f.altitude
+        );
+    }
+}
+
+#[test]
+fn tof_loss_hands_throttle_back() {
+    let r = tof_dropout();
+    assert!(r.ok, "{}", r.detail);
+    // 掉线后最后一帧必须已经交回手动
+    let last = r.frames.last().expect("有采样");
+    assert!(!last.hold, "ToF 掉线后定高应已释放");
 }
