@@ -329,6 +329,11 @@ where
     pub fn is_ready(&self) -> bool {
         self.ready
     }
+
+    /// 临时借用底层 I2C 总线 — 用于 CLI `scan` 等总线级诊断
+    pub fn i2c_mut(&mut self) -> &mut I2C {
+        &mut self.i2c
+    }
 }
 
 #[cfg(test)]

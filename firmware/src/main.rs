@@ -19,7 +19,7 @@ use pacer_core::battery::{BatteryFilter, BatteryStatus, voltage_to_status};
 use pacer_core::cmd_frame::CmdFrameParser;
 use pacer_core::config;
 use pacer_core::attitude::AttitudeCtrl;
-use pacer_core::cli::{self, CliBuf, CliCmd};
+use pacer_core::cli::{self, BiasSensor, CalibSensor, CliBuf, CliCmd};
 use pacer_core::filter::{Filter, FilterConfig};
 use pacer_core::flight::{FlightManager, FlightState};
 use pacer_core::quad_mixer::{MixerConfig, QuadMixer};
@@ -69,6 +69,13 @@ impl I2cDev for HalI2c {
     }
     fn read_regs(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), Self::Error> {
         self.0.write_read(IMU_ADDR, &[reg], buf).map_err(|_| ())
+    }
+}
+
+impl HalI2c {
+    /// 总线级探测 (CLI `scan`): 对任意 7 位地址做 1 字节 write_read
+    fn probe(&mut self, addr: u8) -> Result<(), ()> {
+        self.0.write_read(addr, &[0x00], &mut [0u8; 1]).map_err(|_| ())
     }
 }
 
@@ -176,8 +183,7 @@ fn main() -> ! {
         &ccdr.clocks,
     ));
     let mut imu = Icm20948::new(hal_i2c, IMU_ADDR);
-    let imu_ok = imu.init(&mut delay, 400, 8, 1000).is_ok();
-    if imu_ok {
+    let imu_ok = imu.init(&mut delay, 400, 8, 1000).is_ok();    if imu_ok {
         imu.calibrate_gyro(500, &mut delay).ok();
         imu.calibrate_accel(500, &mut delay).ok();
         uart_write_str(&mut cli_tx, "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
@@ -244,6 +250,8 @@ fn main() -> ! {
     let mut stick_hold_ms: u32 = 0;
     let mut emg_hold_ms: u32 = 0;
     let mut last_sample = pacer_core::imu_types::ImuSample::default();
+    // CLI 可调的紧急倾斜阈值 (初值 = CFG_QUAD_MAX_TILT_EMERGENCY)
+    let mut tilt_max: f32 = config::CFG_QUAD_MAX_TILT_EMERGENCY;
 
     // ---- 遥测流 (CLI 共用 USART1, 二进制帧 0xAA 0xA5) ----
     let mut telem_enabled = false;
@@ -262,7 +270,7 @@ fn main() -> ! {
                         match cli::parse(line) {
                             Some(CliCmd::Help) => uart_write_str(
                                 &mut cli_tx,
-                                "\r\nCommands: help status sysinfo imu dump pid set reset mode motor telem reboot\r\n> ",
+                                "\r\nCommands: help status sysinfo imu dump pid set reset mode motor telem scan bias calib config reboot\r\n> ",
                             ),
                             Some(CliCmd::Status) => {
                                 let a = filter.attitude();
@@ -462,6 +470,115 @@ fn main() -> ! {
                                 // SCI reset: 写 AIRCR (同 C NVIC_SystemReset)
                                 cortex_m::peripheral::SCB::sys_reset();
                             }
+                            Some(CliCmd::Scan) => {
+                                // I2C 总线扫描: 0x08~0x77 逐地址探测
+                                uart_write_str(&mut cli_tx, "\r\nI2C scan 08-77:");
+                                let bus = imu.i2c_mut();
+                                let mut found = 0;
+                                for a in 0x08u8..=0x77 {
+                                    if bus.probe(a).is_ok() {
+                                        let mut s = String::<24>::new();
+                                        let _ = write!(s, " 0x{:02x}", a);
+                                        uart_write_str(&mut cli_tx, s.as_str());
+                                        found += 1;
+                                    }
+                                }
+                                let mut s = String::<48>::new();
+                                let _ = write!(s, "\r\n  {} device(s)\r\n> ", found);
+                                uart_write_str(&mut cli_tx, s.as_str());
+                            }
+                            Some(CliCmd::Bias { sensor, axis, value }) => {
+                                match (sensor, axis) {
+                                    (None, _) | (_, None) => {
+                                        // 查询
+                                        let g = imu.gyro_bias();
+                                        let a = imu.accel_bias();
+                                        let mut s = String::<160>::new();
+                                        let _ = write!(
+                                            s,
+                                            "\r\nIMU bias:\r\n  gyro : x={:.3} y={:.3} z={:.3}\r\n  accel: x={:.3} y={:.3} z={:.3}\r\n> ",
+                                            g.x, g.y, g.z, a.x, a.y, a.z
+                                        );
+                                        uart_write_str(&mut cli_tx, s.as_str());
+                                    }
+                                    (Some(bs), Some(ax)) => {
+                                        let (label, cur) = match bs {
+                                            BiasSensor::Gyro => ("gyro", imu.gyro_bias()),
+                                            BiasSensor::Accel => ("accel", imu.accel_bias()),
+                                        };
+                                        let mut nb = cur;
+                                        match ax {
+                                            cli::Axis::Roll => nb.x = value,
+                                            cli::Axis::Pitch => nb.y = value,
+                                            cli::Axis::Yaw => nb.z = value,
+                                        }
+                                        match bs {
+                                            BiasSensor::Gyro => imu.set_gyro_bias(&nb),
+                                            BiasSensor::Accel => imu.set_accel_bias(&nb),
+                                        }
+                                        let mut s = String::<64>::new();
+                                        let _ = write!(s, "\r\n[OK] {} bias set\r\n> ", label);
+                                        uart_write_str(&mut cli_tx, s.as_str());
+                                    }
+                                }
+                            }
+                            Some(CliCmd::Calib { sensor }) => {
+                                if !imu_ok {
+                                    uart_write_str(&mut cli_tx, "\r\n[ERR] no IMU\r\n> ");
+                                } else {
+                                    uart_write_str(&mut cli_tx, "\r\n[...] calibrating, keep still (~2.5s)\r\n");
+                                    let r = match sensor {
+                                        CalibSensor::Gyro => imu.calibrate_gyro(500, &mut delay),
+                                        CalibSensor::Accel => imu.calibrate_accel(500, &mut delay),
+                                    };
+                                    match r {
+                                        Ok(()) => uart_write_str(&mut cli_tx, "[OK] calibrated\r\n> "),
+                                        Err(_) => uart_write_str(&mut cli_tx, "[ERR] calib failed (IMU read err)\r\n> "),
+                                    }
+                                }
+                            }
+                            Some(CliCmd::Config { action }) => match action {
+                                cli::ConfigAction::Show => {
+                                    let mut s = String::<256>::new();
+                                    let _ = write!(
+                                        s,
+                                        "\r\nConfig:\r\n  hover_thr={:.2}\r\n  max_tilt={:.1}\r\n  takeoff_thr={:.2}\r\n  land_rate={:.2}\r\n  mode={} imu={} bat={:.2}V\r\n> ",
+                                        mixer.cfg.throttle_hover,
+                                        config::CFG_QUAD_MAX_TILT_EMERGENCY,
+                                        config::CFG_TAKEOFF_THROTTLE,
+                                        config::CFG_LANDING_DESCENT_RATE,
+                                        if att_ctrl.mode() == pacer_core::attitude::AttMode::Rate { "RATE" } else { "ANGLE" },
+                                        imu_ok as u8,
+                                        bat_voltage
+                                    );
+                                    uart_write_str(&mut cli_tx, s.as_str());
+                                }
+                                cli::ConfigAction::List => {
+                                    uart_write_str(&mut cli_tx, "\r\nwritable: hover_thr max_tilt takeoff_thr land_rate\r\n> ");
+                                }
+                                cli::ConfigAction::Set(key, value) => {
+                                    let k = key.as_str();
+                                    if k == "hover_thr" {
+                                        if (0.0..=1.0).contains(&value) {
+                                            mixer.cfg.throttle_hover = value;
+                                            uart_write_str(&mut cli_tx, "\r\n[OK] hover_thr set\r\n> ");
+                                        } else {
+                                            uart_write_str(&mut cli_tx, "\r\n[ERR] hover_thr range 0.0~1.0\r\n> ");
+                                        }
+                                    } else if k == "max_tilt" {
+                                        if (5.0..=90.0).contains(&value) {
+                                            tilt_max = value;
+                                            uart_write_str(&mut cli_tx, "\r\n[OK] max_tilt set\r\n> ");
+                                        } else {
+                                            uart_write_str(&mut cli_tx, "\r\n[ERR] max_tilt range 5~90 deg\r\n> ");
+                                        }
+                                    } else if k == "takeoff_thr" || k == "land_rate" {
+                                        uart_write_str(&mut cli_tx, "\r\n[ERR] read-only for now (const cfg)\r\n> ");
+                                    } else {
+                                        uart_write_str(&mut cli_tx, "\r\n[ERR] unknown key (try 'config list')\r\n> ");
+                                    }
+                                }
+                            }
                             Some(CliCmd::Unknown(name)) => {
                                 let mut s = String::<48>::new();
                                 let _ = write!(s, "\r\n? unknown: {}\r\n> ", name.as_str());
@@ -606,6 +723,7 @@ fn main() -> ! {
             if let Some(_ev) = flight.handle_sticks(stick_hold_ms, tilt, bat_status) {
                 // 事件日志 (阶段六: log_printf)
             }
+            let _safety_ev = flight.check_safety(att.roll, att.pitch, bat_status, tilt_max);
             if flight.handle_emergency_clear(emg_hold_ms) {
                 stick_hold_ms = 0;
                 emg_hold_ms = 0;

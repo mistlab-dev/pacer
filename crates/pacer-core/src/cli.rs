@@ -53,8 +53,50 @@ pub enum CliCmd {
     Sysinfo,
     Mem,
     Reboot,
+    /// I2C 总线扫描 (固件侧执行, 解析层仅识别)
+    Scan,
+    /// IMU 零偏: None=查询, Some=设置 (gyro/accel x/y/z)
+    Bias {
+        sensor: Option<BiasSensor>,
+        axis: Option<Axis>,
+        value: f32,
+    },
+    /// 现场重标定: gyro / accel (阻塞 ~2.5s, 同 C 版 icm_calibrate)
+    Calib {
+        sensor: CalibSensor,
+    },
+    /// 运行时参数: None=查询全部, Some(None)=列出可写项, Some(Some(k,v))=设置
+    Config {
+        action: ConfigAction,
+    },
     Unknown(heapless::String<24>),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BiasSensor {
+    Gyro,
+    Accel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibSensor {
+    Gyro,
+    Accel,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigAction {
+    /// `config` — 显示当前关键运行时参数
+    Show,
+    /// `config list` — 列出可写参数名
+    List,
+    /// `config set <key> <value>`
+    Set(heapless::String<12>, f32),
+}
+
+/// 可写运行时参数 (精简版, 对应 C runtime_config 关键项)
+/// takeoff_thr / land_rate 目前为只读展示 (flight 状态机直读 const, 待 RTIC 化后开放)
+pub const CONFIG_KEYS: [&str; 4] = ["hover_thr", "max_tilt", "takeoff_thr", "land_rate"];
 
 #[derive(Debug, PartialEq)]
 pub struct ParseError;
@@ -189,6 +231,83 @@ pub fn parse(line: &str) -> Option<CliCmd> {
         "sysinfo" => Some(CliCmd::Sysinfo),
         "mem" => Some(CliCmd::Mem),
         "reboot" => Some(CliCmd::Reboot),
+        "scan" => Some(CliCmd::Scan),
+        "bias" => {
+            // bias                          → 查询
+            // bias gyro|accel               → 查询单侧
+            // bias gyro|accel x|y|z <v>     → 设置单轴
+            match argv.len() {
+                1 => Some(CliCmd::Bias {
+                    sensor: None,
+                    axis: None,
+                    value: 0.0,
+                }),
+                2 => match argv[1] {
+                    "gyro" => Some(CliCmd::Bias {
+                        sensor: Some(BiasSensor::Gyro),
+                        axis: None,
+                        value: 0.0,
+                    }),
+                    "accel" => Some(CliCmd::Bias {
+                        sensor: Some(BiasSensor::Accel),
+                        axis: None,
+                        value: 0.0,
+                    }),
+                    _ => None,
+                },
+                4 => {
+                    let sensor = match argv[1] {
+                        "gyro" => BiasSensor::Gyro,
+                        "accel" => BiasSensor::Accel,
+                        _ => return None,
+                    };
+                    let axis = match argv[2] {
+                        "x" => Axis::Roll,
+                        "y" => Axis::Pitch,
+                        "z" => Axis::Yaw,
+                        _ => return None,
+                    };
+                    let value = parse_f32(argv[3])?;
+                    Some(CliCmd::Bias {
+                        sensor: Some(sensor),
+                        axis: Some(axis),
+                        value,
+                    })
+                }
+                _ => None,
+            }
+        }
+        "calib" => {
+            if argv.len() < 2 {
+                return None;
+            }
+            match argv[1] {
+                "gyro" => Some(CliCmd::Calib {
+                    sensor: CalibSensor::Gyro,
+                }),
+                "accel" => Some(CliCmd::Calib {
+                    sensor: CalibSensor::Accel,
+                }),
+                _ => None,
+            }
+        }
+        "config" => {
+            let action = match argv.len() {
+                1 => ConfigAction::Show,
+                2 if argv[1] == "list" => ConfigAction::List,
+                4 if argv[1] == "set" => {
+                    if argv[2].len() >= 12 {
+                        return None;
+                    }
+                    let mut key = heapless::String::<12>::new();
+                    let _ = core::fmt::Write::write_str(&mut key, argv[2]);
+                    let value = parse_f32(argv[3])?;
+                    ConfigAction::Set(key, value)
+                }
+                _ => return None,
+            };
+            Some(CliCmd::Config { action })
+        }
         _ => {
             let mut s = heapless::String::<24>::new();
             let _ = core::fmt::Write::write_str(&mut s, cmd);
@@ -372,6 +491,69 @@ mod tests {
         assert_eq!(parse("mem"), Some(CliCmd::Mem));
         assert_eq!(parse("reboot"), Some(CliCmd::Reboot));
         assert!(parse("status").is_some());
+    }
+
+    #[test]
+    fn scan_bias_calib_config_forms() {
+        assert_eq!(parse("scan"), Some(CliCmd::Scan));
+
+        assert_eq!(
+            parse("bias"),
+            Some(CliCmd::Bias {
+                sensor: None,
+                axis: None,
+                value: 0.0
+            })
+        );
+        assert_eq!(
+            parse("bias gyro"),
+            Some(CliCmd::Bias {
+                sensor: Some(BiasSensor::Gyro),
+                axis: None,
+                value: 0.0
+            })
+        );
+        assert_eq!(
+            parse("bias accel z -0.12"),
+            Some(CliCmd::Bias {
+                sensor: Some(BiasSensor::Accel),
+                axis: Some(Axis::Yaw),
+                value: -0.12
+            })
+        );
+        assert!(parse("bias mag").is_none());
+        assert!(parse("bias gyro x").is_none());
+        assert!(parse("bias gyro x abc").is_none());
+
+        assert_eq!(
+            parse("calib gyro"),
+            Some(CliCmd::Calib {
+                sensor: CalibSensor::Gyro
+            })
+        );
+        assert_eq!(
+            parse("calib accel"),
+            Some(CliCmd::Calib {
+                sensor: CalibSensor::Accel
+            })
+        );
+        assert!(parse("calib").is_none());
+        assert!(parse("calib mag").is_none());
+
+        assert_eq!(parse("config"), Some(CliCmd::Config { action: ConfigAction::Show }));
+        assert_eq!(parse("config list"), Some(CliCmd::Config { action: ConfigAction::List }));
+        assert!(matches!(
+            parse("config set hover_thr 0.45"),
+            Some(CliCmd::Config {
+                action: ConfigAction::Set(k, v)
+            }) if k.as_str() == "hover_thr" && (v - 0.45).abs() < 1e-6
+        ));
+        assert!(parse("config set").is_none());
+        assert!(parse("config set hover_thr").is_none());
+        assert!(parse("config set hover_thr abc").is_none());
+        assert!(parse("config get hover_thr").is_none()); // 只支持 set
+        assert!(parse("config set this_key_is_way_too_long 1.0").is_none());
+        assert!(CONFIG_KEYS.contains(&"hover_thr"));
     }
 
     #[test]
