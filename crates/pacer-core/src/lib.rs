@@ -1,6 +1,6 @@
 //! pacer-core: PACER 飞控核心算法库
 //!
-//! 从 C 版固件逐行移植：pid / filter / attitude / quad_mixer / remote_fsm / telemetry / config
+//! 纯逻辑模块：pid / filter / attitude / quad_mixer / remote_fsm / telemetry / config
 //! 无硬件依赖，可在宿主机完整单测，embedded 目标 (thumbv7em-none-eabihf) 下使用 libm。
 
 #![no_std]

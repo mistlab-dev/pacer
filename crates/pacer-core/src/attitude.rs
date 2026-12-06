@@ -1,4 +1,4 @@
-//! 四旋翼姿态控制器 — 串级 PID — 逐行移植自 C 版 `src/ctrl/attitude.c`
+//! 四旋翼姿态控制器 — 串级 PID（rate / angle 双模式）
 //!
 //! 角速度环 (内环): error = target_rate - gyro_rate → PID → 混控校正量
 //! 角度环 (外环, 自稳): error = target_angle - angle → PID → 目标角速度
@@ -228,7 +228,7 @@ impl AttitudeCtrl {
     }
 
     /// 单轴单参数读取 (CLI set/pid 查询用)。返回 Some((kp, ki, kd))。
-    /// 注意: yaw 无角度环 (同 C 版), (Yaw, angle) 返回 None。
+    /// 注意: yaw 无角度环, (Yaw, angle) 返回 None。
     pub fn rate_gains(
         &self,
         axis: crate::cli::Axis,

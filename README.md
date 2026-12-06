@@ -1,18 +1,7 @@
-# PACER — STM32H743 四旋翼飞控 · Rust 重写版
+# PACER — STM32H743 四旋翼飞控
 
-用 Rust 重写原 C + FreeRTOS 飞控：算法层抽成 no_std 纯逻辑库 `pacer-core`（宿主机可单测），
-固件层基于 `stm32h7xx-hal`。外设配置、控制流程、通信协议与 C 版逐项对照，
-**协议逐字节兼容，地面站和 ESP32 遥控桥无需改动**。
-
-## 分支
-
-| 分支 | 内容 | 状态 |
-|---|---|---|
-| `master` | **Rust 重写（当前默认分支）** | 开发中 |
-| `main` | C + FreeRTOS 旧版 | 保留作对照，不再开发 |
-| `wip/pacer-continue-from-f820a6b0` | C 版最后一个调试改动 | 存档 |
-
-两个分支历史独立，没有共同祖先。
+Rust 编写的四旋翼飞控固件：算法层抽成 no_std 纯逻辑库 `pacer-core`（宿主机可单测），
+固件层基于 `stm32h7xx-hal`。协议对外稳定，地面站与 ESP32 遥控桥直连。
 
 ## 硬件
 
@@ -43,7 +32,7 @@ crates/pacer-core/src/
   battery.rs     115  电压换算 / 状态判定 / 滑动平均
   cli.rs         574  CLI 命令解析（help/status/pid/mode/motor/telem/imu/config/bias/calib…）
   cmd_frame.rs   174  无线命令帧解析（0xAA5A）
-  config.rs      108  全部运行时常量，逐项对照 C 版 config.h
+  config.rs      108  全部运行时常量
   filter.rs      287  Madgwick + 互补滤波
   flight.rs      347  飞行状态机 + 安全链
   icm20948.rs    461  ICM20948/AK09916 驱动（bank 感知，mock I2C 单测）
@@ -60,23 +49,21 @@ firmware/
   memory.x            H743 内存布局
 ```
 
-## 迁移进度
+## 功能
 
-已完成：
-
-- **阶段一** 时钟 256 MHz / LED / IWDG / DWT
-- **阶段二** `pacer-core` 算法层全量移植
-- **阶段三** ICM20948 驱动 + I2C1 + USART1 输出 + 总线扫描
-- **阶段四** TIM1 四通道 PWM + ADC1 电池采样
-- **阶段五** USART3 双解析器（遥控帧 + 命令帧）+ CLI + 400 Hz 姿态解算
-- **阶段六** 飞行状态机 + 安全链（倾斜急停 / 低压降落 / 丢信号降落 / 摇杆解锁）+ 控制闭环
-- CLI 完整命令集（`pid set` / `mode` / `config` / `bias` / `calib` / `telem` / `scan` …）
+- 时钟 256 MHz、DWT 精确计时、IWDG 500 ms 看门狗、状态 LED
+- ICM20948 全量驱动（寄存器/bank 切换/磁力计/零偏校准），I2C 总线扫描
+- Madgwick 姿态解算（400 Hz），互补滤波可选
+- 四路 ESC PWM（50 Hz）+ ADC 电池采样与分级告警
+- 遥控帧与无线命令帧双解析器，均带重同步与 CRC/异或校验
+- 飞行状态机与安全链：倾斜急停、低压降落、丢信号降落、摇杆解锁、起飞油门渐变、自动降落触地
+- 串级 PID 姿态控制 + X 型混控 + 解锁门控输出
+- CLI 完整命令集（`pid set` / `mode` / `config` / `bias` / `calib` / `telem` / `scan` / `dump` …）
 - 20 B 二进制遥测无线回传
 
-未完成：
+## 待办
 
-- **RTIC 任务化**。当前仍是单 `main` 忙等循环，控制环靠轮询而非硬定时中断；
-  `rtic` 依赖此前被加进 `firmware/Cargo.toml` 但从未使用，已移除，等真正改造时再加。
+- 主循环改为中断驱动的任务化调度（当前为单 `main` 忙等循环，控制环节拍靠轮询）
 - USART DMA 收发、气压计、SD 卡黑匣子、GPS / MAVLink、CI
 
 ## 构建与测试
@@ -88,7 +75,7 @@ cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
 ```
 
 实测环境 rustc 1.95.0：单测 71 passed；release 编译约 3–26 s（增量/冷编译），
-ELF 1.3 MB（含 debuginfo），**零编译告警**。
+ELF 1.3 MB（含 debuginfo），零编译告警。
 
 ## 协议
 
@@ -104,4 +91,4 @@ ELF 1.3 MB（含 debuginfo），**零编译告警**。
 - 未解锁时四路 PWM 锁死 1000 μs，不输出功率
 - 信号丢失 → 通道回中并进入自动降落，超时后 PWM 回 1000 μs
 - 倾斜超 60° 触发急停；电池低于 9.6 V 强制降落
-- 装机首飞前必须复刻 C 版 `PLAIN_DEBUG` 联调流程（先验 IMU，再验遥控，最后上桨）
+- 装机首飞前必须完成联调：先验 IMU，再验遥控，最后上桨

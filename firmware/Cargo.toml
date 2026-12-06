@@ -2,7 +2,7 @@
 name = "pacer-firmware"
 version.workspace = true
 edition.workspace = true
-description = "PACER flight control firmware for STM32H743 (Rust + embedded-hal, replacement of C FreeRTOS firmware)"
+description = "PACER flight control firmware for STM32H743 (Rust + embedded-hal)"
 
 [[bin]]
 name = "pacer"

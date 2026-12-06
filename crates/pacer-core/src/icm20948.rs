@@ -1,7 +1,7 @@
-//! ICM20948 九轴 IMU 驱动 — 移植自 C 版 `src/sensor/impl/imu_icm20948.c`
+//! ICM20948 九轴 IMU 驱动（I2C，embedded-hal）
 //!
 //! 基于 embedded-hal 1.0 I2c trait，无硬件依赖（宿主机可用 mock I2c 单测）。
-//! 寄存器定义、初始化流程、磁力计读取与 C 版逐条对照。
+//! 含 AK09916 磁力计、bank 切换与零偏校准。
 //!
 //! 结构: ICM20948 主控经 Bank3 I2C master 读 AK09916 磁力计 (SLV0 读 ST1+HXL,
 //! SLV1 写 CNTL2 连续测量模式)。
@@ -20,7 +20,7 @@ pub trait I2cDev {
     fn read_regs(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), Self::Error>;
 }
 
-/* ================ 寄存器定义 (与 C 版一致) ================ */
+/* ================ 寄存器定义 ================ */
 
 /* Bank 0 — 主控制 + 数据 */
 pub const R0_WHO_AM_I: u8 = 0x00;
@@ -57,7 +57,7 @@ pub const AK_CNTL2: u8 = 0x31;
 /* Bank 0 数据寄存器 */
 pub const R0_ACCEL_XOUT: u8 = 0x2D; // 14 字节: accel(6) + gyro(6) + temp(2)
 
-/* 量程换算 (与 C 版一致) */
+/* 量程换算 */
 pub fn accel_scale_for_range(range_g: i32) -> f32 {
     range_g as f32 * 9.80665 / 32768.0
 }
@@ -96,7 +96,7 @@ pub trait DelayUs {
     fn delay_us(&mut self, us: u32);
 }
 
-/// ICM20948 驱动 — 对应 C 版 icm_* 系列函数
+/// ICM20948 驱动
 ///
 /// 器件地址由 `I2cDev` 实现持有（固件里 `HalI2c` 已绑定 `CFG_IMU_I2C_ADDR`），
 /// 驱动本身不再重复保存，避免两处地址不一致。
@@ -231,7 +231,7 @@ where
         }
 
         let mut raw = [0u8; 14];
-        /* Bank 0 已在 init 结束时选定, 无需重复 select_bank(0) (同 C 版优化) */
+        /* Bank 0 已在 init 结束时选定, 无需重复 select_bank(0) */
         self.read_regs(R0_ACCEL_XOUT, &mut raw)?;
 
         out.accel.x = to_i16(raw[0], raw[1]) as f32 * self.accel_scale - self.accel_bias.x;
@@ -290,7 +290,7 @@ where
         let mut sample = ImuSample::default();
         for _ in 0..samples {
             self.read(&mut sample)?;
-            /* undo current bias for raw sum (同 C 版) */
+            /* 先还原当前零偏，再累计原始值 */
             sum.x += sample.accel.x + self.accel_bias.x;
             sum.y += sample.accel.y + self.accel_bias.y;
             sum.z += sample.accel.z + self.accel_bias.z;

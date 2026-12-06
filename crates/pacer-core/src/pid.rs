@@ -1,4 +1,4 @@
-//! PID 控制器 — 逐行移植自 C 版 `src/ctrl/pid.c`
+//! PID 控制器 — 抗积分饱和 + 输出限幅
 //!
 //! P — 比例 / I — 梯形积分 + 限幅 (防 windup) / D — 后向差分
 
@@ -36,7 +36,7 @@ impl Pid {
         /* P */
         let p = self.kp * error;
 
-        /* I (梯形积分 + 限幅) — C 版实际为矩形积分 error*dt, 保持一致 */
+        /* I — 矩形积分 error*dt + 限幅 */
         self.integral += error * dt;
         if self.integral_limit > 0.0 {
             self.integral = clampf(self.integral, -self.integral_limit, self.integral_limit);

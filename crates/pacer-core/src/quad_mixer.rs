@@ -1,4 +1,4 @@
-//! 四旋翼混控器 — 逐行移植自 C 版 `src/ctrl/quad_mixer.c`
+//! 四旋翼混控器 — X 型布局
 //!
 //! "X" 型混控:
 //!   FL = throttle - pitch + roll - yaw

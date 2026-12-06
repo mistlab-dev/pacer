@@ -1,4 +1,4 @@
-//! 电池电压检测 — 纯逻辑移植自 C 版 `src/hal/battery.c`
+//! 电池电压检测 — 纯逻辑，无硬件依赖
 //!
 //! ADC1 通道 5 (PA5), 12-bit, VREF 3.3V。
 //! 分压网络: R1=33kΩ (上臂), R2=10kΩ (下臂) → 分压比 0.2326。
@@ -62,7 +62,7 @@ impl BatteryFilter {
     }
 
     /// 推入一个采样，返回滤波后的电压
-    /// (C 版在缓冲填满前也做平均 — 数值偏低；这里与 C 一致地全缓冲平均)
+    /// (缓冲未填满时也参与平均 — 上电初期读数偏低，属预期)
     pub fn push(&mut self, raw: u16) -> f32 {
         self.buf[self.idx] = raw;
         self.idx = (self.idx + 1) % BAT_FILTER_SIZE;
@@ -84,7 +84,7 @@ mod tests {
 
     #[test]
     fn raw_conversion() {
-        // C 版注释: ADC=0 → 0V; 满量程 4095 → 4095*3.3/4095/0.2326 = 14.19V
+        // ADC=0 → 0V; 满量程 4095 → 4095*3.3/4095/0.2326 = 14.19V
         assert_eq!(raw_to_voltage(0), 0.0);
         let full = raw_to_voltage(4095);
         assert!((full - 14.19).abs() < 0.01, "full={}", full);

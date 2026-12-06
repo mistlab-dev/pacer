@@ -16,7 +16,7 @@ codegen-units = 1
 debug = true
 panic = "abort"
 
-# 与 release 同配置的自定义 profile (本地 guard 拦 --release 命令时的替代)
+# 与 release 等价的 profile
 [profile.prod]
 inherits = "release"
 

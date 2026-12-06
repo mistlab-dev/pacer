@@ -1,13 +1,13 @@
 //! PACER v4.0 飞控固件 — Rust + stm32h7xx-hal (embedded-hal)
 //!
-//! 替代 C 版 FreeRTOS 固件 (STM32H743, 256MHz HSI+PLL)。
+//! STM32H743, 256 MHz (HSI+PLL)。
 //! 阶段五: USART3 (PD8/PD9 @115200) 遥控帧 (0xAA 0x55, 19B, XOR) + 无线命令帧
 //!         (0xAA 0x5A) 双解析器 + USART1 CLI (help/status/sysinfo/imu/scan) +
 //!         IMU 姿态实时解算 (Madgwick @400Hz) + 电池采样 + LED 状态。
 //! 安全: 电机 PWM 锁死 1000μs (未接入解锁逻辑前不输出功率)。
 //!
 //! 阶段六: RTIC 三任务闭环 + 安全链 (倾斜保护/低压降落/信号丢失降落/摇杆解锁)。
-//! 算法层在 pacer-core (47 项单测通过)，与 C 版逐行对照。
+//! 算法层在 pacer-core，71 项宿主机单测。
 
 #![no_std]
 #![no_main]
@@ -192,7 +192,7 @@ fn main() -> ! {
         uart_write_str(&mut cli_tx, "PACER NO IMU\r\n");
     }
 
-    // 姿态滤波器 (Madgwick, beta=0.1 同 C 版 CFG_USE_MADGWICK)
+    // 姿态滤波器 (Madgwick, beta=0.1)
     let mut filter = Filter::new(FilterConfig::default());
     let mut attitude_initialized = false;
 
@@ -246,7 +246,7 @@ fn main() -> ! {
     let mut flight = FlightManager::new();
     flight.imu_ok = imu_ok;
     let mut att_ctrl = AttitudeCtrl::new();
-    // 默认 RATE 模式, 同 C 版 attitude_init
+    // 默认 RATE 模式
     let mut mixer = QuadMixer::new(MixerConfig::default());
     let mut stick_hold_ms: u32 = 0;
     let mut emg_hold_ms: u32 = 0;
@@ -595,7 +595,7 @@ fn main() -> ! {
             }
         }
 
-        /* --- USART3: 双解析器 (遥控帧 0xAA55 / 命令帧 0xAA5A, 同 C 版) --- */
+        /* --- USART3: 双解析器 (遥控帧 0xAA55 / 命令帧 0xAA5A) --- */
         while let Ok(b) = remote_rx.read() {
             if fsm.push_byte(b) {
                 // 遥控帧完成 — 命令已在 fsm.cmd (阶段六读取)

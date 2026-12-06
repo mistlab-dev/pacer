@@ -1,4 +1,4 @@
-//! IMU 数据类型 — 移植自 C 版 `include/sensor/imu.h`
+//! IMU 数据类型
 
 #![allow(dead_code)]
 
@@ -25,7 +25,7 @@ pub struct Attitude {
     pub yaw: f32,
 }
 
-/// 一帧 IMU 采样 (移植自 C `imu_sample_t`)
+/// 一帧 IMU 采样
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ImuSample {
     pub accel: Vec3,   // m/s² (含 -1g 重力, 已校准)
