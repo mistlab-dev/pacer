@@ -1,1 +1,4 @@
 /target
+
+# C 时代 CubeMX 工程残留（本地参考，不纳入 Rust 主线）
+/pacer/
