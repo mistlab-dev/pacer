@@ -7,6 +7,7 @@ use crate::plant::{synth_sample, Noise, Plant};
 use pacer_core::battery::raw_to_voltage;
 use pacer_core::config::*;
 use pacer_core::control::{ControlLoop, TickInput, TickOutput};
+use pacer_core::attitude::AttMode;
 use pacer_core::flight::{FlightEvent, FlightState, RemoteCmd, SafetyEvent};
 
 pub const DT: f32 = CFG_CONTROL_DT;
@@ -27,7 +28,10 @@ pub fn volts_to_raw(v: f32) -> u16 {
 pub struct Frame {
     pub t: f32,
     pub state: FlightState,
+    /// 滤波器估计的滚转
     pub roll: f32,
+    /// 刚体真实滚转（评判收敛看这个，不看估计值）
+    pub plant_roll: f32,
     pub thrust: f32,
     pub altitude: f32,
 }
@@ -84,6 +88,7 @@ impl Rig {
                 t: self.t,
                 state: out.state,
                 roll: out.attitude.roll,
+                plant_roll: self.plant.roll,
                 thrust,
                 altitude: self.plant.altitude,
             });
@@ -169,9 +174,10 @@ pub fn nominal() -> Report {
     }
 }
 
-/// 姿态闭环：给机体一个 15° 初始滚转，看能不能自己扶平
+/// 姿态闭环：滚转自稳。必须开 Angle 模式——Rate 模式只稳角速度，不扶平。
 pub fn balance() -> Report {
     let mut r = Rig::new();
+    r.ctrl.att_ctrl.set_mode(AttMode::Angle);
     r.arm_and_takeoff();
     r.run(1.0, fly_pose(), true, bat_ok());
 
@@ -182,15 +188,35 @@ pub fn balance() -> Report {
     r.ctrl.filter.init_with_accel(&s);
 
     r.run(4.0, fly_pose(), true, bat_ok());
-    let final_roll = r.last.attitude.roll;
+    let final_roll = r.plant.roll;
+    let est = r.last.attitude.roll;
     let ok = final_roll.abs() < 3.0 && r.last.state == FlightState::Flying;
     Report {
         name: "balance",
         ok,
         detail: format!(
-            "15° 扰动后 4s 收敛到 {:.2}°, 状态 {:?}",
-            final_roll, r.last.state
+            "15° 扰动后 4s 刚体 {:.2}° (估计 {:.2}°), 状态 {:?}",
+            final_roll, est, r.last.state
         ),
+        frames: r.frames,
+    }
+}
+
+/// Rate（手动）模式不扶平：同样的 15° 扰动，飞机会保持倾斜并侧飘
+pub fn rate_mode_no_level() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.plant.set_attitude(15.0, 0.0);
+    let mut n = Noise::new(7);
+    let s = synth_sample(&r.plant, 0, &mut n);
+    r.ctrl.filter.init_with_accel(&s);
+    r.run(3.0, fly_pose(), true, bat_ok());
+    let roll = r.plant.roll;
+    Report {
+        name: "rate_mode",
+        ok: roll.abs() > 8.0, // 就是要它保持倾斜，若自己回平了说明模式搞错了
+        detail: format!("Rate 模式下 15° 扰动 3s 后仍为 {:.1}°（符合预期：不会自稳）", roll),
         frames: r.frames,
     }
 }
@@ -290,7 +316,15 @@ pub fn no_imu() -> Report {
 
 /// 全部场景
 pub fn all() -> Vec<fn() -> Report> {
-    vec![nominal, balance, tilt_shutdown, battery_low, signal_lost, no_imu]
+    vec![
+        nominal,
+        balance,
+        rate_mode_no_level,
+        tilt_shutdown,
+        battery_low,
+        signal_lost,
+        no_imu,
+    ]
 }
 
 /// 事件名（给日志用）

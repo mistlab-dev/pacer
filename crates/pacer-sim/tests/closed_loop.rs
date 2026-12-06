@@ -18,7 +18,8 @@ fn attitude_returns_to_level_after_disturbance() {
     let r = balance();
     assert!(r.ok, "{}", r.detail);
     let last = r.frames.last().expect("有采样");
-    assert!(last.roll.abs() < 3.0, "末态滚转 {}", last.roll);
+    // 判刚体真实姿态，不判滤波器估计
+    assert!(last.plant_roll.abs() < 3.0, "末态滚转 {}", last.plant_roll);
 }
 
 #[test]

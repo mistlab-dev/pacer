@@ -3,6 +3,7 @@
 //! 用法：
 //!   cargo run -p pacer-sim            跑全部场景
 //!   cargo run -p pacer-sim -- balance 只跑指定场景
+//!   cargo run -p pacer-sim -- -v      带逐帧表
 //!   cargo run -p pacer-sim -- --csv nominal > nominal.csv
 
 use pacer_sim::scenario::{self, Report};
@@ -13,7 +14,10 @@ fn print_table(r: &Report) {
     if r.frames.is_empty() {
         return;
     }
-    println!("  {:>6}  {:<10} {:>8} {:>7} {:>7}", "t[s]", "state", "roll[°]", "thr", "alt[m]");
+    println!(
+        "  {:>6}  {:<10} {:>8} {:>8} {:>7} {:>7}",
+        "t[s]", "state", "est[°]", "roll[°]", "thr", "alt[m]"
+    );
     let mut last_t = -1.0f32;
     for f in &r.frames {
         // 每 0.25s 打一行，避免刷屏
@@ -22,10 +26,11 @@ fn print_table(r: &Report) {
         }
         last_t = f.t;
         println!(
-            "  {:>6.2}  {:<10} {:>8.2} {:>7.3} {:>7.2}",
+            "  {:>6.2}  {:<10} {:>8.2} {:>8.2} {:>7.3} {:>7.2}",
             f.t,
             format!("{:?}", f.state),
             f.roll,
+            f.plant_roll,
             f.thrust,
             f.altitude
         );
@@ -33,11 +38,11 @@ fn print_table(r: &Report) {
 }
 
 fn print_csv(r: &Report) {
-    println!("t,state,roll_deg,thrust,altitude_m");
+    println!("t,state,est_roll_deg,plant_roll_deg,thrust,altitude_m");
     for f in &r.frames {
         println!(
-            "{:.3},{:?},{:.3},{:.4},{:.3}",
-            f.t, f.state, f.roll, f.thrust, f.altitude
+            "{:.3},{:?},{:.3},{:.3},{:.4},{:.3}",
+            f.t, f.state, f.roll, f.plant_roll, f.thrust, f.altitude
         );
     }
 }
@@ -73,12 +78,7 @@ fn main() -> ExitCode {
     }
 
     if !csv {
-        println!(
-            "\n{} 个场景, {} 通过, {} 失败",
-            ran,
-            ran - failed,
-            failed
-        );
+        println!("\n{} 个场景, {} 通过, {} 失败", ran, ran - failed, failed);
     }
     if failed > 0 {
         ExitCode::FAILURE
