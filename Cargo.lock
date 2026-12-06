@@ -197,6 +197,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pacer-sim"
+version = "4.0.0"
+dependencies = [
+ "pacer-core",
+]
+
+[[package]]
 name = "panic-halt"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

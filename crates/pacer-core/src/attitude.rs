@@ -35,7 +35,7 @@ pub struct AttitudeOutput {
 }
 
 /// 对应 C `attitude_ctrl_t`
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AttitudeCtrl {
     pub pid_roll_rate: Pid,
     pub pid_pitch_rate: Pid,
