@@ -13,6 +13,7 @@ pub mod battery;
 pub mod cmd_frame;
 pub mod cli;
 pub mod config;
+pub mod control;
 pub mod filter;
 pub mod flight;
 pub mod icm20948;
@@ -25,6 +26,7 @@ pub mod remote_fsm;
 pub mod telemetry;
 
 pub use attitude::{AttMode, AttitudeCtrl};
+pub use control::{ControlLoop, TickInput, TickOutput};
 pub use filter::{Filter, FilterConfig, FilterType};
 pub use imu_types::{Attitude, ImuSample, Vec3};
 pub use pid::Pid;

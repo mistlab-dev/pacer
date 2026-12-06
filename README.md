@@ -20,7 +20,8 @@ Rust 编写的四旋翼飞控固件：算法层抽成 no_std 纯逻辑库 `pacer
 | 层 | 实现 |
 |---|---|
 | 算法核心 | `crates/pacer-core` — `no_std` 纯逻辑，宿主机 `cargo test` 覆盖 |
-| 固件 | `firmware` — `cortex-m-rt` 入口，400 Hz 主循环 |
+| 仿真 | `crates/pacer-sim` — 刚体模型 + IMU 合成 + 场景脚本，PC 上跑真闭环 |
+| 固件 | `firmware` — `cortex-m-rt` 入口，400 Hz 主循环，每拍调用 `ControlLoop::step` |
 | HAL | `stm32h7xx-hal` 0.16（embedded-hal 0.2） |
 | 目标 | `thumbv7em-none-eabihf`（H743 双精度 FPU） |
 
@@ -33,6 +34,7 @@ crates/pacer-core/src/
   cli.rs         574  CLI 命令解析（help/status/pid/mode/motor/telem/imu/config/bias/calib…）
   cmd_frame.rs   174  无线命令帧解析（0xAA5A）
   config.rs      108  全部运行时常量
+  control.rs     489  400 Hz 单拍闭环：IMU→滤波→状态机→安全链→姿态→混控（含 9 项单测）
   filter.rs      287  Madgwick + 互补滤波
   flight.rs      347  飞行状态机 + 安全链
   icm20948.rs    461  ICM20948/AK09916 驱动（bank 感知，mock I2C 单测）
@@ -44,8 +46,13 @@ crates/pacer-core/src/
   remote_fsm.rs  259  遥控帧状态机（19 B，含重同步）
   telemetry.rs   144  20 B 二进制遥测帧编解码
 
+crates/pacer-sim/src/
+  plant.rs       144  简化刚体：三轴角运动 + 一维高度 + 确定性噪声
+  scenario.rs    305  六个场景（标称/姿态闭环/倾斜急停/低压/丢信号/无 IMU）
+  main.rs             CLI：跑场景、打表、给 PASS/FAIL
+
 firmware/
-  src/main.rs    721  外设初始化 + 400 Hz 控制闭环
+  src/main.rs    709  外设初始化 + 采样 + 写 PWM（控制逻辑全部在 pacer-core）
   memory.x            H743 内存布局
 ```
 
@@ -60,22 +67,44 @@ firmware/
 - 串级 PID 姿态控制 + X 型混控 + 解锁门控输出
 - CLI 完整命令集（`pid set` / `mode` / `config` / `bias` / `calib` / `telem` / `scan` / `dump` …）
 - 20 B 二进制遥测无线回传
+- 单拍控制链集中在 `pacer-core::control::ControlLoop`，固件与 PC 仿真共用同一份实现
+- 宿主机闭环仿真器 `pacer-sim`：刚体 + IMU 合成 + 场景脚本，无需硬件即可验证飞行流程
 
 ## 待办
 
-- 主循环改为中断驱动的任务化调度（当前为单 `main` 忙等循环，控制环节拍靠轮询）
+- 控制环从 `main` 忙等循环改为硬定时中断（TIM2 400 Hz）驱动，串口/LED/电池拆低优先级任务
 - USART DMA 收发、气压计、SD 卡黑匣子、GPS / MAVLink、CI
 
 ## 构建与测试
 
 ```bash
 rustup target add thumbv7em-none-eabihf
-cargo test -p pacer-core                                             # 71 项单测
+
+cargo test -p pacer-core                     # 80 项单测（算法层）
+cargo test -p pacer-sim                      # 6 项闭环集成测试
+cargo run -p pacer-sim                       # 跑全部仿真场景，打印结论
+cargo run -p pacer-sim -- balance -v         # 单场景 + 逐帧表
+cargo run -p pacer-sim -- --csv nominal      # 导出 CSV 画图
+
 cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
 ```
 
-实测环境 rustc 1.95.0：单测 71 passed；release 编译约 3–26 s（增量/冷编译），
-ELF 1.3 MB（含 debuginfo），零编译告警。
+`cargo build --workspace` 会把固件也编到宿主机会链接失败（`cortex-m-rt` 的向量表只能在
+thumb 目标链接），本机构建请带上 `--target` 或用 `--exclude pacer-firmware`。
+
+实测环境 rustc 1.95.0：单测 80 passed，仿真 6/6 场景 PASS；release 编译约 3–26 s
+（增量/冷编译），ELF 1.3 MB（含 debuginfo），零编译告警。
+
+### 无硬件怎么验
+
+| 层 | 能验什么 | 覆盖不到 |
+|---|---|---|
+| `pacer-core` 单测 | 滤波、PID、混控、状态机、安全链、协议编解码 | 时序、时序相关的耦合 |
+| `pacer-sim` 闭环 | 解锁/起飞/降落全流程、姿态收敛、三类安全保护、IMU 失效 | 真实气动、ESC、振动 |
+| 真机（ST-Link + probe-rs/RTT） | I2C 时序、ESC 死区与响应、供电纹波、振动下的姿态 | —— |
+
+仿真跑的是固件里同一份 `ControlLoop`，不是另写一套对照实现——固件 `main.rs` 每拍只做
+"读 IMU / 读电池 / 调 `step` / 写 PWM"，所以这里的 PASS 对真机逻辑是有意义的。
 
 ## 协议
 

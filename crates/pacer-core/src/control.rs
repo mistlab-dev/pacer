@@ -1,0 +1,489 @@
+//! 控制闭环 — 400Hz 单拍逻辑
+//!
+//! 固件与宿主机仿真共用这一份实现：`ControlLoop::step()` 吃进一帧 IMU / 遥控 / 电池，
+//! 吐出四路电机归一化推力与飞行状态。固件只负责采样与写 PWM，不再自己拼装控制链。
+//!
+//! 单拍顺序与硬件时序一致：
+//!   IMU → 姿态滤波 → 电池判压 → 摇杆计时 → 状态机 → 安全链 → 姿态控制 → 混控
+
+use crate::attitude::AttitudeCtrl;
+use crate::battery::{voltage_to_status, BatteryFilter, BatteryStatus};
+use crate::config::*;
+use crate::filter::{Filter, FilterConfig};
+use crate::flight::{FlightEvent, FlightManager, FlightState, RemoteCmd, SafetyEvent};
+use crate::imu_types::{Attitude, ImuSample};
+use crate::quad_mixer::QuadMixer;
+
+/// 连续丢帧超过该数量即判定 IMU 失效（禁止解锁）
+pub const IMU_MISS_LIMIT: u32 = 10;
+
+/// 单拍输入
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TickInput {
+    /// 本拍 IMU 采样；`None` 表示这一拍读失败
+    pub sample: Option<ImuSample>,
+    /// 遥控命令（含 valid 标志）
+    pub rc: RemoteCmd,
+    /// 遥控是否可用（信号新鲜）
+    pub remote_valid: bool,
+    /// 本拍是否带电池 ADC 采样（固件按 10Hz 给出）
+    pub battery_raw: Option<u16>,
+}
+
+/// 单拍输出
+#[derive(Debug, Clone, Copy)]
+pub struct TickOutput {
+    /// 四路电机归一化推力 0.0~1.0，顺序 FL / FR / RL / RR
+    pub motors: [f32; 4],
+    pub state: FlightState,
+    pub attitude: Attitude,
+    /// 本拍产生的状态机事件（解锁/起飞/降落/上锁）
+    pub flight_ev: Option<FlightEvent>,
+    /// 本拍触发的安全事件（倾斜/低压/丢信号）
+    pub safety_ev: Option<SafetyEvent>,
+    pub battery_status: BatteryStatus,
+    pub battery_voltage: f32,
+}
+
+/// 飞控闭环状态
+#[derive(Debug, Clone)]
+pub struct ControlLoop {
+    pub filter: Filter,
+    pub att_ctrl: AttitudeCtrl,
+    pub mixer: QuadMixer,
+    pub flight: FlightManager,
+    pub battery_filter: BatteryFilter,
+    pub battery_v: f32,
+    pub battery_status: BatteryStatus,
+    /// 紧急倾斜阈值（度），CLI 可调
+    pub tilt_max: f32,
+    /// 滤波器是否已用首帧加速度初始化
+    pub att_ready: bool,
+    /// 累计成功解算帧数 / 丢帧数
+    pub imu_frames: u32,
+    pub imu_miss: u32,
+    /// 累计拍数
+    pub ticks: u32,
+    /// 摇杆姿势保持时间（微秒）
+    stick_us: u32,
+    /// 紧急恢复姿势保持时间（微秒）
+    emg_us: u32,
+    /// 连续丢帧计数
+    miss_streak: u32,
+    /// 最近一帧有效采样（供角速率环使用）
+    last_sample: ImuSample,
+}
+
+impl Default for ControlLoop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ControlLoop {
+    pub fn new() -> Self {
+        ControlLoop {
+            filter: Filter::new(FilterConfig::default()),
+            att_ctrl: AttitudeCtrl::new(),
+            mixer: QuadMixer::default(),
+            flight: FlightManager::new(),
+            battery_filter: BatteryFilter::new(),
+            battery_v: 0.0,
+            battery_status: BatteryStatus::Ok,
+            tilt_max: CFG_QUAD_MAX_TILT_EMERGENCY,
+            att_ready: false,
+            imu_frames: 0,
+            imu_miss: 0,
+            ticks: 0,
+            stick_us: 0,
+            emg_us: 0,
+            miss_streak: 0,
+            last_sample: ImuSample::default(),
+        }
+    }
+
+    /// IMU 挂载状态（与硬件探测结果一致，上电时设置一次）
+    pub fn set_imu_ok(&mut self, ok: bool) {
+        self.flight.imu_ok = ok;
+    }
+
+    pub fn state(&self) -> FlightState {
+        self.flight.state
+    }
+
+    pub fn attitude(&self) -> Attitude {
+        self.filter.attitude()
+    }
+
+    /// 一帧控制
+    pub fn step(&mut self, input: TickInput, dt: f32) -> TickOutput {
+        self.ticks = self.ticks.wrapping_add(1);
+        let dt_us = (dt * 1_000_000.0) as u32;
+
+        /* 1. IMU → 姿态 */
+        if let Some(s) = input.sample {
+            if !self.att_ready {
+                self.filter.init_with_accel(&s);
+                self.att_ready = true;
+            }
+            self.filter.update(&s, dt);
+            self.last_sample = s;
+            self.imu_frames = self.imu_frames.wrapping_add(1);
+            self.miss_streak = 0;
+        } else {
+            self.imu_miss = self.imu_miss.wrapping_add(1);
+            self.miss_streak = self.miss_streak.saturating_add(1);
+            if self.miss_streak >= IMU_MISS_LIMIT {
+                self.flight.imu_ok = false;
+            }
+        }
+        let att = self.filter.attitude();
+
+        /* 2. 电池判压 */
+        if let Some(raw) = input.battery_raw {
+            self.battery_v = self.battery_filter.push(raw);
+            self.battery_status = voltage_to_status(self.battery_v);
+        }
+
+        /* 3. 摇杆姿势计时（解锁 / 紧急恢复都需要持续按住） */
+        let rc = input.rc;
+        let arm_pose = rc.throttle < CFG_STICK_THROTTLE_LOW && rc.yaw < CFG_STICK_YAW_LEFT;
+        let emg_pose = arm_pose && rc.pitch > CFG_STICK_PITCH_HALF;
+        if arm_pose {
+            self.stick_us = self.stick_us.saturating_add(dt_us);
+        } else {
+            self.stick_us = 0;
+        }
+        if emg_pose {
+            self.emg_us = self.emg_us.saturating_add(dt_us);
+        } else {
+            self.emg_us = 0;
+        }
+
+        /* 4. 状态机 + 安全链 */
+        self.flight.rc = rc;
+        self.flight.remote_connected = input.remote_valid;
+        let tilt = self.flight.tilt(att.roll, att.pitch);
+        let flight_ev = self.flight.handle_sticks(self.stick_us / 1000, tilt, self.battery_status);
+        let safety_ev =
+            self.flight.check_safety(att.roll, att.pitch, self.battery_status, self.tilt_max);
+        if self.flight.handle_emergency_clear(self.emg_us / 1000) {
+            self.stick_us = 0;
+            self.emg_us = 0;
+        }
+
+        /* 5. 姿态控制 + 混控 → 电机推力 */
+        let mut motors = [0.0f32; 4];
+        match self.flight.state {
+            FlightState::Flying => {
+                let eff_thr = self.flight.takeoff_ramp(rc.throttle, dt);
+                self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
+                let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                motors = m.motor;
+            }
+            FlightState::Landing => {
+                let thr = self.flight.landing_step(dt);
+                self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
+                let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                motors = m.motor;
+            }
+            FlightState::Armed => {
+                self.mixer.arm();
+                self.att_ctrl.set_enabled(true);
+            }
+            FlightState::Disarmed | FlightState::Emergency => {
+                self.mixer.disarm();
+                self.att_ctrl.set_enabled(false);
+            }
+        }
+
+        TickOutput {
+            motors,
+            state: self.flight.state,
+            attitude: att,
+            flight_ev,
+            safety_ev,
+            battery_status: self.battery_status,
+            battery_voltage: self.battery_v,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battery::raw_to_voltage;
+
+    const DT: f32 = CFG_CONTROL_DT;
+
+    /// 水平静止时的理想采样：加速度只有 +z 重力，角速率零
+    fn level_sample() -> ImuSample {
+        ImuSample {
+            accel: crate::imu_types::Vec3::new(0.0, 0.0, 9.81),
+            gyro: crate::imu_types::Vec3::default(),
+            ..Default::default()
+        }
+    }
+
+    /// 由目标电压反算 ADC 原始值（raw_to_voltage 是线性的）
+    fn raw_for(volts: f32) -> u16 {
+        ((volts / raw_to_voltage(4095)) * 4095.0) as u16
+    }
+
+    fn bat_ok() -> u16 {
+        raw_for(12.6)
+    }
+
+    fn arm_pose() -> RemoteCmd {
+        RemoteCmd { throttle: 0.0, roll: 0.0, pitch: 0.0, yaw: -1.0 }
+    }
+
+    fn fly_pose() -> RemoteCmd {
+        RemoteCmd { throttle: 0.6, roll: 0.0, pitch: 0.0, yaw: 0.0 }
+    }
+
+    /// 正常采样 + 满电跑 seconds 秒
+    fn run(ctrl: &mut ControlLoop, rc: RemoteCmd, seconds: f32) -> TickOutput {
+        let n = ((seconds / DT).ceil() as u32).max(1);
+        let mut last = ctrl.step(
+            TickInput {
+                sample: Some(level_sample()),
+                rc,
+                remote_valid: true,
+                battery_raw: Some(bat_ok()),
+            },
+            DT,
+        );
+        for _ in 1..n {
+            last = ctrl.step(
+                TickInput {
+                    sample: Some(level_sample()),
+                    rc,
+                    remote_valid: true,
+                    battery_raw: Some(bat_ok()),
+                },
+                DT,
+            );
+        }
+        last
+    }
+
+    /// 解锁并起飞到 Flying
+    fn fly(ctrl: &mut ControlLoop) {
+        ctrl.set_imu_ok(true);
+        run(ctrl, arm_pose(), 3.1);
+        assert_eq!(ctrl.state(), FlightState::Armed);
+        run(ctrl, fly_pose(), 0.5);
+        assert_eq!(ctrl.state(), FlightState::Flying);
+    }
+
+    #[test]
+    fn imu_initialises_on_first_frame() {
+        let mut c = ControlLoop::new();
+        c.set_imu_ok(true);
+        let out = c.step(
+            TickInput { sample: Some(level_sample()), ..Default::default() },
+            DT,
+        );
+        assert!(c.att_ready);
+        assert!(out.attitude.roll.abs() < 0.5);
+        assert!(out.attitude.pitch.abs() < 0.5);
+    }
+
+    #[test]
+    fn arm_needs_three_second_hold() {
+        let mut c = ControlLoop::new();
+        c.set_imu_ok(true);
+        // 2.9s 还不够
+        run(&mut c, arm_pose(), 2.9);
+        assert_eq!(c.state(), FlightState::Disarmed, "2.9s 不该解锁");
+        // 越过 3s 门槛（事件在跨越那一拍触发，之后不再重复）
+        run(&mut c, arm_pose(), 0.05); // 累计 2.95s
+        let mut ev = None;
+        for _ in 0..120 {
+            let out = run(&mut c, arm_pose(), DT);
+            if out.flight_ev.is_some() {
+                ev = out.flight_ev;
+                break;
+            }
+        }
+        assert_eq!(c.state(), FlightState::Armed, "持续 3s 后应解锁");
+        assert_eq!(ev, Some(FlightEvent::Armed));
+    }
+
+    #[test]
+    fn release_stick_resets_hold() {
+        let mut c = ControlLoop::new();
+        c.set_imu_ok(true);
+        run(&mut c, arm_pose(), 2.0);
+        run(&mut c, RemoteCmd::default(), 0.05); // 松手，计时清零
+        run(&mut c, arm_pose(), 2.0);
+        assert_eq!(c.state(), FlightState::Disarmed);
+        run(&mut c, arm_pose(), 1.2);
+        assert_eq!(c.state(), FlightState::Armed);
+    }
+
+    #[test]
+    fn takeoff_and_land_sequence() {
+        let mut c = ControlLoop::new();
+        c.set_imu_ok(true);
+        run(&mut c, arm_pose(), 3.1);
+        assert_eq!(c.state(), FlightState::Armed);
+
+        // 推油门 → 起飞，混控输出跟随摇杆
+        let out = c.step(
+            TickInput {
+                sample: Some(level_sample()),
+                rc: fly_pose(),
+                remote_valid: true,
+                battery_raw: Some(bat_ok()),
+            },
+            DT,
+        );
+        assert_eq!(out.state, FlightState::Flying);
+        assert_eq!(out.flight_ev, Some(FlightEvent::Takeoff));
+        let thrust = out.motors.iter().sum::<f32>() / 4.0;
+        assert!((thrust - 0.6).abs() < 0.05, "起飞油门 {}", thrust);
+
+        // 油门收回空闲位 → 自动降落
+        let out = c.step(
+            TickInput {
+                sample: Some(level_sample()),
+                rc: RemoteCmd::default(),
+                remote_valid: true,
+                battery_raw: Some(bat_ok()),
+            },
+            DT,
+        );
+        assert_eq!(out.state, FlightState::Landing);
+        assert_eq!(out.flight_ev, Some(FlightEvent::Landing));
+
+        // 降到底 → 停机
+        run(&mut c, RemoteCmd::default(), 6.0);
+        assert_eq!(c.state(), FlightState::Disarmed);
+    }
+
+    #[test]
+    fn critical_battery_forces_landing() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        // 持续喂 9.0V 低压样本
+        let low = raw_for(9.0);
+        let mut out = c.step(
+            TickInput {
+                sample: Some(level_sample()),
+                rc: fly_pose(),
+                remote_valid: true,
+                battery_raw: Some(low),
+            },
+            DT,
+        );
+        let mut ev = None;
+        for _ in 0..40 {
+            out = c.step(
+                TickInput {
+                    sample: Some(level_sample()),
+                    rc: fly_pose(),
+                    remote_valid: true,
+                    battery_raw: Some(low),
+                },
+                DT,
+            );
+            if out.safety_ev.is_some() {
+                ev = out.safety_ev;
+            }
+        }
+        assert_eq!(out.battery_status, BatteryStatus::Critical);
+        assert_eq!(out.state, FlightState::Landing);
+        assert_eq!(ev, Some(SafetyEvent::BatteryCriticalLand));
+    }
+
+    #[test]
+    fn signal_loss_forces_landing() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let out = c.step(
+            TickInput {
+                sample: Some(level_sample()),
+                rc: fly_pose(),
+                remote_valid: false,
+                battery_raw: Some(bat_ok()),
+            },
+            DT,
+        );
+        assert_eq!(out.state, FlightState::Landing);
+        assert_eq!(out.safety_ev, Some(SafetyEvent::SignalLostLand));
+    }
+
+    #[test]
+    fn tilt_beyond_limit_triggers_emergency() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        // 把机体直接摆到 70° 滚转：先让滤波器以该帧为初值，再持续喂一致的加速度
+        let rad = 70f32.to_radians();
+        let mut sample = level_sample();
+        sample.accel = crate::imu_types::Vec3::new(0.0, 9.81 * rad.sin(), 9.81 * rad.cos());
+        c.filter.init_with_accel(&sample);
+        let mut out = c.step(
+            TickInput {
+                sample: Some(sample),
+                rc: fly_pose(),
+                remote_valid: true,
+                battery_raw: Some(bat_ok()),
+            },
+            DT,
+        );
+        let mut ev = out.safety_ev;
+        for _ in 0..20 {
+            out = c.step(
+                TickInput {
+                    sample: Some(sample),
+                    rc: fly_pose(),
+                    remote_valid: true,
+                    battery_raw: Some(bat_ok()),
+                },
+                DT,
+            );
+            if out.safety_ev.is_some() {
+                ev = out.safety_ev;
+            }
+        }
+        assert!(out.attitude.roll.abs() > c.tilt_max, "姿态 {}", out.attitude.roll);
+        assert_eq!(out.state, FlightState::Emergency);
+        assert_eq!(ev, Some(SafetyEvent::TiltEmergency));
+        // 急停后电机全停
+        assert!(out.motors.iter().all(|m| *m == 0.0));
+    }
+
+    #[test]
+    fn imu_loss_blocks_arming() {
+        let mut c = ControlLoop::new();
+        c.set_imu_ok(true);
+        // 一直不给采样 → 连续丢帧超限 → 禁止解锁
+        for _ in 0..400 {
+            c.step(
+                TickInput { rc: arm_pose(), remote_valid: true, ..Default::default() },
+                DT,
+            );
+        }
+        assert!(!c.flight.imu_ok, "10 帧以上丢帧应判 IMU 失效");
+        run(&mut c, arm_pose(), 3.2);
+        assert_eq!(c.state(), FlightState::Disarmed);
+    }
+
+    #[test]
+    fn emergency_clear_needs_two_second_hold() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        c.flight.state = FlightState::Emergency;
+
+        let clear_pose =
+            RemoteCmd { throttle: 0.0, roll: 0.0, pitch: 1.0, yaw: -1.0 };
+        run(&mut c, clear_pose, 1.9);
+        assert_eq!(c.state(), FlightState::Emergency, "不足 2s 不该恢复");
+        run(&mut c, clear_pose, 0.3);
+        assert_eq!(c.state(), FlightState::Disarmed);
+    }
+}
