@@ -59,7 +59,7 @@ firmware/
 
 ## 功能
 
-- 时钟 256 MHz、DWT 精确计时、IWDG 500 ms 看门狗、状态 LED
+- 时钟 256 MHz、DWT 精确计时、IWDG 500 ms 看门狗（主循环每拍喂狗，阻塞延时里也喂，调试 halt 时由 DBGMCU 冻结）、状态 LED
 - ICM20948 全量驱动（寄存器/bank 切换/磁力计/零偏校准），I2C 总线扫描
 - Madgwick 姿态解算（400 Hz），互补滤波可选
 - 四路 ESC PWM（50 Hz）+ ADC 电池采样与分级告警

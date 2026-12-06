@@ -7,7 +7,7 @@
 //! 控制: 每拍把 IMU/遥控/电池交给 pacer-core::control::ControlLoop，拿回四路推力。
 //!       安全链 (倾斜保护/低压降落/信号丢失降落/摇杆解锁) 就在这条链里。
 //!
-//! 验证: pacer-core 80 项宿主机单测 + pacer-sim 闭环场景 (不需要硬件)。
+//! 验证: pacer-core 89 项宿主机单测 + pacer-sim 闭环场景 (不需要硬件)。
 
 #![no_std]
 #![no_main]
@@ -38,6 +38,39 @@ const LOOP_US: u32 = config::CFG_CONTROL_INTERVAL_US;
 const STATUS_EVERY: u32 = 400; // ~1s @400Hz
 const LED_TICK: u32 = config::CFG_CONTROL_HZ / 10; // 10Hz
 
+/* ---- IWDG: 独立看门狗 500 ms ----
+ * LSI 32 kHz, PR = /4 → 8 kHz, RLR = 4000 → 0.5 s。
+ * stm32h7xx-hal 0.16 没有 IWDG 封装, 直接写 pac 寄存器:
+ *   KR 0x5555 解锁 PR/RLR, KR 0xCCCC 启动, KR 0xAAAA 喂狗。
+ * 喂狗点: 主循环每一拍 + BusyDelay 忙等 (初始化/标定这类阻塞流程的延时都从那儿走)。
+ */
+/// 8 kHz 下 4000 个计数 = 500 ms (RLR 12 位, 上限 4095)
+const IWDG_RELOAD: u32 = 4000;
+
+#[inline(always)]
+fn iwdg() -> &'static pac::iwdg::RegisterBlock {
+    unsafe { &*pac::IWDG::ptr() }
+}
+
+/// 喂狗 (KR = 0xAAAA)
+#[inline(always)]
+fn iwdg_feed() {
+    iwdg().kr.write(|w| w.key().reset());
+}
+
+/// 启动 IWDG。启动后关不掉, 所以放在时钟就绪之后、外设初始化之前;
+/// 之后的初始化与标定都要走 BusyDelay, 靠那里的喂狗撑住。
+fn iwdg_start() {
+    let r = iwdg();
+    r.kr.write(|w| w.key().enable()); // 解锁 PR/RLR
+    r.pr.write(|w| w.pr().divide_by4()); // 32 kHz / 4 = 8 kHz
+    while r.sr.read().pvu().bit_is_set() {}
+    r.rlr.write(|w| unsafe { w.bits(IWDG_RELOAD) });
+    while r.sr.read().rvu().bit_is_set() {}
+    r.kr.write(|w| w.key().reset()); // 先把计数器装满, 避免从 0 起算
+    r.kr.write(|w| w.key().start());
+}
+
 /// delay (DWT 忙等, 精确微秒)
 struct BusyDelay {
     ticks_per_us: u32,
@@ -45,9 +78,13 @@ struct BusyDelay {
 
 impl DelayUs for BusyDelay {
     fn delay_us(&mut self, us: u32) {
+        // 忙等期间也喂狗: 标定 (500 次 × 5ms) 这类阻塞流程要走好几秒,
+        // 单次等待最长约 50ms, 首尾各喂一次就够, 不在等待循环里写寄存器 (会拉长延时)。
+        iwdg_feed();
         let ticks = us * self.ticks_per_us;
         let start = cortex_m::peripheral::DWT::cycle_count();
         while cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) < ticks {}
+        iwdg_feed();
     }
 }
 
@@ -128,6 +165,14 @@ fn main() -> ! {
         ticks_per_us: ccdr.clocks.sysclk().raw() / 1_000_000,
     };
 
+    // ---- IWDG: 500ms 看门狗 ----
+    // 调试时核心被 halt, 计数器也会继续走, 所以先打开 DBGMCU 的 IWDG 冻结位;
+    // 运行时没有调试器, 这一位不起作用。
+    dp.DBGMCU
+        .apb4fz1
+        .modify(|_, w| w.dbg_iwdg1().set_bit());
+    iwdg_start();
+
     // ---- GPIO ----
     let gpiob = dp.GPIOB.split(ccdr.peripheral.GPIOB);
     let gpiod = dp.GPIOD.split(ccdr.peripheral.GPIOD);
@@ -154,7 +199,7 @@ fn main() -> ! {
 
     uart_write_str(
         &mut cli_tx,
-        "\r\n=== PACER v4.0-rs stage5 (STM32H743, Rust) ===\r\nPACER INIT START\r\nType 'help' for CLI commands\r\n> ",
+        "\r\n=== PACER (STM32H743, Rust) ===\r\nPACER INIT START\r\nType 'help' for CLI commands\r\n> ",
     );
 
     // ---- USART3: PD8/PD9 @115200 (遥控/无线回传) ----
@@ -245,9 +290,10 @@ fn main() -> ! {
 
     // ---- 主循环 ~400Hz ----
     loop {
+        iwdg_feed(); // 主循环每拍喂狗 (500ms 掉死自动复位)
         tick = tick.wrapping_add(1);
 
-        /* --- CLI 字节处理 (对照 C link_debug_run_loop) --- */
+        /* --- CLI 字节处理 --- */
         while let Ok(b) = cli_rx.read() {
             if let Some(line) = cli_line.push(b) {
                         let line: &str = line.as_str();
@@ -308,7 +354,7 @@ fn main() -> ! {
                                 }
                             }
                             Some(CliCmd::Pid) => {
-                                // 对照 C cmd_pid_show: 六组增益
+                                // 六组增益
                                 let mut s = String::<256>::new();
                                 let _ = write!(
                                     s,
