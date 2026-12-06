@@ -18,6 +18,8 @@ pub const ANGULAR_DAMPING: f32 = 6.0;
 pub const HOVER_THRUST: f32 = 0.5;
 /// 悬停时每 1.0 油门偏差对应的竖直加速度（m/s²）
 pub const THRUST_ACCEL: f32 = 2.0 * 9.81;
+/// 螺旋桨推力一阶滞后时间常数（s）：电调 + 电机转速建立的延迟
+pub const MOTOR_TAU: f32 = 0.04;
 /// 重力
 pub const G: f32 = 9.81;
 
@@ -37,6 +39,8 @@ pub struct Plant {
     /// 外部扰动力矩（deg/s²）—— 风、撞击、手推
     pub dist_roll: f32,
     pub dist_pitch: f32,
+    /// 电机实际推力（一阶滞后后的值）
+    pub motors: [f32; 4],
 }
 
 impl Plant {
@@ -54,7 +58,12 @@ impl Plant {
 
     /// 走一步：输入四路归一化推力
     pub fn step(&mut self, motors: &[f32; 4], dt: f32) {
-        let t = motors;
+        /* 电机推力一阶滞后：没有这一步，控制输出会变成继电器式抖振 */
+        let k = (dt / MOTOR_TAU).min(1.0);
+        for i in 0..4 {
+            self.motors[i] += (motors[i] - self.motors[i]) * k;
+        }
+        let t = &self.motors;
 
         /* 力矩：左右差 → 滚转，前后差 → 俯仰，对角差 → 偏航 */
         let roll_tq = ((t[0] + t[2]) - (t[1] + t[3])) * TORQUE_GAIN;
@@ -76,7 +85,7 @@ impl Plant {
         self.yaw += self.yaw_rate * dt;
 
         /* 高度：平均推力越过悬停点才上升 */
-        let avg: f32 = motors.iter().sum::<f32>() / 4.0;
+        let avg: f32 = self.motors.iter().sum::<f32>() / 4.0;
         let acc = (avg - HOVER_THRUST) * THRUST_ACCEL;
         self.vz += acc * dt;
         self.altitude += self.vz * dt;

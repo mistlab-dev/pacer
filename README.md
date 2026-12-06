@@ -35,7 +35,7 @@ crates/pacer-core/src/
   cmd_frame.rs   174  无线命令帧解析（0xAA5A）
   config.rs      108  全部运行时常量
   control.rs     489  400 Hz 单拍闭环：IMU→滤波→状态机→安全链→姿态→混控（含 9 项单测）
-  filter.rs      287  Madgwick + 互补滤波
+  filter.rs      322  Madgwick + 互补滤波（三轴归一化，倾斜姿态不塌陷）
   flight.rs      347  飞行状态机 + 安全链
   icm20948.rs    461  ICM20948/AK09916 驱动（bank 感知，mock I2C 单测）
   imu_types.rs    47  IMU 数据类型
@@ -47,8 +47,8 @@ crates/pacer-core/src/
   telemetry.rs   144  20 B 二进制遥测帧编解码
 
 crates/pacer-sim/src/
-  plant.rs       144  简化刚体：三轴角运动 + 一维高度 + 确定性噪声
-  scenario.rs    305  六个场景（标称/姿态闭环/倾斜急停/低压/丢信号/无 IMU）
+  plant.rs       153  简化刚体：三轴角运动 + 电机推力滞后 + 一维高度 + 确定性噪声
+  scenario.rs    339  七个场景（标称/自稳/手动模式对照/倾斜急停/低压/丢信号/无 IMU）
   main.rs             CLI：跑场景、打表、给 PASS/FAIL
 
 firmware/
@@ -64,7 +64,8 @@ firmware/
 - 四路 ESC PWM（50 Hz）+ ADC 电池采样与分级告警
 - 遥控帧与无线命令帧双解析器，均带重同步与 CRC/异或校验
 - 飞行状态机与安全链：倾斜急停、低压降落、丢信号降落、摇杆解锁、起飞油门渐变、自动降落触地
-- 串级 PID 姿态控制 + X 型混控 + 解锁门控输出
+- 串级 PID 姿态控制 + X 型混控 + 解锁门控输出；Rate（手动）/ Angle（自稳）双模式，
+  **上电默认 Rate**，要自稳先 `mode angle`
 - CLI 完整命令集（`pid set` / `mode` / `config` / `bias` / `calib` / `telem` / `scan` / `dump` …）
 - 20 B 二进制遥测无线回传
 - 单拍控制链集中在 `pacer-core::control::ControlLoop`，固件与 PC 仿真共用同一份实现
@@ -73,6 +74,7 @@ firmware/
 ## 待办
 
 - 控制环从 `main` 忙等循环改为硬定时中断（TIM2 400 Hz）驱动，串口/LED/电池拆低优先级任务
+- 高度保持：现在只有手动油门，没有气压计 / ToF，悬停高度全靠手
 - USART DMA 收发、气压计、SD 卡黑匣子、GPS / MAVLink、CI
 
 ## 构建与测试
@@ -80,7 +82,7 @@ firmware/
 ```bash
 rustup target add thumbv7em-none-eabihf
 
-cargo test -p pacer-core                     # 80 项单测（算法层）
+cargo test -p pacer-core                     # 81 项单测（算法层）
 cargo test -p pacer-sim                      # 6 项闭环集成测试
 cargo run -p pacer-sim                       # 跑全部仿真场景，打印结论
 cargo run -p pacer-sim -- balance -v         # 单场景 + 逐帧表
@@ -92,7 +94,7 @@ cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
 `cargo build --workspace` 会把固件也编到宿主机会链接失败（`cortex-m-rt` 的向量表只能在
 thumb 目标链接），本机构建请带上 `--target` 或用 `--exclude pacer-firmware`。
 
-实测环境 rustc 1.95.0：单测 80 passed，仿真 6/6 场景 PASS；release 编译约 3–26 s
+实测环境 rustc 1.95.0：单测 81 passed，仿真 7/7 场景 PASS；release 编译约 3–26 s
 （增量/冷编译），ELF 1.3 MB（含 debuginfo），零编译告警。
 
 ### 无硬件怎么验
