@@ -97,9 +97,11 @@ pub trait DelayUs {
 }
 
 /// ICM20948 驱动 — 对应 C 版 icm_* 系列函数
+///
+/// 器件地址由 `I2cDev` 实现持有（固件里 `HalI2c` 已绑定 `CFG_IMU_I2C_ADDR`），
+/// 驱动本身不再重复保存，避免两处地址不一致。
 pub struct Icm20948<I2C> {
     i2c: I2C,
-    addr: u8, // 7 位地址 (C 版 i2c_dev_t 内部左移)
     accel_scale: f32,
     gyro_scale: f32,
     gyro_bias: Vec3,
@@ -112,10 +114,9 @@ where
     I2C: I2cDev,
 {
     /// 创建未初始化的驱动（对应 C i2c_open）
-    pub fn new(i2c: I2C, addr: u8) -> Self {
+    pub fn new(i2c: I2C) -> Self {
         Icm20948 {
             i2c,
-            addr,
             accel_scale: 0.0,
             gyro_scale: 0.0,
             gyro_bias: Vec3::ZERO,
@@ -392,7 +393,7 @@ mod tests {
 
     #[test]
     fn init_flow_registers() {
-        let mut icm = Icm20948::new(mock_with_id(), 0x68);
+        let mut icm = Icm20948::new(mock_with_id());
         assert!(icm.init(&mut NoDelay, 400, 8, 1000).is_ok());
         assert!(icm.is_ready());
 
@@ -427,7 +428,7 @@ mod tests {
     fn init_bad_id() {
         let m = MockI2c::default();
         m.regs.borrow_mut().insert((0, R0_WHO_AM_I), 0x00);
-        let mut icm = Icm20948::new(m, 0x68);
+        let mut icm = Icm20948::new(m);
         assert_eq!(
             icm.init(&mut NoDelay, 400, 8, 1000),
             Err(IcmError::BadId(0x00))
@@ -437,7 +438,7 @@ mod tests {
     #[test]
     fn read_scales_and_bias() {
         let mock = mock_with_id();
-        let mut icm = Icm20948::new(mock, 0x68);
+        let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
 
         // accel x = +8192 → 8192 * (8*9.80665/32768) = 19.6133 m/s²
@@ -458,7 +459,7 @@ mod tests {
     #[test]
     fn gyro_calibration() {
         let mock = mock_with_id();
-        let mut icm = Icm20948::new(mock, 0x68);
+        let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
 
         // 恒定 gyro x = 1638 (offset 6,7) → 49.99 dps
@@ -476,7 +477,7 @@ mod tests {
     #[test]
     fn accel_calibration() {
         let mock = mock_with_id();
-        let mut icm = Icm20948::new(mock, 0x68);
+        let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
 
         // 水平静置: ax=ay=0, az = 16384 → 16384*(8*9.80665/32768) = 39.227 m/s² (4g)
@@ -495,14 +496,14 @@ mod tests {
 
     #[test]
     fn not_ready() {
-        let mut icm = Icm20948::new(MockI2c::default(), 0x68);
+        let mut icm = Icm20948::new(MockI2c::default());
         let mut s = ImuSample::default();
         assert_eq!(icm.read(&mut s), Err(IcmError::NotReady));
     }
 
     #[test]
     fn self_test_ok() {
-        let mut icm = Icm20948::new(mock_with_id(), 0x68);
+        let mut icm = Icm20948::new(mock_with_id());
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
         assert!(icm.self_test().is_ok());
     }
@@ -516,7 +517,7 @@ mod tests {
     #[test]
     fn mag_little_endian() {
         let mock = mock_with_id();
-        let mut icm = Icm20948::new(mock, 0x68);
+        let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
 
         // EXT_SENS_DATA (0x3B) AK09916 HXL/HXH 小端: x = 0x01FF = 511

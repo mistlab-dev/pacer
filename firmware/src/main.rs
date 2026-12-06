@@ -143,7 +143,7 @@ fn main() -> ! {
     // ---- USART1: PA9/PA10 @115200 (CLI/调试) ----
     let tx1 = gpioa.pa9.into_alternate::<7>();
     let rx1 = gpioa.pa10.into_alternate::<7>();
-    let mut usart1: Serial<_> = dp
+    let usart1: Serial<_> = dp
         .USART1
         .serial(
             (tx1, rx1),
@@ -162,7 +162,7 @@ fn main() -> ! {
     // ---- USART3: PD8/PD9 @115200 (遥控/无线回传) ----
     let tx3 = gpiod.pd8.into_alternate::<7>();
     let rx3 = gpiod.pd9.into_alternate::<7>();
-    let mut usart3: Serial<_> = dp
+    let usart3: Serial<_> = dp
         .USART3
         .serial(
             (tx3, rx3),
@@ -182,8 +182,9 @@ fn main() -> ! {
         ccdr.peripheral.I2C1,
         &ccdr.clocks,
     ));
-    let mut imu = Icm20948::new(hal_i2c, IMU_ADDR);
-    let imu_ok = imu.init(&mut delay, 400, 8, 1000).is_ok();    if imu_ok {
+    let mut imu = Icm20948::new(hal_i2c);
+    let imu_ok = imu.init(&mut delay, 400, 8, 1000).is_ok();
+    if imu_ok {
         imu.calibrate_gyro(500, &mut delay).ok();
         imu.calibrate_accel(500, &mut delay).ok();
         uart_write_str(&mut cli_tx, "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");

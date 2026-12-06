@@ -75,8 +75,8 @@ firmware/
 
 未完成：
 
-- **RTIC 任务化**。`rtic` / `rtic-monotonics` 依赖已写进 `firmware/Cargo.toml`，
-  但代码里没有任何 `#[rtic::app]`，当前仍是单 `main` 忙等循环，控制环靠轮询而非硬定时中断。
+- **RTIC 任务化**。当前仍是单 `main` 忙等循环，控制环靠轮询而非硬定时中断；
+  `rtic` 依赖此前被加进 `firmware/Cargo.toml` 但从未使用，已移除，等真正改造时再加。
 - USART DMA 收发、气压计、SD 卡黑匣子、GPS / MAVLink、CI
 
 ## 构建与测试
@@ -87,8 +87,8 @@ cargo test -p pacer-core                                             # 71 项单
 cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
 ```
 
-实测环境 rustc 1.95.0：单测 71 passed；release 编译约 26 s，ELF 1.3 MB（含 debuginfo）。
-当前有 5 处 `dead_code` / `unused_mut` 警告未清。
+实测环境 rustc 1.95.0：单测 71 passed；release 编译约 3–26 s（增量/冷编译），
+ELF 1.3 MB（含 debuginfo），**零编译告警**。
 
 ## 协议
 
