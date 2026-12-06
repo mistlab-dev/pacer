@@ -9,11 +9,11 @@
 //! 电机通道顺序与混控一致：FL / FR / RL / RR。
 
 /// 单位推力差产生的角加速度（deg/s²）
-pub const TORQUE_GAIN: f32 = 900.0;
+pub const TORQUE_GAIN: f32 = 150.0;
 /// 偏航力矩增益（比滚转弱，避免小差速就把机头甩飞）
-pub const YAW_GAIN: f32 = 400.0;
+pub const YAW_GAIN: f32 = 60.0;
 /// 角速度阻尼系数（1/s），模拟气动阻尼
-pub const ANGULAR_DAMPING: f32 = 6.0;
+pub const ANGULAR_DAMPING: f32 = 3.0;
 /// 混控 0.5 油门对应悬停
 pub const HOVER_THRUST: f32 = 0.5;
 /// 悬停时每 1.0 油门偏差对应的竖直加速度（m/s²）
@@ -41,6 +41,10 @@ pub struct Plant {
     pub dist_pitch: f32,
     /// 电机实际推力（一阶滞后后的值）
     pub motors: [f32; 4],
+    /// 外部竖直加速度（m/s²）—— 阵风、被人托一把，靠加速度计能看见
+    pub dist_az: f32,
+    /// 上一拍竖直方向线加速度（m/s²，向上为正），用来给加速度计回灌
+    pub az_lin: f32,
 }
 
 impl Plant {
@@ -86,7 +90,8 @@ impl Plant {
 
         /* 高度：平均推力越过悬停点才上升 */
         let avg: f32 = self.motors.iter().sum::<f32>() / 4.0;
-        let acc = (avg - HOVER_THRUST) * THRUST_ACCEL;
+        let acc = (avg - HOVER_THRUST) * THRUST_ACCEL + self.dist_az;
+        self.az_lin = acc;
         self.vz += acc * dt;
         self.altitude += self.vz * dt;
         if self.altitude <= 0.0 {
@@ -94,7 +99,17 @@ impl Plant {
             if self.vz < 0.0 {
                 self.vz = 0.0;
             }
+            self.az_lin = 0.0;
         }
+    }
+
+    /// 模拟 ToF 测距：盲区 / 超量程返回 `None`，其余带 ±5mm 噪声
+    pub fn tof_mm(&self, noise: &mut Noise) -> Option<u16> {
+        let mm = self.altitude * 1000.0 + 5.0 * noise.next_f32();
+        if mm < 40.0 || mm > 4000.0 {
+            return None;
+        }
+        Some(mm as u16)
     }
 }
 
@@ -127,15 +142,19 @@ pub fn synth_sample(plant: &Plant, t_us: u64, noise: &mut Noise) -> pacer_core::
     let r = deg2rad(plant.roll);
     let p = deg2rad(plant.pitch);
     // 加速度计静止时读到的是"上"方向重力在机体系的分量
-    let accel = pacer_core::Vec3::new(
+    let mut accel = pacer_core::Vec3::new(
         -G * p.sin(),
         G * r.sin() * p.cos(),
         G * r.cos() * p.cos(),
     );
+    // 真竖直加速度也会被读到：把 az_lin 沿"上"方向投到机体系
+    accel.x += plant.az_lin * -p.sin();
+    accel.y += plant.az_lin * r.sin() * p.cos();
+    accel.z += plant.az_lin * r.cos() * p.cos();
     let gyro = pacer_core::Vec3::new(
-        plant.roll_rate + 0.3 * noise.next_f32(),
-        plant.pitch_rate + 0.3 * noise.next_f32(),
-        plant.yaw_rate + 0.3 * noise.next_f32(),
+        plant.roll_rate + 0.1 * noise.next_f32(),
+        plant.pitch_rate + 0.1 * noise.next_f32(),
+        plant.yaw_rate + 0.1 * noise.next_f32(),
     );
     let accel = pacer_core::Vec3::new(
         accel.x + 0.05 * noise.next_f32(),

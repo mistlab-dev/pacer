@@ -15,8 +15,8 @@ fn print_table(r: &Report) {
         return;
     }
     println!(
-        "  {:>6}  {:<10} {:>8} {:>8} {:>7} {:>7}",
-        "t[s]", "state", "est[°]", "roll[°]", "thr", "alt[m]"
+        "  {:>6}  {:<10} {:>8} {:>8} {:>7} {:>7} {:>8} {:>5}",
+        "t[s]", "state", "est[°]", "roll[°]", "thr", "alt[m]", "alt_est", "hold"
     );
     let mut last_t = -1.0f32;
     for f in &r.frames {
@@ -26,23 +26,25 @@ fn print_table(r: &Report) {
         }
         last_t = f.t;
         println!(
-            "  {:>6.2}  {:<10} {:>8.2} {:>8.2} {:>7.3} {:>7.2}",
+            "  {:>6.2}  {:<10} {:>8.2} {:>8.2} {:>7.3} {:>7.2} {:>8.2} {:>5}",
             f.t,
             format!("{:?}", f.state),
             f.roll,
             f.plant_roll,
             f.thrust,
-            f.altitude
+            f.altitude,
+            f.alt_est,
+            if f.hold { "on" } else { "-" }
         );
     }
 }
 
 fn print_csv(r: &Report) {
-    println!("t,state,est_roll_deg,plant_roll_deg,thrust,altitude_m");
+    println!("t,state,est_roll_deg,plant_roll_deg,thrust,altitude_m,alt_est_m,alt_hold");
     for f in &r.frames {
         println!(
-            "{:.3},{:?},{:.3},{:.3},{:.4},{:.3}",
-            f.t, f.state, f.roll, f.plant_roll, f.thrust, f.altitude
+            "{:.3},{:?},{:.3},{:.3},{:.4},{:.3},{:.3},{}",
+            f.t, f.state, f.roll, f.plant_roll, f.thrust, f.altitude, f.alt_est, f.hold
         );
     }
 }

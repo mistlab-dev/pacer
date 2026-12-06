@@ -698,6 +698,8 @@ fn main() -> ! {
                     },
                     remote_valid: rc.valid,
                     battery_raw: bat_raw,
+                    // 还没装 ToF：定高逻辑已就绪，传感器接上后把这里换成实测值即可
+                    tof_mm: None,
                 },
                 CONTROL_DT,
             );

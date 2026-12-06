@@ -29,30 +29,31 @@ Rust 编写的四旋翼飞控固件：算法层抽成 no_std 纯逻辑库 `pacer
 
 ```
 crates/pacer-core/src/
-  attitude.rs    322  串级 PID 姿态控制（rate / angle 双模式）
+  altitude.rs    315  定高：ToF + 加速度互补融合，位置 P + 速度 PI
+  attitude.rs    374  串级 PID 姿态控制（rate / angle 双模式，陀螺 40 Hz 低通）
   battery.rs     115  电压换算 / 状态判定 / 滑动平均
   cli.rs         574  CLI 命令解析（help/status/pid/mode/motor/telem/imu/config/bias/calib…）
   cmd_frame.rs   174  无线命令帧解析（0xAA5A）
   config.rs      108  全部运行时常量
-  control.rs     489  400 Hz 单拍闭环：IMU→滤波→状态机→安全链→姿态→混控（含 9 项单测）
+  control.rs     551  400 Hz 单拍闭环：IMU→滤波→高度→状态机→安全链→姿态→混控（含 9 项单测）
   filter.rs      322  Madgwick + 互补滤波（三轴归一化，倾斜姿态不塌陷）
   flight.rs      347  飞行状态机 + 安全链
   icm20948.rs    461  ICM20948/AK09916 驱动（bank 感知，mock I2C 单测）
   imu_types.rs    47  IMU 数据类型
   math_util.rs   103  数学工具
   motor.rs       136  油门 → 脉宽映射 / arm 门控
-  pid.rs         104  通用 PID（抗积分饱和、输出限幅）
+  pid.rs         133  通用 PID（抗积分饱和、输出限幅、D 项低通）
   quad_mixer.rs  160  X 型四旋翼混控
   remote_fsm.rs  259  遥控帧状态机（19 B，含重同步）
   telemetry.rs   144  20 B 二进制遥测帧编解码
 
 crates/pacer-sim/src/
-  plant.rs       153  简化刚体：三轴角运动 + 电机推力滞后 + 一维高度 + 确定性噪声
-  scenario.rs    339  七个场景（标称/自稳/手动模式对照/倾斜急停/低压/丢信号/无 IMU）
+  plant.rs       172  简化刚体：三轴角运动 + 电机推力滞后 + 一维高度 + ToF 模型 + 确定性噪声
+  scenario.rs    433  九个场景（标称/自稳/手动对照/倾斜急停/定高/ToF 掉线/低压/丢信号/无 IMU）
   main.rs             CLI：跑场景、打表、给 PASS/FAIL
 
 firmware/
-  src/main.rs    709  外设初始化 + 采样 + 写 PWM（控制逻辑全部在 pacer-core）
+  src/main.rs    711  外设初始化 + 采样 + 写 PWM（控制逻辑全部在 pacer-core）
   memory.x            H743 内存布局
 ```
 
@@ -69,12 +70,14 @@ firmware/
 - CLI 完整命令集（`pid set` / `mode` / `config` / `bias` / `calib` / `telem` / `scan` / `dump` …）
 - 20 B 二进制遥测无线回传
 - 单拍控制链集中在 `pacer-core::control::ControlLoop`，固件与 PC 仿真共用同一份实现
-- 宿主机闭环仿真器 `pacer-sim`：刚体 + IMU 合成 + 场景脚本，无需硬件即可验证飞行流程
+- 宿主机闭环仿真器 `pacer-sim`：刚体 + IMU 合成 + ToF 模型 + 场景脚本，无需硬件即可验证飞行流程
+- 定高（室内用）：ToF 测距 + 加速度互补融合出高度与垂直速度，位置 P + 速度 PI 出油门；ToF 失效 0.3 s 内自动交回手动
 
 ## 待办
 
 - 控制环从 `main` 忙等循环改为硬定时中断（TIM2 400 Hz）驱动，串口/LED/电池拆低优先级任务
-- 高度保持：现在只有手动油门，没有气压计 / ToF，悬停高度全靠手
+- 接 ToF 传感器（VL53L1X，I2C1 `0x29`，与 IMU 共挂）：算法和仿真已就绪，固件侧只差把 `tof_mm` 填上实测值、加一个开关
+- 光流定点（PMW3901，仅 SPI）：接上才能真正室内定点悬停，当前只到定高
 - USART DMA 收发、气压计、SD 卡黑匣子、GPS / MAVLink、CI
 
 ## 构建与测试
@@ -82,8 +85,8 @@ firmware/
 ```bash
 rustup target add thumbv7em-none-eabihf
 
-cargo test -p pacer-core                     # 81 项单测（算法层）
-cargo test -p pacer-sim                      # 6 项闭环集成测试
+cargo test -p pacer-core                     # 89 项单测（算法层）
+cargo test -p pacer-sim                      # 8 项闭环集成测试
 cargo run -p pacer-sim                       # 跑全部仿真场景，打印结论
 cargo run -p pacer-sim -- balance -v         # 单场景 + 逐帧表
 cargo run -p pacer-sim -- --csv nominal      # 导出 CSV 画图
@@ -94,7 +97,7 @@ cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
 `cargo build --workspace` 会把固件也编到宿主机会链接失败（`cortex-m-rt` 的向量表只能在
 thumb 目标链接），本机构建请带上 `--target` 或用 `--exclude pacer-firmware`。
 
-实测环境 rustc 1.95.0：单测 81 passed，仿真 7/7 场景 PASS；release 编译约 3–26 s
+实测环境 rustc 1.95.0：单测 89 passed，仿真 9/9 场景 PASS；release 编译约 3–26 s
 （增量/冷编译），ELF 1.3 MB（含 debuginfo），零编译告警。
 
 ### 无硬件怎么验
@@ -102,7 +105,7 @@ thumb 目标链接），本机构建请带上 `--target` 或用 `--exclude pacer
 | 层 | 能验什么 | 覆盖不到 |
 |---|---|---|
 | `pacer-core` 单测 | 滤波、PID、混控、状态机、安全链、协议编解码 | 时序、时序相关的耦合 |
-| `pacer-sim` 闭环 | 解锁/起飞/降落全流程、姿态收敛、三类安全保护、IMU 失效 | 真实气动、ESC、振动 |
+| `pacer-sim` 闭环 | 解锁/起飞/降落全流程、姿态收敛、三类安全保护、IMU 失效、定高抗阵风与 ToF 掉线降级 | 真实气动、ESC、振动 |
 | 真机（ST-Link + probe-rs/RTT） | I2C 时序、ESC 死区与响应、供电纹波、振动下的姿态 | —— |
 
 仿真跑的是固件里同一份 `ControlLoop`，不是另写一套对照实现——固件 `main.rs` 每拍只做
