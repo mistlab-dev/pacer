@@ -130,7 +130,7 @@ impl Filter {
 
         let mut ax = s.accel.x;
         let mut ay = s.accel.y;
-        let az = s.accel.z;
+        let mut az = s.accel.z;
         let mut mx = s.mag.x;
         let mut my = s.mag.y;
         let mz = s.mag.z;
@@ -146,6 +146,7 @@ impl Filter {
         let inv_a = 1.0 / a_norm;
         ax *= inv_a;
         ay *= inv_a;
+        az *= inv_a;
 
         /* 磁力归一化 */
         let mut mx_norm = mx;
@@ -327,5 +328,41 @@ mod tests {
         // 陀螺仪积分主导短期行为；但加速度计每帧向 0° 回拉 2%（alpha=0.98, 400 帧）
         // 稳态 ≈ 100°/s*dt/(1-alpha) = 12.5°，且滞后于纯积分 → 只断言方向与量级
         assert!(att.roll > 5.0, "roll too small: {}", att.roll);
+    }
+
+    /// 回归测试 (对照 C 版 fix/filter-normalize PR #3):
+    /// 加速度归一化曾漏掉 z 轴 (只乘了 ax/ay)，导致 z 轴比其他轴大 sqrt(2) 倍,
+    /// 姿态估计会向水平塌陷。倾斜 30° 静止时 Madgwick 应收敛到真实角度。
+    #[test]
+    fn madgwick_tilted_converges_to_true_attitude() {
+        let mut f = Filter::new(FilterConfig::default());
+        let angle = 30.0f32;
+        let rad = deg2rad(angle);
+        let mut s = ImuSample {
+            // 机体俯仰 +30° 时, 重力在体坐标系的分量: ax = -g·sinθ, az = g·cosθ
+            accel: crate::imu_types::Vec3::new(
+                -9.80665 * rad.sin(),
+                0.0,
+                9.80665 * rad.cos(),
+            ),
+            gyro: crate::imu_types::Vec3::new(0.0, 0.0, 0.0),
+            mag: crate::imu_types::Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        let dt = 1.0 / 400.0;
+        for i in 0..8000 {
+            s.timestamp_us = i * 2500;
+            let att = f.update(&s, dt);
+            if i > 6000 {
+                assert!(
+                    (att.pitch - angle).abs() < 2.0,
+                    "pitch should converge to ~{}°, got {}° (z-axis normalize regression?)",
+                    angle,
+                    att.pitch
+                );
+            }
+        }
     }
 }
