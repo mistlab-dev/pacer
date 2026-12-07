@@ -18,6 +18,7 @@ use heapless::String;
 use pacer_core::battery::{BatteryFilter, BatteryStatus, voltage_to_status};
 use pacer_core::cmd_frame::CmdFrameParser;
 use pacer_core::config;
+use pacer_core::altitude::{AltitudeEstimator, AltitudeHold};
 use pacer_core::attitude::AttitudeCtrl;
 use pacer_core::cli::{self, BiasSensor, CalibSensor, CliBuf, CliCmd};
 use pacer_core::filter::{Filter, FilterConfig};
@@ -245,6 +246,9 @@ fn main() -> ! {
     let mut flight = FlightManager::new();
     flight.imu_ok = imu_ok;
     let mut att_ctrl = AttitudeCtrl::new();
+    // ---- 定高: ToF + 加速度互补估计 + 串级高度保持 (移植自 C 版 PR #4) ----
+    let mut alt_est = AltitudeEstimator::new();
+    let mut alt_hold = AltitudeHold::new();
     // 默认 RATE 模式, 同 C 版 attitude_init
     let mut mixer = QuadMixer::new(MixerConfig::default());
     let mut stick_hold_ms: u32 = 0;
@@ -270,7 +274,7 @@ fn main() -> ! {
                         match cli::parse(line) {
                             Some(CliCmd::Help) => uart_write_str(
                                 &mut cli_tx,
-                                "\r\nCommands: help status sysinfo imu dump pid set reset mode motor telem scan bias calib config reboot\r\n> ",
+                                "\r\nCommands: help status sysinfo imu dump pid set reset mode motor telem scan bias calib config alt reboot\r\n> ",
                             ),
                             Some(CliCmd::Status) => {
                                 let a = filter.attitude();
@@ -579,6 +583,40 @@ fn main() -> ! {
                                     }
                                 }
                             }
+                            Some(CliCmd::Alt { action }) => {
+                                let mut s = String::<96>::new();
+                                match action {
+                                    cli::AltAction::Query => {
+                                        let _ = write!(
+                                            s,
+                                            "\r\nalt: {} target={:.2} z={:.2} vz={:.2} tof={} out={:.2}\r\n> ",
+                                            if alt_hold.enabled { "ENGAGED" } else { "OFF" },
+                                            alt_hold.target,
+                                            alt_est.z,
+                                            alt_est.vz,
+                                            alt_est.valid as u8,
+                                            alt_hold.output
+                                        );
+                                    }
+                                    cli::AltAction::Engage => {
+                                        if !alt_est.valid {
+                                            let _ = write!(s, "\r\n[ERR] no fresh ToF, cannot engage\r\n> ");
+                                        } else {
+                                            alt_hold.engage(alt_est.z);
+                                            let _ = write!(s, "\r\n[OK] alt hold @ {:.2}m\r\n> ", alt_hold.target);
+                                        }
+                                    }
+                                    cli::AltAction::Disengage => {
+                                        alt_hold.disengage();
+                                        let _ = write!(s, "\r\n[OK] alt hold off\r\n> ");
+                                    }
+                                    cli::AltAction::Nudge(d) => {
+                                        alt_hold.nudge(d);
+                                        let _ = write!(s, "\r\n[OK] target {:.2}m\r\n> ", alt_hold.target);
+                                    }
+                                }
+                                uart_write_str(&mut cli_tx, s.as_str());
+                            }
                             Some(CliCmd::Unknown(name)) => {
                                 let mut s = String::<48>::new();
                                 let _ = write!(s, "\r\n? unknown: {}\r\n> ", name.as_str());
@@ -614,7 +652,10 @@ fn main() -> ! {
                         attitude_initialized = true;
                     }
                     last_sample = sample;
-                    let _att = filter.update(&sample, CONTROL_DT);
+                    let att = filter.update(&sample, CONTROL_DT);
+                    /* 高度估计: ToF(暂未接线, 传 None) + 竖直加速度互补推进 */
+                    let a_vert = AltitudeEstimator::vertical_accel(sample.accel, att.roll, att.pitch);
+                    alt_est.update(None, a_vert, CONTROL_DT);
                 }
                 Err(_) => {
                     imu_err_count += 1;
@@ -731,7 +772,16 @@ fn main() -> ! {
 
             // 姿态控制 + 混控 → PWM (仅解锁后)
             if flight.state == FlightState::Flying {
-                let eff_thr = flight.takeoff_ramp(rc.throttle, CONTROL_DT);
+                // 定高开着但 ToF 失效 → 立刻交回手动，不允许拿旧高度硬撑
+                if alt_hold.enabled && !alt_est.valid {
+                    alt_hold.disengage();
+                }
+                let eff_thr = if alt_hold.enabled && alt_est.valid {
+                    // 定高接管油门（ToF 未接线时 alt_est.valid 恒为 false，走手动）
+                    alt_hold.throttle(alt_est.z, alt_est.vz, CONTROL_DT)
+                } else {
+                    flight.takeoff_ramp(rc.throttle, CONTROL_DT)
+                };
                 att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
                 let out = att_ctrl.update(&att, &last_sample, CONTROL_DT);
                 let motors = mixer.update(out.throttle, out.roll, out.pitch, out.yaw);

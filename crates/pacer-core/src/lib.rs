@@ -9,6 +9,7 @@
 extern crate std;
 
 pub mod attitude;
+pub mod altitude;
 pub mod battery;
 pub mod cmd_frame;
 pub mod cli;

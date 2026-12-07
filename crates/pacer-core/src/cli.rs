@@ -69,7 +69,20 @@ pub enum CliCmd {
     Config {
         action: ConfigAction,
     },
+    /// 定高: None=查询, Some(true)=engage(锁定当前高度), Some(false)=关闭,
+    /// Nudge=目标高度微调 (m)
+    Alt {
+        action: AltAction,
+    },
     Unknown(heapless::String<24>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AltAction {
+    Query,
+    Engage,
+    Disengage,
+    Nudge(f32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +244,28 @@ pub fn parse(line: &str) -> Option<CliCmd> {
         "sysinfo" => Some(CliCmd::Sysinfo),
         "mem" => Some(CliCmd::Mem),
         "reboot" => Some(CliCmd::Reboot),
+        "alt" => {
+            match argv.len() {
+                1 => Some(CliCmd::Alt { action: AltAction::Query }),
+                2 if argv[1] == "on" => Some(CliCmd::Alt { action: AltAction::Engage }),
+                2 if argv[1] == "off" => Some(CliCmd::Alt { action: AltAction::Disengage }),
+                2 if argv[1].starts_with('+') || argv[1].starts_with('-') => {
+                    match argv[1].parse::<f32>() {
+                        Ok(v) => Some(CliCmd::Alt { action: AltAction::Nudge(v) }),
+                        Err(_) => Some(CliCmd::Unknown({
+                            let mut u = heapless::String::new();
+                            let _ = u.push_str("alt");
+                            u
+                        })),
+                    }
+                }
+                _ => Some(CliCmd::Unknown({
+                    let mut u = heapless::String::new();
+                    let _ = u.push_str("alt");
+                    u
+                })),
+            }
+        }
         "scan" => Some(CliCmd::Scan),
         "bias" => {
             // bias                          → 查询
@@ -384,6 +419,24 @@ mod tests {
             Some(CliCmd::Unknown(heapless_string("foobar")))
         );
         assert_eq!(parse("  "), None);
+    }
+
+    #[test]
+    fn alt_command() {
+        assert_eq!(parse("alt"), Some(CliCmd::Alt { action: AltAction::Query }));
+        assert_eq!(parse("alt on"), Some(CliCmd::Alt { action: AltAction::Engage }));
+        assert_eq!(parse("alt off"), Some(CliCmd::Alt { action: AltAction::Disengage }));
+        assert_eq!(parse("alt +0.5"), Some(CliCmd::Alt { action: AltAction::Nudge(0.5) }));
+        assert_eq!(parse("alt -1"), Some(CliCmd::Alt { action: AltAction::Nudge(-1.0) }));
+        // 非法参数
+        match parse("alt xyz") {
+            Some(CliCmd::Unknown(_)) => {}
+            other => panic!("alt xyz 应为 Unknown: {:?}", other),
+        }
+        match parse("alt on extra") {
+            Some(CliCmd::Unknown(_)) => {}
+            other => panic!("alt on extra 应为 Unknown: {:?}", other),
+        }
     }
 
     fn heapless_string(s: &str) -> heapless::String<24> {
