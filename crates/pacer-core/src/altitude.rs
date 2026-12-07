@@ -1,7 +1,4 @@
-//! 定高：ToF 测距 + 加速度互补融合，串级（位置 P → 速度 PI）高度保持
-//!
-//! 移植自 C 版 master 356ecd3（PR #4，feat/alt-hold），接口适配 pacer-rs：
-//! 悬停油门取本仓库 `CFG_HOVER_THROTTLE`，数学函数用本仓库 `math_util`。
+//! 定高：ToF 测距 + 加速度互补融合，PI 高度保持
 //!
 //! 为什么不是直接用 ToF：激光 50Hz、有量化噪声，单靠它做速度环会因为微分噪声炸掉；
 //! 加速度短期准但会漂。所以照姿态滤波那套做互补：
@@ -123,7 +120,7 @@ impl AltitudeEstimator {
 /// 高度保持：位置 P → 目标垂直速度，速度 PI → 油门
 ///
 /// 为什么串两级：直接"高度误差 → 油门"的单环，带宽一提就振荡——估计器的 z 自带
-/// 0.1~0.2s 滞后，单环增益一大就被这个滞后顶成周期振荡（C 版仿真里实测 0.2m 上下摆）。
+/// 0.1~0.2s 滞后，单环增益一大就被这个滞后顶成周期振荡（仿真里实测 0.2m 上下摆）。
 /// 拆开后位置环是秒级慢环、速度环快一档，整定时只要速度环够阻尼，位置环就不会振。
 #[derive(Debug, Clone, Copy)]
 pub struct AltitudeHold {
@@ -184,7 +181,7 @@ impl AltitudeHold {
 
     /// 给目标高度加减（摇杆微调）
     pub fn nudge(&mut self, delta_m: f32) {
-        self.target = clampf(self.target + delta_m, 0.15, 6.0);
+        self.target = (self.target + delta_m).clamp(0.15, 6.0);
     }
 
     /// 算这一拍的油门
@@ -194,9 +191,9 @@ impl AltitudeHold {
         self.vz_target = clampf(self.kp_pos * err, -VZ_TARGET_LIMIT, VZ_TARGET_LIMIT);
         /* 速度环：PI → 油门 */
         let ev = self.vz_target - vz;
-        self.integral = clampf(self.integral + self.ki * ev * dt, -0.30, 0.30);
+        self.integral = (self.integral + self.ki * ev * dt).clamp(-0.30, 0.30);
         let out = crate::config::CFG_HOVER_THROTTLE + self.kv * ev + self.integral;
-        self.output = clampf(out, 0.05, 0.95);
+        self.output = out.clamp(0.05, 0.95);
         self.output
     }
 }
@@ -287,6 +284,7 @@ mod tests {
     #[test]
     fn hold_converges_on_simple_plant() {
         let mut h = AltitudeHold::new();
+        let mut e = AltitudeEstimator::new();
         let mut z = 1.0f32;
         let mut vz = 0.0f32;
         h.engage(z);
@@ -294,10 +292,11 @@ mod tests {
         let dt = 0.0025;
         for _ in 0..8000 {
             let thr = h.throttle(z, vz, dt);
-            // 悬停油门 0.5（本仓库 CFG_HOVER_THROTTLE），推力偏差按 2g 折算
-            let a = (thr - 0.5) * 2.0 * G;
+            // 悬停油门 0.62，推力偏差按 2g 折算
+            let a = (thr - 0.62) * 2.0 * G;
             vz += a * dt;
             z += vz * dt;
+            e.update(Some((z * 1000.0) as u16), 0.0, dt);
         }
         assert!((z - 1.5).abs() < 0.06, "应稳定在 1.5m，实际 {}", z);
         assert!(vz.abs() < 0.15, "末速度应接近 0，实际 {}", vz);

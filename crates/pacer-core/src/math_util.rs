@@ -1,4 +1,4 @@
-//! 数学工具 — 移植自 C 版 `include/hal/math_util.h`
+//! 数学工具 — no_std 下的 libm 轻封装
 //!
 //! embedded 目标用 libm；宿主机测试用 std 方法。
 

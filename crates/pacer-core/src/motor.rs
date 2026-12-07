@@ -1,4 +1,4 @@
-//! 电机/ESC 控制 — 纯逻辑移植自 C 版 `src/motor/motor.c`
+//! 电机/ESC 控制 — 纯逻辑，无硬件依赖
 //!
 //! ESC: 50Hz, 脉宽 1000~2000μs; power 0~1 → 脉宽线性映射。
 //! arm 状态门控在硬件输出层之下 (对应 C esc_armed)。
@@ -137,7 +137,7 @@ mod tests {
         m.set(0, 1.0);
         m.stop_all();
         assert_eq!(m.pulse(0), 1000);
-        assert!(m.is_armed()); // stop 不解除解锁 (同 C 版语义)
+        assert!(m.is_armed()); // stop 不解除解锁
 
         m.set(0, 1.0);
         m.disarm();

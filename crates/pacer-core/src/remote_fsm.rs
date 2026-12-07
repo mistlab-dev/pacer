@@ -1,4 +1,4 @@
-//! 遥控帧解析状态机 — 逐行移植自 C 版 `src/remote/remote_fsm.c`
+//! 遥控帧解析状态机 — 19 B 帧（0xAA55），含重同步
 //!
 //! 19 字节帧 (v2, 含 XOR 校验):
 //!   [0]=0xAA [1]=0x55 [2..5] throttle f32 LE [6..9] roll [10..13] pitch

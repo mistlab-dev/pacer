@@ -1,4 +1,4 @@
-//! 飞行状态机 + 安全链 — 移植自 C 版 `src/app/app.c`
+//! 飞行状态机 + 安全链
 //!
 //! 状态: Disarmed → Armed → Flying → (Landing|Emergency)
 //! 安全链 (ctrl/rx 双层):

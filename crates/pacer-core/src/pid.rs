@@ -1,4 +1,4 @@
-//! PID 控制器 — 逐行移植自 C 版 `src/ctrl/pid.c`
+//! PID 控制器 — 抗积分饱和 + 输出限幅
 //!
 //! P — 比例 / I — 梯形积分 + 限幅 (防 windup) / D — 后向差分
 
@@ -14,6 +14,10 @@ pub struct Pid {
     integral: f32,
     prev_error: f32,
     output: f32,
+    /// D 项低通时间常数（s）
+    pub d_tau: f32,
+    /// D 项滤波状态
+    d_state: f32,
 }
 
 impl Pid {
@@ -28,6 +32,8 @@ impl Pid {
             integral: 0.0,
             prev_error: 0.0,
             output: 0.0,
+            d_tau: 0.02,
+            d_state: 0.0,
         }
     }
 
@@ -36,20 +42,27 @@ impl Pid {
         /* P */
         let p = self.kp * error;
 
-        /* I (梯形积分 + 限幅) — C 版实际为矩形积分 error*dt, 保持一致 */
+        /* I — 矩形积分 error*dt + 限幅 */
         self.integral += error * dt;
         if self.integral_limit > 0.0 {
             self.integral = clampf(self.integral, -self.integral_limit, self.integral_limit);
         }
         let i = self.ki * self.integral;
 
-        /* D (后向差分) */
-        let d = if dt > 1e-6 {
+        /* D：后向差分 + PT1 低通 */
+        //
+        // 400Hz 上直接对陀螺噪声做纯差分，D 项会被噪声顶到限幅：仿真里四路电机每拍在 0
+        // 和 1 之间继电器式抖振，平均推力比指令高出一大截（高度环因此被顶起来）。
+        // 真机上同样的抖振会让电机和电调发热。所以 D 项必须低通。
+        let d_raw = if dt > 1e-6 {
             self.kd * (error - self.prev_error) / dt
         } else {
             0.0
         };
         self.prev_error = error;
+        let alpha = if self.d_tau > 1e-6 { dt / (self.d_tau + dt) } else { 1.0 };
+        self.d_state += (d_raw - self.d_state) * alpha;
+        let d = self.d_state;
 
         /* 合计 + 输出限幅 */
         let out = p + i + d;
@@ -66,6 +79,7 @@ impl Pid {
     pub fn reset(&mut self) {
         self.integral = 0.0;
         self.prev_error = 0.0;
+        self.d_state = 0.0;
         self.output = 0.0;
     }
 

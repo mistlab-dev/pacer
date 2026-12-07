@@ -1,4 +1,4 @@
-//! 姿态滤波器 — 逐行移植自 C 版 `src/filter/filter.c`
+//! 姿态滤波器 — Madgwick + 互补滤波
 //!
 //! Madgwick 梯度下降姿态估计 (加速度 + 磁力计) 或一阶互补滤波。
 
@@ -146,7 +146,7 @@ impl Filter {
         let inv_a = 1.0 / a_norm;
         ax *= inv_a;
         ay *= inv_a;
-        az *= inv_a;
+        az *= inv_a; /* 三轴都要归一化，否则修正量被重力幅值放大，估计值会往水平塌陷 */
 
         /* 磁力归一化 */
         let mut mx_norm = mx;
@@ -301,6 +301,45 @@ mod tests {
                 assert!(att.roll.abs() < 1.0, "roll drift: {}", att.roll);
                 assert!(att.pitch.abs() < 1.0, "pitch drift: {}", att.pitch);
             }
+        }
+    }
+
+    /// 静止但倾斜: 15° / -20° 滚转，25° 俯仰 → 估计值不许往水平塌
+    ///
+    /// 回归测试，对应加速度归一化漏掉 z 轴的 bug：那时 15° 会被拉回 1.5° 左右，
+    /// 姿态估计越飞越"平"，控制器看到的是错的姿态。
+    #[test]
+    fn madgwick_holds_static_tilt() {
+        use crate::math_util::deg2rad;
+        for (deg, is_roll) in [(15.0f32, true), (-20.0, true), (25.0, false)] {
+            let mut f = Filter::new(FilterConfig::default());
+            let r = if is_roll { deg2rad(deg) } else { 0.0 };
+            let p = if is_roll { 0.0 } else { deg2rad(deg) };
+            let s = ImuSample {
+                accel: crate::imu_types::Vec3::new(
+                    -9.80665 * p.sin(),
+                    9.80665 * r.sin() * p.cos(),
+                    9.80665 * r.cos() * p.cos(),
+                ),
+                gyro: crate::imu_types::Vec3::ZERO,
+                mag: crate::imu_types::Vec3::ZERO,
+                temperature: 25.0,
+                timestamp_us: 0,
+            };
+            f.init_with_accel(&s);
+            let dt = 1.0 / 400.0;
+            let mut att = f.attitude();
+            for _ in 0..2000 {
+                att = f.update(&s, dt);
+            }
+            let got = if is_roll { att.roll } else { att.pitch };
+            assert!(
+                (got - deg).abs() < 0.5,
+                "静止 {}° 估计值塌到 {}° (is_roll={})",
+                deg,
+                got,
+                is_roll
+            );
         }
     }
 

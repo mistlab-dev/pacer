@@ -2,7 +2,7 @@
 name = "pacer-core"
 version.workspace = true
 edition.workspace = true
-description = "PACER flight control core: pure algorithms, no hardware dependency (port of C pid/filter/attitude/quad_mixer/telemetry/remote_fsm)"
+description = "PACER 飞控核心：纯逻辑算法层（滤波/姿态控制/混控/状态机/安全链/协议），无硬件依赖，可在宿主机完整测试"
 
 [dependencies]
 libm = "0.2"

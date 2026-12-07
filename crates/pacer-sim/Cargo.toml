@@ -1,0 +1,12 @@
+[package]
+name = "pacer-sim"
+version.workspace = true
+edition.workspace = true
+description = "PACER 宿主机仿真器：四旋翼刚体 + IMU 合成 + 场景脚本，在 PC 上闭环验证飞控逻辑"
+
+[dependencies]
+pacer-core = { path = "../pacer-core" }
+
+[[bin]]
+name = "pacer-sim"
+path = "src/main.rs"

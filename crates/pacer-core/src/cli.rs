@@ -1,4 +1,4 @@
-//! CLI 命令解析器 — 移植自 C 版 `src/app/cli.c`
+//! CLI 命令解析器 — 纯逻辑，无硬件依赖
 //!
 //! 纯解析层: 把命令行拆分为结构化命令，不含 I/O，便于单测。
 //! 命令集对照 C cmd_help (motor test/calib 等长阻塞命令在 RTIC 下不提供)。
@@ -61,7 +61,7 @@ pub enum CliCmd {
         axis: Option<Axis>,
         value: f32,
     },
-    /// 现场重标定: gyro / accel (阻塞 ~2.5s, 同 C 版 icm_calibrate)
+    /// 现场重标定: gyro / accel (阻塞 ~2.5s)
     Calib {
         sensor: CalibSensor,
     },
@@ -387,7 +387,7 @@ impl CliBuf {
                 None
             }
             0x20..=0x7E => {
-                // 图形字符 (ASCII 可打印), 与 C 版行为一致
+                // 仅接受 ASCII 可打印字符
                 if self.buf.push(b as char).is_err() {
                     self.buf.clear();
                 }
