@@ -12,19 +12,31 @@
 #![no_std]
 #![no_main]
 
+// 顶层 use 供 mod app 经 `use super::*` 转发 (rustc 对转发不计使用, 故允许 unused)
+#[allow(unused_imports)]
 use core::fmt::Write as _;
-use cortex_m_rt::entry;
+#[allow(unused_imports)]
 use heapless::String;
+#[allow(unused_imports)]
 use pacer_core::cmd_frame::CmdFrameParser;
 use pacer_core::config;
+#[allow(unused_imports)]
 use pacer_core::cli::{self, BiasSensor, CalibSensor, CliBuf, CliCmd};
+#[allow(unused_imports)]
 use pacer_core::control::{ControlLoop, TickInput};
+#[allow(unused_imports)]
 use pacer_core::flight::FlightState;
+#[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
+#[allow(unused_imports)]
 use pacer_core::icm20948::{DelayUs, I2cDev, Icm20948};
+#[allow(unused_imports)]
 use pacer_core::motor::power_to_pulse;
+#[allow(unused_imports)]
 use pacer_core::remote_fsm::RemoteFsm;
 use panic_halt as _;
+use rtic::app;
+#[allow(unused_imports)]
 use stm32h7xx_hal::{
     adc, gpio::*, pac, prelude::*, pwr::PwrExt, serial::Serial, time::Hertz,
 };
@@ -141,10 +153,62 @@ fn uart_write_str(tx: &mut impl embedded_hal::serial::Write<u8>, s: &str) {
     }
 }
 
-#[entry]
-fn main() -> ! {
-    let dp = pac::Peripherals::take().unwrap();
-    let mut cp = cortex_m::Peripherals::take().unwrap();
+#[app(device = stm32h7xx_hal::pac, peripherals = true)]
+mod app {
+    use super::*;
+    use stm32h7xx_hal::pwm::{Pwm, ComplementaryDisabled, ComplementaryImpossible};
+    use stm32h7xx_hal::serial::{Rx, Serial, Tx};
+    use stm32h7xx_hal::adc::{self, Adc, Enabled as AdcEnabled};
+    use stm32h7xx_hal::device::{ADC1, TIM1, USART1, USART3};
+    #[allow(unused_imports)]
+    use stm32h7xx_hal::{gpio::*, prelude::*, pwr::PwrExt, time::Hertz};
+    use pacer_core::icm20948::Icm20948;
+    use pacer_core::control::{ControlLoop, TickInput};
+    use pacer_core::remote_fsm::RemoteFsm;
+    use pacer_core::cmd_frame::CmdFrameParser;
+    use pacer_core::cli::{self, BiasSensor, CalibSensor, CliBuf, CliCmd};
+    use pacer_core::battery::{voltage_to_status, BatteryStatus};
+    use pacer_core::flight::FlightState;
+    use pacer_core::motor::power_to_pulse;
+    use heapless::String;
+
+    #[shared]
+    struct Shared {}
+
+    // ---- 控制任务独占的状态 (单任务, 无需锁) ----
+    #[local]
+    struct Local {
+        led: PE1<Output<PushPull>>,
+        cli_tx: Tx<USART1>,
+        cli_rx: Rx<USART1>,
+        remote_rx: Rx<USART3>,
+        imu: Icm20948<HalI2c>,
+        imu_ok: bool,
+        ctrl: ControlLoop,
+        ch_fl: Pwm<TIM1, 0, ComplementaryDisabled>,
+        ch_fr: Pwm<TIM1, 1, ComplementaryDisabled>,
+        ch_rl: Pwm<TIM1, 2, ComplementaryDisabled>,
+        ch_rr: Pwm<TIM1, 3, ComplementaryImpossible>,
+        adc: Adc<ADC1, AdcEnabled>,
+        bat_pin: PA5<Analog>,
+        fsm: RemoteFsm,
+        cmd_parser: CmdFrameParser,
+        cli_line: CliBuf,
+        tick: u32,
+        status_count: u32,
+        imu_err_count: u32,
+        telem_enabled: bool,
+        telem_hz: u8,
+        telem_last_tick: u32,
+        telem_frame: [u8; pacer_core::telemetry::TELEM_FRAME_SIZE],
+        delay: BusyDelay,
+    }
+
+
+    #[init]
+    fn init(ctx: init::Context) -> (Shared, Local) {
+    let dp = ctx.device;
+    let mut cp = ctx.core;
 
     // ---- 电源 + 时钟: HSI → PLL → 256MHz ----
     let pwr = dp.PWR.constrain();
@@ -195,7 +259,7 @@ fn main() -> ! {
             &ccdr.clocks,
         )
         .unwrap();
-    let (mut cli_tx, mut cli_rx) = usart1.split();
+    let (mut cli_tx, cli_rx) = usart1.split();
 
     uart_write_str(
         &mut cli_tx,
@@ -214,7 +278,7 @@ fn main() -> ! {
             &ccdr.clocks,
         )
         .unwrap();
-    let (_remote_tx, mut remote_rx) = usart3.split();
+    let (_remote_tx, remote_rx) = usart3.split();
 
     // ---- I2C1 + ICM20948 ----
     let scl = gpiob.pb6.into_alternate::<4>().set_open_drain();
@@ -263,7 +327,7 @@ fn main() -> ! {
     );
 
     // ---- ADC1 电池 ----
-    let mut bat_pin = gpioa.pa5.into_analog();
+    let bat_pin = gpioa.pa5.into_analog();
     let adc_cal = dp.ADC1.adc(
         ccdr.clocks.per_ck().unwrap_or(Hertz::MHz(25)),
         &mut delay,
@@ -275,517 +339,605 @@ fn main() -> ! {
     adc.set_sample_time(adc::AdcSampleTime::T_64);
 
     // ---- 状态 ----
-    let mut fsm = RemoteFsm::new();
-    let mut cmd_parser = CmdFrameParser::new();
-    let mut cli_line = CliBuf::new();
-    let mut tick: u32 = 0;
-    let mut status_count: u32 = 0;
-    let mut imu_err_count: u32 = 0;
+    let fsm = RemoteFsm::new();
+    let cmd_parser = CmdFrameParser::new();
+    let cli_line = CliBuf::new();
+    let tick: u32 = 0;
+    let status_count: u32 = 0;
+    let imu_err_count: u32 = 0;
 
     // ---- 遥测流 (CLI 共用 USART1, 二进制帧 0xAA 0xA5) ----
-    let mut telem_enabled = false;
-    let mut telem_hz: u8 = 10;
-    let mut telem_last_tick: u32 = 0;
-    let mut telem_frame = [0u8; pacer_core::telemetry::TELEM_FRAME_SIZE];
+    let telem_enabled = false;
+    let telem_hz: u8 = 10;
+    let telem_last_tick: u32 = 0;
+    let telem_frame = [0u8; pacer_core::telemetry::TELEM_FRAME_SIZE];
 
-    // ---- 主循环 ~400Hz ----
-    loop {
-        iwdg_feed(); // 主循环每拍喂狗 (500ms 掉死自动复位)
+    // ---- TIM2: 400Hz 控制节拍中断 (替代忙等主循环) ----
+    let mut tim2 = dp.TIM2.tick_timer(
+        config::CFG_CONTROL_HZ.Hz(),
+        ccdr.peripheral.TIM2,
+        &ccdr.clocks,
+    );
+    tim2.listen(stm32h7xx_hal::timer::Event::TimeOut);
+
+    uart_write_str(&mut cli_tx, "PACER RTIC READY\r\n> ");
+
+    (
+        Shared {},
+        Local {
+            led,
+            cli_tx,
+            cli_rx,
+            remote_rx,
+            imu,
+            imu_ok,
+            ctrl,
+            ch_fl,
+            ch_fr,
+            ch_rl,
+            ch_rr,
+            adc,
+            bat_pin,
+            fsm,
+            cmd_parser,
+            cli_line,
+            tick,
+            status_count,
+            imu_err_count,
+            telem_enabled,
+            telem_hz,
+            telem_last_tick,
+            telem_frame,
+            delay,
+        },
+    )
+    }
+
+    // ---- 控制任务: 400Hz (TIM2 中断驱动, 替代原忙等主循环; 每拍逻辑与原循环逐行等价) ----
+    #[task(local = [led, cli_tx, cli_rx, remote_rx, imu, imu_ok, ctrl,
+        ch_fl, ch_fr, ch_rl, ch_rr, adc, bat_pin, fsm, cmd_parser, cli_line,
+        tick, status_count, imu_err_count, telem_enabled, telem_hz,
+        telem_last_tick, telem_frame, delay], binds = TIM2, priority = 1)]
+    fn ctrl_tick(ctx: ctrl_tick::Context) {
+        // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
+        let ctrl_tick::LocalResources {
+            __rtic_internal_marker: _,
+            led,
+            cli_tx,
+            cli_rx,
+            remote_rx,
+            imu,
+            imu_ok,
+            ctrl,
+            ch_fl,
+            ch_fr,
+            ch_rl,
+            ch_rr,
+            adc,
+            bat_pin,
+            fsm,
+            cmd_parser,
+            cli_line,
+            tick: tick_ref,
+            status_count: status_count_ref,
+            imu_err_count: imu_err_count_ref,
+            telem_enabled: telem_enabled_ref,
+            telem_hz: telem_hz_ref,
+            telem_last_tick: telem_last_tick_ref,
+            telem_frame,
+            delay,
+        } = ctx.local;
+        // 标量状态取拷贝, 任务尾部写回; 其余资源直接用引用绑定
+        let mut tick: u32 = *tick_ref;
+        let mut status_count: u32 = *status_count_ref;
+        let mut imu_err_count: u32 = *imu_err_count_ref;
+        let mut telem_enabled: bool = *telem_enabled_ref;
+        let mut telem_hz: u8 = *telem_hz_ref;
+        let mut telem_last_tick: u32 = *telem_last_tick_ref;
+        let imu_ok: bool = *imu_ok;
+
+        iwdg_feed(); // 每拍喂狗 (500ms 掉死自动复位)
         tick = tick.wrapping_add(1);
 
-        /* --- CLI 字节处理 --- */
-        while let Ok(b) = cli_rx.read() {
-            if let Some(line) = cli_line.push(b) {
-                        let line: &str = line.as_str();
-                        match cli::parse(line) {
-                            Some(CliCmd::Help) => uart_write_str(
-                                &mut cli_tx,
-                                "\r\nCommands: help status sysinfo imu dump pid set reset mode motor telem scan bias calib config reboot\r\n> ",
-                            ),
-                            Some(CliCmd::Status) => {
-                                let a = ctrl.filter.attitude();
-                                let mut s = String::<128>::new();
-                                let _ = write!(
-                                    s,
-                                    "R={} P={} Y={} imu={} bat={:.2}V st={} t={}ms\r\n> ",
-                                    a.roll as i32,
-                                    a.pitch as i32,
-                                    a.yaw as i32,
-                                    imu_ok as u8,
-                                    ctrl.battery_v,
-                                    ctrl.battery_status as u8,
-                                    tick * LOOP_US / 1000
-                                );
-                                uart_write_str(&mut cli_tx, s.as_str());
-                            }
-                            Some(CliCmd::Sysinfo) => {
-                                let mut s = String::<80>::new();
-                                let _ = write!(
-                                    s,
-                                    "MCU=STM32H743 MHz=256 CYCCNT={}\r\n> ",
-                                    cortex_m::peripheral::DWT::cycle_count()
-                                );
-                                uart_write_str(&mut cli_tx, s.as_str());
-                            }
-                            Some(CliCmd::Imu) => {
-                                let mut sample = pacer_core::imu_types::ImuSample::default();
-                                match imu.read(&mut sample) {
-                                    Ok(()) => {
-                                        let att = ctrl.filter.update(&sample, CONTROL_DT);
-                                        let mut s = String::<160>::new();
-                                        let _ = write!(
-                                            s,
-                                            "ax={} ay={} az={} gx={} gy={} gz={} R={} P={} Y={}\r\n> ",
-                                            sample.accel.x as i16,
-                                            sample.accel.y as i16,
-                                            sample.accel.z as i16,
-                                            sample.gyro.x as i16,
-                                            sample.gyro.y as i16,
-                                            sample.gyro.z as i16,
-                                            att.roll as i16,
-                                            att.pitch as i16,
-                                            att.yaw as i16
-                                        );
-                                        uart_write_str(&mut cli_tx, s.as_str());
-                                    }
-                                    Err(_) => {
-                                        uart_write_str(&mut cli_tx, "PACER IMU READ ERR\r\n> ")
-                                    }
-                                }
-                            }
-                            Some(CliCmd::Pid) => {
-                                // 六组增益
-                                let mut s = String::<256>::new();
-                                let _ = write!(
-                                    s,
-                                    "\r\nPID gains:\r\n  roll rate : kp={} ki={} kd={}\r\n  pitch rate: kp={} ki={} kd={}\r\n  yaw rate  : kp={} ki={} kd={}\r\n  roll angle : kp={} ki={} kd={}\r\n  pitch angle: kp={} ki={} kd={}\r\n> ",
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Roll, true).unwrap_or((0.0, 0.0, 0.0)).0,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Roll, true).unwrap_or((0.0, 0.0, 0.0)).1,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Roll, true).unwrap_or((0.0, 0.0, 0.0)).2,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, true).unwrap_or((0.0, 0.0, 0.0)).0,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, true).unwrap_or((0.0, 0.0, 0.0)).1,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, true).unwrap_or((0.0, 0.0, 0.0)).2,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Yaw, true).unwrap_or((0.0, 0.0, 0.0)).0,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Yaw, true).unwrap_or((0.0, 0.0, 0.0)).1,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Yaw, true).unwrap_or((0.0, 0.0, 0.0)).2,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Roll, false).unwrap_or((0.0, 0.0, 0.0)).0,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Roll, false).unwrap_or((0.0, 0.0, 0.0)).1,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Roll, false).unwrap_or((0.0, 0.0, 0.0)).2,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, false).unwrap_or((0.0, 0.0, 0.0)).0,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, false).unwrap_or((0.0, 0.0, 0.0)).1,
-                                    ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, false).unwrap_or((0.0, 0.0, 0.0)).2,
-                                );
-                                uart_write_str(&mut cli_tx, s.as_str());
-                            }
-                            Some(CliCmd::SetPid { axis, rate_mode, param, value }) => {
-                                if ctrl.att_ctrl.set_rate_gain(axis, rate_mode, param, value) {
-                                    let mut s = String::<64>::new();
+    /* --- CLI 字节处理 --- */
+    while let Ok(b) = cli_rx.read() {
+        if let Some(line) = cli_line.push(b) {
+                    let line: &str = line.as_str();
+                    match cli::parse(line) {
+                        Some(CliCmd::Help) => uart_write_str(
+                            &mut *cli_tx,
+                            "\r\nCommands: help status sysinfo imu dump pid set reset mode motor telem scan bias calib config reboot\r\n> ",
+                        ),
+                        Some(CliCmd::Status) => {
+                            let a = ctrl.filter.attitude();
+                            let mut s = String::<128>::new();
+                            let _ = write!(
+                                s,
+                                "R={} P={} Y={} imu={} bat={:.2}V st={} t={}ms\r\n> ",
+                                a.roll as i32,
+                                a.pitch as i32,
+                                a.yaw as i32,
+                                imu_ok as u8,
+                                ctrl.battery_v,
+                                ctrl.battery_status as u8,
+                                tick * LOOP_US / 1000
+                            );
+                            uart_write_str(&mut *cli_tx, s.as_str());
+                        }
+                        Some(CliCmd::Sysinfo) => {
+                            let mut s = String::<80>::new();
+                            let _ = write!(
+                                s,
+                                "MCU=STM32H743 MHz=256 CYCCNT={}\r\n> ",
+                                cortex_m::peripheral::DWT::cycle_count()
+                            );
+                            uart_write_str(&mut *cli_tx, s.as_str());
+                        }
+                        Some(CliCmd::Imu) => {
+                            let mut sample = pacer_core::imu_types::ImuSample::default();
+                            match imu.read(&mut sample) {
+                                Ok(()) => {
+                                    let att = ctrl.filter.update(&sample, CONTROL_DT);
+                                    let mut s = String::<160>::new();
                                     let _ = write!(
                                         s,
-                                        "\r\n[OK] {} {} {}={}\r\n> ",
-                                        if rate_mode { "rate" } else { "angle" },
-                                        match axis { cli::Axis::Roll => "roll", cli::Axis::Pitch => "pitch", cli::Axis::Yaw => "yaw" },
-                                        match param { cli::PidParam::Kp => "kp", cli::PidParam::Ki => "ki", cli::PidParam::Kd => "kd" },
-                                        value
+                                        "ax={} ay={} az={} gx={} gy={} gz={} R={} P={} Y={}\r\n> ",
+                                        sample.accel.x as i16,
+                                        sample.accel.y as i16,
+                                        sample.accel.z as i16,
+                                        sample.gyro.x as i16,
+                                        sample.gyro.y as i16,
+                                        sample.gyro.z as i16,
+                                        att.roll as i16,
+                                        att.pitch as i16,
+                                        att.yaw as i16
                                     );
-                                    uart_write_str(&mut cli_tx, s.as_str());
-                                } else {
-                                    uart_write_str(&mut cli_tx, "\r\n[ERR] yaw has no angle loop\r\n> ");
+                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                }
+                                Err(_) => {
+                                    uart_write_str(&mut *cli_tx, "PACER IMU READ ERR\r\n> ")
                                 }
                             }
-                            Some(CliCmd::ResetPid) => {
-                                ctrl.att_ctrl.set_rate_gains(
-                                    (config::CFG_QUAD_ROLL_RATE_KP, config::CFG_QUAD_ROLL_RATE_KI, config::CFG_QUAD_ROLL_RATE_KD),
-                                    (config::CFG_QUAD_PITCH_RATE_KP, config::CFG_QUAD_PITCH_RATE_KI, config::CFG_QUAD_PITCH_RATE_KD),
-                                    (config::CFG_QUAD_YAW_RATE_KP, config::CFG_QUAD_YAW_RATE_KI, config::CFG_QUAD_YAW_RATE_KD),
-                                );
-                                uart_write_str(&mut cli_tx, "\r\n[OK] PID gains reset (rate loops)\r\n> ");
-                            }
-                            Some(CliCmd::Mode { rate }) => match rate {
-                                None => uart_write_str(
-                                    &mut cli_tx,
-                                    if ctrl.att_ctrl.mode() == pacer_core::attitude::AttMode::Rate {
-                                        "\r\n[MODE] RATE\r\n> "
-                                    } else {
-                                        "\r\n[MODE] ANGLE\r\n> "
-                                    },
-                                ),
-                                Some(true) => {
-                                    ctrl.att_ctrl.set_mode(pacer_core::attitude::AttMode::Rate);
-                                    uart_write_str(&mut cli_tx, "\r\n[OK] mode=RATE\r\n> ");
-                                }
-                                Some(false) => {
-                                    ctrl.att_ctrl.set_mode(pacer_core::attitude::AttMode::Angle);
-                                    uart_write_str(&mut cli_tx, "\r\n[OK] mode=ANGLE\r\n> ");
-                                }
-                            },
-                            Some(CliCmd::Motor { ch, power }) => {
-                                if let Some(ch) = ch {
-                                    // 单/全通道手动输出 (仅 Disarmed 下允许, 联调用)
-                                    if ctrl.flight.state == FlightState::Disarmed {
-                                        let pulse = power_to_pulse(power);
-                                        let unit = ch_fl.get_max_duty() / 20_000;
-                                        match ch {
-                                            -1 => {
-                                                ch_fl.set_duty(unit * pulse);
-                                                ch_fr.set_duty(unit * pulse);
-                                                ch_rl.set_duty(unit * pulse);
-                                                ch_rr.set_duty(unit * pulse);
-                                            }
-                                            0 => ch_fl.set_duty(unit * pulse),
-                                            1 => ch_fr.set_duty(unit * pulse),
-                                            2 => ch_rl.set_duty(unit * pulse),
-                                            _ => ch_rr.set_duty(unit * pulse),
-                                        }
-                                        let mut s = String::<64>::new();
-                                        let _ = write!(s, "\r\n[OK] motor {}={:.2}\r\n> ", ch, power);
-                                        uart_write_str(&mut cli_tx, s.as_str());
-                                    } else {
-                                        uart_write_str(&mut cli_tx, "\r\n[ERR] motor test only when disarmed\r\n> ");
-                                    }
-                                } else {
-                                    uart_write_str(&mut cli_tx, "\r\nusage: motor <ch|-1> <0.0~1.0> | stop | arm | disarm\r\n> ");
-                                }
-                            }
-                            Some(CliCmd::MotorStop) => {
-                                esc_idle!(ch_fl, ch_fr, ch_rl, ch_rr);
-                                uart_write_str(&mut cli_tx, "\r\n[OK] motors stopped\r\n> ");
-                            }
-                            Some(CliCmd::MotorArm) => {
-                                if ctrl.flight.state == FlightState::Disarmed {
-                                    ctrl.flight.state = FlightState::Armed;
-                                    uart_write_str(&mut cli_tx, "\r\n[OK] armed\r\n> ");
-                                } else {
-                                    uart_write_str(&mut cli_tx, "\r\n[ERR] not disarmed\r\n> ");
-                                }
-                            }
-                            Some(CliCmd::MotorDisarm) => {
-                                ctrl.flight.state = FlightState::Disarmed;
-                                esc_idle!(ch_fl, ch_fr, ch_rl, ch_rr);
-                                uart_write_str(&mut cli_tx, "\r\n[OK] disarmed\r\n> ");
-                            }
-                            Some(CliCmd::Telem { on, hz }) => {
-                                if let Some(h) = hz {
-                                    telem_hz = h;
-                                }
-                                if let Some(o) = on {
-                                    telem_enabled = o;
-                                }
+                        }
+                        Some(CliCmd::Pid) => {
+                            // 六组增益
+                            let mut s = String::<256>::new();
+                            let _ = write!(
+                                s,
+                                "\r\nPID gains:\r\n  roll rate : kp={} ki={} kd={}\r\n  pitch rate: kp={} ki={} kd={}\r\n  yaw rate  : kp={} ki={} kd={}\r\n  roll angle : kp={} ki={} kd={}\r\n  pitch angle: kp={} ki={} kd={}\r\n> ",
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Roll, true).unwrap_or((0.0, 0.0, 0.0)).0,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Roll, true).unwrap_or((0.0, 0.0, 0.0)).1,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Roll, true).unwrap_or((0.0, 0.0, 0.0)).2,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, true).unwrap_or((0.0, 0.0, 0.0)).0,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, true).unwrap_or((0.0, 0.0, 0.0)).1,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, true).unwrap_or((0.0, 0.0, 0.0)).2,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Yaw, true).unwrap_or((0.0, 0.0, 0.0)).0,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Yaw, true).unwrap_or((0.0, 0.0, 0.0)).1,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Yaw, true).unwrap_or((0.0, 0.0, 0.0)).2,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Roll, false).unwrap_or((0.0, 0.0, 0.0)).0,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Roll, false).unwrap_or((0.0, 0.0, 0.0)).1,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Roll, false).unwrap_or((0.0, 0.0, 0.0)).2,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, false).unwrap_or((0.0, 0.0, 0.0)).0,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, false).unwrap_or((0.0, 0.0, 0.0)).1,
+                                ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, false).unwrap_or((0.0, 0.0, 0.0)).2,
+                            );
+                            uart_write_str(&mut *cli_tx, s.as_str());
+                        }
+                        Some(CliCmd::SetPid { axis, rate_mode, param, value }) => {
+                            if ctrl.att_ctrl.set_rate_gain(axis, rate_mode, param, value) {
                                 let mut s = String::<64>::new();
                                 let _ = write!(
                                     s,
-                                    "\r\n[TELEM] {} @ {}Hz\r\n> ",
-                                    if telem_enabled { "ON" } else { "OFF" },
-                                    telem_hz
+                                    "\r\n[OK] {} {} {}={}\r\n> ",
+                                    if rate_mode { "rate" } else { "angle" },
+                                    match axis { cli::Axis::Roll => "roll", cli::Axis::Pitch => "pitch", cli::Axis::Yaw => "yaw" },
+                                    match param { cli::PidParam::Kp => "kp", cli::PidParam::Ki => "ki", cli::PidParam::Kd => "kd" },
+                                    value
                                 );
-                                uart_write_str(&mut cli_tx, s.as_str());
+                                uart_write_str(&mut *cli_tx, s.as_str());
+                            } else {
+                                uart_write_str(&mut *cli_tx, "\r\n[ERR] yaw has no angle loop\r\n> ");
                             }
-                            Some(CliCmd::Dump) => {
-                                let a = ctrl.filter.attitude();
-                                let stats = fsm.stats();
+                        }
+                        Some(CliCmd::ResetPid) => {
+                            ctrl.att_ctrl.set_rate_gains(
+                                (config::CFG_QUAD_ROLL_RATE_KP, config::CFG_QUAD_ROLL_RATE_KI, config::CFG_QUAD_ROLL_RATE_KD),
+                                (config::CFG_QUAD_PITCH_RATE_KP, config::CFG_QUAD_PITCH_RATE_KI, config::CFG_QUAD_PITCH_RATE_KD),
+                                (config::CFG_QUAD_YAW_RATE_KP, config::CFG_QUAD_YAW_RATE_KI, config::CFG_QUAD_YAW_RATE_KD),
+                            );
+                            uart_write_str(&mut *cli_tx, "\r\n[OK] PID gains reset (rate loops)\r\n> ");
+                        }
+                        Some(CliCmd::Mode { rate }) => match rate {
+                            None => uart_write_str(
+                                &mut *cli_tx,
+                                if ctrl.att_ctrl.mode() == pacer_core::attitude::AttMode::Rate {
+                                    "\r\n[MODE] RATE\r\n> "
+                                } else {
+                                    "\r\n[MODE] ANGLE\r\n> "
+                                },
+                            ),
+                            Some(true) => {
+                                ctrl.att_ctrl.set_mode(pacer_core::attitude::AttMode::Rate);
+                                uart_write_str(&mut *cli_tx, "\r\n[OK] mode=RATE\r\n> ");
+                            }
+                            Some(false) => {
+                                ctrl.att_ctrl.set_mode(pacer_core::attitude::AttMode::Angle);
+                                uart_write_str(&mut *cli_tx, "\r\n[OK] mode=ANGLE\r\n> ");
+                            }
+                        },
+                        Some(CliCmd::Motor { ch, power }) => {
+                            if let Some(ch) = ch {
+                                // 单/全通道手动输出 (仅 Disarmed 下允许, 联调用)
+                                if ctrl.flight.state == FlightState::Disarmed {
+                                    let pulse = power_to_pulse(power);
+                                    let unit = ch_fl.get_max_duty() / 20_000;
+                                    match ch {
+                                        -1 => {
+                                            ch_fl.set_duty(unit * pulse);
+                                            ch_fr.set_duty(unit * pulse);
+                                            ch_rl.set_duty(unit * pulse);
+                                            ch_rr.set_duty(unit * pulse);
+                                        }
+                                        0 => ch_fl.set_duty(unit * pulse),
+                                        1 => ch_fr.set_duty(unit * pulse),
+                                        2 => ch_rl.set_duty(unit * pulse),
+                                        _ => ch_rr.set_duty(unit * pulse),
+                                    }
+                                    let mut s = String::<64>::new();
+                                    let _ = write!(s, "\r\n[OK] motor {}={:.2}\r\n> ", ch, power);
+                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                } else {
+                                    uart_write_str(&mut *cli_tx, "\r\n[ERR] motor test only when disarmed\r\n> ");
+                                }
+                            } else {
+                                uart_write_str(&mut *cli_tx, "\r\nusage: motor <ch|-1> <0.0~1.0> | stop | arm | disarm\r\n> ");
+                            }
+                        }
+                        Some(CliCmd::MotorStop) => {
+                            esc_idle!(ch_fl, ch_fr, ch_rl, ch_rr);
+                            uart_write_str(&mut *cli_tx, "\r\n[OK] motors stopped\r\n> ");
+                        }
+                        Some(CliCmd::MotorArm) => {
+                            if ctrl.flight.state == FlightState::Disarmed {
+                                ctrl.flight.state = FlightState::Armed;
+                                uart_write_str(&mut *cli_tx, "\r\n[OK] armed\r\n> ");
+                            } else {
+                                uart_write_str(&mut *cli_tx, "\r\n[ERR] not disarmed\r\n> ");
+                            }
+                        }
+                        Some(CliCmd::MotorDisarm) => {
+                            ctrl.flight.state = FlightState::Disarmed;
+                            esc_idle!(ch_fl, ch_fr, ch_rl, ch_rr);
+                            uart_write_str(&mut *cli_tx, "\r\n[OK] disarmed\r\n> ");
+                        }
+                        Some(CliCmd::Telem { on, hz }) => {
+                            if let Some(h) = hz {
+                                telem_hz = h;
+                            }
+                            if let Some(o) = on {
+                                telem_enabled = o;
+                            }
+                            let mut s = String::<64>::new();
+                            let _ = write!(
+                                s,
+                                "\r\n[TELEM] {} @ {}Hz\r\n> ",
+                                if telem_enabled { "ON" } else { "OFF" },
+                                telem_hz
+                            );
+                            uart_write_str(&mut *cli_tx, s.as_str());
+                        }
+                        Some(CliCmd::Dump) => {
+                            let a = ctrl.filter.attitude();
+                            let stats = fsm.stats();
+                            let mut s = String::<256>::new();
+                            let _ = write!(
+                                s,
+                                "\r\n--- dump ---\r\n  state={} R={} P={} Y={}\r\n  imu={} bat={:.2}V\r\n  rc frames={} drops={}\r\n  telem={}/{}Hz\r\n> ",
+                                ctrl.flight.state as u8,
+                                a.roll as i32, a.pitch as i32, a.yaw as i32,
+                                imu_ok as u8, ctrl.battery_v,
+                                stats.frame_count, stats.drop_count,
+                                telem_enabled as u8, telem_hz
+                            );
+                            uart_write_str(&mut *cli_tx, s.as_str());
+                        }
+                        Some(CliCmd::Reboot) => {
+                            uart_write_str(&mut *cli_tx, "\r\n[OK] rebooting...\r\n");
+                            // SCI reset: 写 AIRCR (同 C NVIC_SystemReset)
+                            cortex_m::peripheral::SCB::sys_reset();
+                        }
+                        Some(CliCmd::Scan) => {
+                            // I2C 总线扫描: 0x08~0x77 逐地址探测
+                            uart_write_str(&mut *cli_tx, "\r\nI2C scan 08-77:");
+                            let bus = imu.i2c_mut();
+                            let mut found = 0;
+                            for a in 0x08u8..=0x77 {
+                                if bus.probe(a).is_ok() {
+                                    let mut s = String::<24>::new();
+                                    let _ = write!(s, " 0x{:02x}", a);
+                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                    found += 1;
+                                }
+                            }
+                            let mut s = String::<48>::new();
+                            let _ = write!(s, "\r\n  {} device(s)\r\n> ", found);
+                            uart_write_str(&mut *cli_tx, s.as_str());
+                        }
+                        Some(CliCmd::Bias { sensor, axis, value }) => {
+                            match (sensor, axis) {
+                                (None, _) | (_, None) => {
+                                    // 查询
+                                    let g = imu.gyro_bias();
+                                    let a = imu.accel_bias();
+                                    let mut s = String::<160>::new();
+                                    let _ = write!(
+                                        s,
+                                        "\r\nIMU bias:\r\n  gyro : x={:.3} y={:.3} z={:.3}\r\n  accel: x={:.3} y={:.3} z={:.3}\r\n> ",
+                                        g.x, g.y, g.z, a.x, a.y, a.z
+                                    );
+                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                }
+                                (Some(bs), Some(ax)) => {
+                                    let (label, cur) = match bs {
+                                        BiasSensor::Gyro => ("gyro", imu.gyro_bias()),
+                                        BiasSensor::Accel => ("accel", imu.accel_bias()),
+                                    };
+                                    let mut nb = cur;
+                                    match ax {
+                                        cli::Axis::Roll => nb.x = value,
+                                        cli::Axis::Pitch => nb.y = value,
+                                        cli::Axis::Yaw => nb.z = value,
+                                    }
+                                    match bs {
+                                        BiasSensor::Gyro => imu.set_gyro_bias(&nb),
+                                        BiasSensor::Accel => imu.set_accel_bias(&nb),
+                                    }
+                                    let mut s = String::<64>::new();
+                                    let _ = write!(s, "\r\n[OK] {} bias set\r\n> ", label);
+                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                }
+                            }
+                        }
+                        Some(CliCmd::Calib { sensor }) => {
+                            if !imu_ok {
+                                uart_write_str(&mut *cli_tx, "\r\n[ERR] no IMU\r\n> ");
+                            } else {
+                                uart_write_str(&mut *cli_tx, "\r\n[...] calibrating, keep still (~2.5s)\r\n");
+                                let r = match sensor {
+                                    CalibSensor::Gyro => imu.calibrate_gyro(500, &mut *delay),
+                                    CalibSensor::Accel => imu.calibrate_accel(500, &mut *delay),
+                                };
+                                match r {
+                                    Ok(()) => uart_write_str(&mut *cli_tx, "[OK] calibrated\r\n> "),
+                                    Err(_) => uart_write_str(&mut *cli_tx, "[ERR] calib failed (IMU read err)\r\n> "),
+                                }
+                            }
+                        }
+                        Some(CliCmd::Config { action }) => match action {
+                            cli::ConfigAction::Show => {
                                 let mut s = String::<256>::new();
                                 let _ = write!(
                                     s,
-                                    "\r\n--- dump ---\r\n  state={} R={} P={} Y={}\r\n  imu={} bat={:.2}V\r\n  rc frames={} drops={}\r\n  telem={}/{}Hz\r\n> ",
-                                    ctrl.flight.state as u8,
-                                    a.roll as i32, a.pitch as i32, a.yaw as i32,
-                                    imu_ok as u8, ctrl.battery_v,
-                                    stats.frame_count, stats.drop_count,
-                                    telem_enabled as u8, telem_hz
+                                    "\r\nConfig:\r\n  hover_thr={:.2}\r\n  max_tilt={:.1}\r\n  takeoff_thr={:.2}\r\n  land_rate={:.2}\r\n  mode={} imu={} bat={:.2}V\r\n> ",
+                                    ctrl.mixer.cfg.throttle_hover,
+                                    config::CFG_QUAD_MAX_TILT_EMERGENCY,
+                                    config::CFG_TAKEOFF_THROTTLE,
+                                    config::CFG_LANDING_DESCENT_RATE,
+                                    if ctrl.att_ctrl.mode() == pacer_core::attitude::AttMode::Rate { "RATE" } else { "ANGLE" },
+                                    imu_ok as u8,
+                                    ctrl.battery_v
                                 );
-                                uart_write_str(&mut cli_tx, s.as_str());
+                                uart_write_str(&mut *cli_tx, s.as_str());
                             }
-                            Some(CliCmd::Reboot) => {
-                                uart_write_str(&mut cli_tx, "\r\n[OK] rebooting...\r\n");
-                                // SCI reset: 写 AIRCR (同 C NVIC_SystemReset)
-                                cortex_m::peripheral::SCB::sys_reset();
+                            cli::ConfigAction::List => {
+                                uart_write_str(&mut *cli_tx, "\r\nwritable: hover_thr max_tilt takeoff_thr land_rate\r\n> ");
                             }
-                            Some(CliCmd::Scan) => {
-                                // I2C 总线扫描: 0x08~0x77 逐地址探测
-                                uart_write_str(&mut cli_tx, "\r\nI2C scan 08-77:");
-                                let bus = imu.i2c_mut();
-                                let mut found = 0;
-                                for a in 0x08u8..=0x77 {
-                                    if bus.probe(a).is_ok() {
-                                        let mut s = String::<24>::new();
-                                        let _ = write!(s, " 0x{:02x}", a);
-                                        uart_write_str(&mut cli_tx, s.as_str());
-                                        found += 1;
+                            cli::ConfigAction::Set(key, value) => {
+                                let k = key.as_str();
+                                if k == "hover_thr" {
+                                    if (0.0..=1.0).contains(&value) {
+                                        ctrl.mixer.cfg.throttle_hover = value;
+                                        uart_write_str(&mut *cli_tx, "\r\n[OK] hover_thr set\r\n> ");
+                                    } else {
+                                        uart_write_str(&mut *cli_tx, "\r\n[ERR] hover_thr range 0.0~1.0\r\n> ");
                                     }
-                                }
-                                let mut s = String::<48>::new();
-                                let _ = write!(s, "\r\n  {} device(s)\r\n> ", found);
-                                uart_write_str(&mut cli_tx, s.as_str());
-                            }
-                            Some(CliCmd::Bias { sensor, axis, value }) => {
-                                match (sensor, axis) {
-                                    (None, _) | (_, None) => {
-                                        // 查询
-                                        let g = imu.gyro_bias();
-                                        let a = imu.accel_bias();
-                                        let mut s = String::<160>::new();
-                                        let _ = write!(
-                                            s,
-                                            "\r\nIMU bias:\r\n  gyro : x={:.3} y={:.3} z={:.3}\r\n  accel: x={:.3} y={:.3} z={:.3}\r\n> ",
-                                            g.x, g.y, g.z, a.x, a.y, a.z
-                                        );
-                                        uart_write_str(&mut cli_tx, s.as_str());
+                                } else if k == "max_tilt" {
+                                    if (5.0..=90.0).contains(&value) {
+                                        ctrl.tilt_max = value;
+                                        uart_write_str(&mut *cli_tx, "\r\n[OK] max_tilt set\r\n> ");
+                                    } else {
+                                        uart_write_str(&mut *cli_tx, "\r\n[ERR] max_tilt range 5~90 deg\r\n> ");
                                     }
-                                    (Some(bs), Some(ax)) => {
-                                        let (label, cur) = match bs {
-                                            BiasSensor::Gyro => ("gyro", imu.gyro_bias()),
-                                            BiasSensor::Accel => ("accel", imu.accel_bias()),
-                                        };
-                                        let mut nb = cur;
-                                        match ax {
-                                            cli::Axis::Roll => nb.x = value,
-                                            cli::Axis::Pitch => nb.y = value,
-                                            cli::Axis::Yaw => nb.z = value,
-                                        }
-                                        match bs {
-                                            BiasSensor::Gyro => imu.set_gyro_bias(&nb),
-                                            BiasSensor::Accel => imu.set_accel_bias(&nb),
-                                        }
-                                        let mut s = String::<64>::new();
-                                        let _ = write!(s, "\r\n[OK] {} bias set\r\n> ", label);
-                                        uart_write_str(&mut cli_tx, s.as_str());
-                                    }
-                                }
-                            }
-                            Some(CliCmd::Calib { sensor }) => {
-                                if !imu_ok {
-                                    uart_write_str(&mut cli_tx, "\r\n[ERR] no IMU\r\n> ");
+                                } else if k == "takeoff_thr" || k == "land_rate" {
+                                    uart_write_str(&mut *cli_tx, "\r\n[ERR] read-only for now (const cfg)\r\n> ");
                                 } else {
-                                    uart_write_str(&mut cli_tx, "\r\n[...] calibrating, keep still (~2.5s)\r\n");
-                                    let r = match sensor {
-                                        CalibSensor::Gyro => imu.calibrate_gyro(500, &mut delay),
-                                        CalibSensor::Accel => imu.calibrate_accel(500, &mut delay),
-                                    };
-                                    match r {
-                                        Ok(()) => uart_write_str(&mut cli_tx, "[OK] calibrated\r\n> "),
-                                        Err(_) => uart_write_str(&mut cli_tx, "[ERR] calib failed (IMU read err)\r\n> "),
-                                    }
+                                    uart_write_str(&mut *cli_tx, "\r\n[ERR] unknown key (try 'config list')\r\n> ");
                                 }
                             }
-                            Some(CliCmd::Config { action }) => match action {
-                                cli::ConfigAction::Show => {
-                                    let mut s = String::<256>::new();
+                        }
+                        Some(CliCmd::Alt { action }) => {
+                            let mut s = String::<96>::new();
+                            match action {
+                                cli::AltAction::Query => {
                                     let _ = write!(
                                         s,
-                                        "\r\nConfig:\r\n  hover_thr={:.2}\r\n  max_tilt={:.1}\r\n  takeoff_thr={:.2}\r\n  land_rate={:.2}\r\n  mode={} imu={} bat={:.2}V\r\n> ",
-                                        ctrl.mixer.cfg.throttle_hover,
-                                        config::CFG_QUAD_MAX_TILT_EMERGENCY,
-                                        config::CFG_TAKEOFF_THROTTLE,
-                                        config::CFG_LANDING_DESCENT_RATE,
-                                        if ctrl.att_ctrl.mode() == pacer_core::attitude::AttMode::Rate { "RATE" } else { "ANGLE" },
-                                        imu_ok as u8,
-                                        ctrl.battery_v
+                                        "\r\nalt: {} target={:.2} z={:.2} vz={:.2} tof={} out={:.2}\r\n> ",
+                                        if ctrl.alt_hold.enabled { "ENGAGED" } else { "OFF" },
+                                        ctrl.alt_hold.target,
+                                        ctrl.alt_est.z,
+                                        ctrl.alt_est.vz,
+                                        ctrl.alt_est.valid as u8,
+                                        ctrl.alt_hold.output
                                     );
-                                    uart_write_str(&mut cli_tx, s.as_str());
                                 }
-                                cli::ConfigAction::List => {
-                                    uart_write_str(&mut cli_tx, "\r\nwritable: hover_thr max_tilt takeoff_thr land_rate\r\n> ");
-                                }
-                                cli::ConfigAction::Set(key, value) => {
-                                    let k = key.as_str();
-                                    if k == "hover_thr" {
-                                        if (0.0..=1.0).contains(&value) {
-                                            ctrl.mixer.cfg.throttle_hover = value;
-                                            uart_write_str(&mut cli_tx, "\r\n[OK] hover_thr set\r\n> ");
-                                        } else {
-                                            uart_write_str(&mut cli_tx, "\r\n[ERR] hover_thr range 0.0~1.0\r\n> ");
-                                        }
-                                    } else if k == "max_tilt" {
-                                        if (5.0..=90.0).contains(&value) {
-                                            ctrl.tilt_max = value;
-                                            uart_write_str(&mut cli_tx, "\r\n[OK] max_tilt set\r\n> ");
-                                        } else {
-                                            uart_write_str(&mut cli_tx, "\r\n[ERR] max_tilt range 5~90 deg\r\n> ");
-                                        }
-                                    } else if k == "takeoff_thr" || k == "land_rate" {
-                                        uart_write_str(&mut cli_tx, "\r\n[ERR] read-only for now (const cfg)\r\n> ");
+                                cli::AltAction::Engage => {
+                                    if !ctrl.alt_est.valid {
+                                        let _ = write!(s, "\r\n[ERR] no fresh ToF, cannot engage\r\n> ");
                                     } else {
-                                        uart_write_str(&mut cli_tx, "\r\n[ERR] unknown key (try 'config list')\r\n> ");
+                                        ctrl.engage_alt_hold();
+                                        let _ = write!(s, "\r\n[OK] alt hold @ {:.2}m\r\n> ", ctrl.alt_hold.target);
                                     }
                                 }
-                            }
-                            Some(CliCmd::Alt { action }) => {
-                                let mut s = String::<96>::new();
-                                match action {
-                                    cli::AltAction::Query => {
-                                        let _ = write!(
-                                            s,
-                                            "\r\nalt: {} target={:.2} z={:.2} vz={:.2} tof={} out={:.2}\r\n> ",
-                                            if ctrl.alt_hold.enabled { "ENGAGED" } else { "OFF" },
-                                            ctrl.alt_hold.target,
-                                            ctrl.alt_est.z,
-                                            ctrl.alt_est.vz,
-                                            ctrl.alt_est.valid as u8,
-                                            ctrl.alt_hold.output
-                                        );
-                                    }
-                                    cli::AltAction::Engage => {
-                                        if !ctrl.alt_est.valid {
-                                            let _ = write!(s, "\r\n[ERR] no fresh ToF, cannot engage\r\n> ");
-                                        } else {
-                                            ctrl.engage_alt_hold();
-                                            let _ = write!(s, "\r\n[OK] alt hold @ {:.2}m\r\n> ", ctrl.alt_hold.target);
-                                        }
-                                    }
-                                    cli::AltAction::Disengage => {
-                                        ctrl.disengage_alt_hold();
-                                        let _ = write!(s, "\r\n[OK] alt hold off\r\n> ");
-                                    }
-                                    cli::AltAction::Nudge(d) => {
-                                        ctrl.nudge_altitude(d);
-                                        let _ = write!(s, "\r\n[OK] target {:.2}m\r\n> ", ctrl.alt_hold.target);
-                                    }
+                                cli::AltAction::Disengage => {
+                                    ctrl.disengage_alt_hold();
+                                    let _ = write!(s, "\r\n[OK] alt hold off\r\n> ");
                                 }
-                                uart_write_str(&mut cli_tx, s.as_str());
+                                cli::AltAction::Nudge(d) => {
+                                    ctrl.nudge_altitude(d);
+                                    let _ = write!(s, "\r\n[OK] target {:.2}m\r\n> ", ctrl.alt_hold.target);
+                                }
                             }
-                            Some(CliCmd::Unknown(name)) => {
-                                let mut s = String::<48>::new();
-                                let _ = write!(s, "\r\n? unknown: {}\r\n> ", name.as_str());
-                                uart_write_str(&mut cli_tx, s.as_str());
-                            }
-                            Some(CliCmd::Mem) => {
-                                uart_write_str(&mut cli_tx, "\r\nmem: n/a (no-malloc)\r\n> ");
-                            }
-                            None => uart_write_str(&mut cli_tx, "?\r\n> "),
+                            uart_write_str(&mut *cli_tx, s.as_str());
                         }
-            } else if (b == b'\r' || b == b'\n') && cli_line.is_empty() {
-                uart_write_str(&mut cli_tx, "> ");
-            }
-        }
-
-        /* --- USART3: 双解析器 (遥控帧 0xAA55 / 命令帧 0xAA5A) --- */
-        while let Ok(b) = remote_rx.read() {
-            if fsm.push_byte(b) {
-                // 遥控帧完成 — 命令已在 fsm.cmd
-            }
-            if cmd_parser.push_byte(b).is_some() {
-                uart_write_str(&mut cli_tx, "[RC] cmd frame received\r\n> ");
-            }
-        }
-
-        /* --- IMU 读取 (400Hz) --- */
-        let mut sample: Option<pacer_core::imu_types::ImuSample> = None;
-        if imu_ok {
-            let mut s = pacer_core::imu_types::ImuSample::default();
-            match imu.read(&mut s) {
-                Ok(()) => sample = Some(s),
-                Err(_) => {
-                    imu_err_count += 1;
-                    if imu_err_count % config::CFG_IMU_SAMPLE_HZ as u32 == 1 {
-                        uart_write_str(&mut cli_tx, "PACER IMU READ ERR\r\n");
+                        Some(CliCmd::Unknown(name)) => {
+                            let mut s = String::<48>::new();
+                            let _ = write!(s, "\r\n? unknown: {}\r\n> ", name.as_str());
+                            uart_write_str(&mut *cli_tx, s.as_str());
+                        }
+                        Some(CliCmd::Mem) => {
+                            uart_write_str(&mut *cli_tx, "\r\nmem: n/a (no-malloc)\r\n> ");
+                        }
+                        None => uart_write_str(&mut *cli_tx, "?\r\n> "),
                     }
+        } else if (b == b'\r' || b == b'\n') && cli_line.is_empty() {
+            uart_write_str(&mut *cli_tx, "> ");
+        }
+    }
+
+    /* --- USART3: 双解析器 (遥控帧 0xAA55 / 命令帧 0xAA5A) --- */
+    while let Ok(b) = remote_rx.read() {
+        if fsm.push_byte(b) {
+            // 遥控帧完成 — 命令已在 fsm.cmd
+        }
+        if cmd_parser.push_byte(b).is_some() {
+            uart_write_str(&mut *cli_tx, "[RC] cmd frame received\r\n> ");
+        }
+    }
+
+    /* --- IMU 读取 (400Hz) --- */
+    let mut sample: Option<pacer_core::imu_types::ImuSample> = None;
+    if imu_ok {
+        let mut s = pacer_core::imu_types::ImuSample::default();
+        match imu.read(&mut s) {
+            Ok(()) => sample = Some(s),
+            Err(_) => {
+                imu_err_count += 1;
+                if imu_err_count % config::CFG_IMU_SAMPLE_HZ as u32 == 1 {
+                    uart_write_str(&mut *cli_tx, "PACER IMU READ ERR\r\n");
                 }
             }
         }
+    }
 
-        /* --- 电池 (10Hz 节流) --- */
-        let mut bat_raw: Option<u16> = None;
-        if tick % (config::CFG_CONTROL_HZ / config::CFG_BATTERY_SAMPLE_HZ) == 0 {
-            if let Ok(raw) = <adc::Adc<_, adc::Enabled> as embedded_hal::adc::OneShot<
-                stm32h7xx_hal::device::ADC1,
-                u32,
-                _,
-            >>::read(&mut adc, &mut bat_pin)
-            {
-                bat_raw = Some(raw as u16);
-            }
+    /* --- 电池 (10Hz 节流) --- */
+    let mut bat_raw: Option<u16> = None;
+    if tick % (config::CFG_CONTROL_HZ / config::CFG_BATTERY_SAMPLE_HZ) == 0 {
+        if let Ok(raw) = <adc::Adc<_, adc::Enabled> as embedded_hal::adc::OneShot<
+            stm32h7xx_hal::device::ADC1,
+            u32,
+            _,
+        >>::read(&mut *adc, &mut *bat_pin)
+        {
+            bat_raw = Some(raw as u16);
         }
+    }
 
-        /* --- 遥测流发送 (telem on @ telem_hz, 二进制帧 0xAA 0xA5 → USART1) --- */
-        if telem_enabled {
-            let interval_ticks = (config::CFG_CONTROL_HZ as u32) / (telem_hz as u32).max(1);
-            let elapsed = tick.wrapping_sub(telem_last_tick);
-            if elapsed >= interval_ticks.max(1) {
-                telem_last_tick = tick;
-                let att = ctrl.filter.attitude();
-                let data = pacer_core::telemetry::TelemetryData {
-                    roll_deg: att.roll,
-                    pitch_deg: att.pitch,
-                    yaw_deg: att.yaw,
-                    throttle: ctrl.att_ctrl.output.throttle,
-                    voltage: ctrl.battery_v,
-                    armed: ctrl.flight.state == FlightState::Armed || ctrl.flight.state == FlightState::Flying,
-                    flying: ctrl.flight.state == FlightState::Flying,
-                    emergency: ctrl.flight.state == FlightState::Emergency,
-                    imu_ok,
-                };
-                pacer_core::telemetry::telemetry_encode(&mut telem_frame, &data);
-                for b in telem_frame {
-                    let _ = nb::block!(cli_tx.write(b));
-                }
-            }
-        }
-
-        /* --- 状态上报 (~1Hz) --- */
-        status_count += 1;
-        if status_count >= STATUS_EVERY {
-            status_count = 0;
+    /* --- 遥测流发送 (telem on @ telem_hz, 二进制帧 0xAA 0xA5 → USART1) --- */
+    if telem_enabled {
+        let interval_ticks = (config::CFG_CONTROL_HZ as u32) / (telem_hz as u32).max(1);
+        let elapsed = tick.wrapping_sub(telem_last_tick);
+        if elapsed >= interval_ticks.max(1) {
+            telem_last_tick = tick;
             let att = ctrl.filter.attitude();
-            let st = voltage_to_status(ctrl.battery_v);
-            let st_str = match st {
-                BatteryStatus::Ok => "OK",
-                BatteryStatus::Warning => "WARN",
-                BatteryStatus::Critical => "CRIT",
+            let data = pacer_core::telemetry::TelemetryData {
+                roll_deg: att.roll,
+                pitch_deg: att.pitch,
+                yaw_deg: att.yaw,
+                throttle: ctrl.att_ctrl.output.throttle,
+                voltage: ctrl.battery_v,
+                armed: ctrl.flight.state == FlightState::Armed || ctrl.flight.state == FlightState::Flying,
+                flying: ctrl.flight.state == FlightState::Flying,
+                emergency: ctrl.flight.state == FlightState::Emergency,
+                imu_ok,
             };
-            let stats = fsm.stats();
-            let mut s = String::<160>::new();
-            let _ = write!(
-                s,
-                "[STATUS] t={} R={} P={} Y={} imu={} bat={:.2}V {} rc={} drops={}\r\n",
-                tick / STATUS_EVERY,
-                att.roll as i32,
-                att.pitch as i32,
-                att.yaw as i32,
-                imu_ok as u8,
-                ctrl.battery_v,
-                st_str,
-                stats.frame_count,
-                stats.drop_count
-            );
-            uart_write_str(&mut cli_tx, s.as_str());
-        }
-
-        /* --- LED: IMU OK 慢闪 (1s), NO IMU 快闪 --- */
-        let phase = (tick / LED_TICK) % 20;
-        if imu_ok {
-            if phase < 10 {
-                led.set_high();
-            } else {
-                led.set_low();
+            pacer_core::telemetry::telemetry_encode(&mut *telem_frame, &data);
+            for b in telem_frame.iter().copied() {
+                let _ = nb::block!(cli_tx.write(b));
             }
-        } else if phase % 2 == 0 {
+        }
+    }
+
+    /* --- 状态上报 (~1Hz) --- */
+    status_count += 1;
+    if status_count >= STATUS_EVERY {
+        status_count = 0;
+        let att = ctrl.filter.attitude();
+        let st = voltage_to_status(ctrl.battery_v);
+        let st_str = match st {
+            BatteryStatus::Ok => "OK",
+            BatteryStatus::Warning => "WARN",
+            BatteryStatus::Critical => "CRIT",
+        };
+        let stats = fsm.stats();
+        let mut s = String::<160>::new();
+        let _ = write!(
+            s,
+            "[STATUS] t={} R={} P={} Y={} imu={} bat={:.2}V {} rc={} drops={}\r\n",
+            tick / STATUS_EVERY,
+            att.roll as i32,
+            att.pitch as i32,
+            att.yaw as i32,
+            imu_ok as u8,
+            ctrl.battery_v,
+            st_str,
+            stats.frame_count,
+            stats.drop_count
+        );
+        uart_write_str(&mut *cli_tx, s.as_str());
+    }
+
+    /* --- LED: IMU OK 慢闪 (1s), NO IMU 快闪 --- */
+    let phase = (tick / LED_TICK) % 20;
+    if imu_ok {
+        if phase < 10 {
             led.set_high();
         } else {
             led.set_low();
         }
+    } else if phase % 2 == 0 {
+        led.set_high();
+    } else {
+        led.set_low();
+    }
 
-        /* --- 控制闭环：一拍完整逻辑在 pacer-core::control::step --- */
-        {
-            let rc = fsm.cmd();
-            let out = ctrl.step(
-                TickInput {
-                    sample,
-                    rc: pacer_core::flight::RemoteCmd {
-                        throttle: rc.throttle,
-                        roll: rc.roll,
-                        pitch: rc.pitch,
-                        yaw: rc.yaw,
-                    },
-                    remote_valid: rc.valid,
-                    battery_raw: bat_raw,
-                    // 还没装 ToF：定高逻辑已就绪，传感器接上后把这里换成实测值即可
-                    tof_mm: None,
+    /* --- 控制闭环：一拍完整逻辑在 pacer-core::control::step --- */
+    {
+        let rc = fsm.cmd();
+        let out = ctrl.step(
+            TickInput {
+                sample,
+                rc: pacer_core::flight::RemoteCmd {
+                    throttle: rc.throttle,
+                    roll: rc.roll,
+                    pitch: rc.pitch,
+                    yaw: rc.yaw,
                 },
-                CONTROL_DT,
-            );
-            esc_set!(ch_fl, ch_fr, ch_rl, ch_rr, &out.motors);
-        }
+                remote_valid: rc.valid,
+                battery_raw: bat_raw,
+                // 还没装 ToF：定高逻辑已就绪，传感器接上后把这里换成实测值即可
+                tof_mm: None,
+            },
+            CONTROL_DT,
+        );
+        esc_set!(ch_fl, ch_fr, ch_rl, ch_rr, &out.motors);
+    }
 
-        DelayUs::delay_us(&mut delay, LOOP_US);
+        // ---- 标量状态写回 (下一次中断仍要延续) ----
+        *tick_ref = tick;
+        *status_count_ref = status_count;
+        *imu_err_count_ref = imu_err_count;
+        *telem_enabled_ref = telem_enabled;
+        *telem_hz_ref = telem_hz;
+        *telem_last_tick_ref = telem_last_tick;
     }
 }

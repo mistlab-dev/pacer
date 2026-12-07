@@ -20,3 +20,4 @@ libm = "0.2"
 panic-halt = "0.2"
 heapless = "0.8"
 nb = "1.1"
+rtic = { version = "2.4.0", features = ["thumbv7-backend"] }
