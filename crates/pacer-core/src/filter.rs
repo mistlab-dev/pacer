@@ -131,8 +131,8 @@ impl Filter {
         let mut ax = s.accel.x;
         let mut ay = s.accel.y;
         let mut az = s.accel.z;
-        let mut mx = s.mag.x;
-        let mut my = s.mag.y;
+        let mx = s.mag.x;
+        let my = s.mag.y;
         let mz = s.mag.z;
 
         /* 有磁力计数据才做磁融合 */
