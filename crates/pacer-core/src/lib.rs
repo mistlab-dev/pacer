@@ -11,6 +11,7 @@ extern crate std;
 pub mod altitude;
 pub mod attitude;
 pub mod battery;
+pub mod bias_store;
 pub mod cmd_frame;
 pub mod cli;
 pub mod config;

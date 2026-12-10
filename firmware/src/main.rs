@@ -28,6 +28,7 @@ use pacer_core::control::{ControlLoop, TickInput};
 use pacer_core::flight::FlightState;
 #[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
+use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
 #[allow(unused_imports)]
 use pacer_core::icm20948::{DelayUs, I2cDev, Icm20948};
 #[allow(unused_imports)]
@@ -50,6 +51,50 @@ const LOOP_US: u32 = config::CFG_CONTROL_INTERVAL_US;
 const STATUS_EVERY: u32 = 400; // ~1s @400Hz
 const LED_TICK: u32 = config::CFG_CONTROL_HZ / 10; // 10Hz
 
+/* ---- IMU 零偏持久化 ----
+ * 记录格式见 pacer-core::bias_store (magic + version + gyro/accel bias + CRC32, 36B)。
+ * 存放位置: flash bank2 起始扇区 (0x0810_0000, H743 dual-bank 时);
+ * 单 bank 配置则退回 bank1 末扇区 (0x081E_0000, memory.x 已把该扇区从链接分配中排除)。
+ * 两个位置都远离程序区。上电读回 CRC 校验通过 → 跳过静态标定。
+ */
+const BIAS_OFFSET_DUAL: usize = 0; // bank2 首扇区 (bank 内偏移)
+const BIAS_SECTOR_DUAL: u8 = 0;
+const BIAS_OFFSET_SINGLE: usize = 0x1_E0000; // bank1 末扇区
+const BIAS_SECTOR_SINGLE: u8 = 15;
+
+/// 把当前 IMU 零偏写入 flash 持久化扇区
+/// (扇区擦除期间 hal 内部自旋、无法喂狗, 先临时放宽 IWDG 超时)
+fn bias_flash_save(
+    bank: &mut stm32h7xx_hal::flash::LockedFlashBank,
+    offset: usize,
+    sector: u8,
+    rec: &BiasRecord,
+) -> Result<(), ()> {
+    iwdg_slow();
+    let r = (|| {
+        let mut un = bank.unlocked();
+        un.erase_sector(sector).map_err(|_| ())?;
+        un.program(offset, rec.encode().iter()).map_err(|_| ())
+    })();
+    iwdg_restore();
+    r
+}
+
+/// 从 flash 读回零偏记录 (magic/version/CRC 校验, 失败返回 None)
+fn bias_flash_load(
+    bank: &stm32h7xx_hal::flash::LockedFlashBank,
+    offset: usize,
+) -> Option<BiasRecord> {
+    let data = bank.read_all();
+    if offset + BIAS_RECORD_SIZE > data.len() {
+        return None;
+    }
+    let mut buf = [0u8; BIAS_RECORD_SIZE];
+    buf.copy_from_slice(&data[offset..offset + BIAS_RECORD_SIZE]);
+    BiasRecord::decode(&buf)
+}
+
+
 /* ---- IWDG: 独立看门狗 500 ms ----
  * LSI 32 kHz, PR = /4 → 8 kHz, RLR = 4000 → 0.5 s。
  * stm32h7xx-hal 0.16 没有 IWDG 封装, 直接写 pac 寄存器:
@@ -68,6 +113,30 @@ fn iwdg() -> &'static pac::iwdg::RegisterBlock {
 #[inline(always)]
 fn iwdg_feed() {
     iwdg().kr.write(|w| w.key().reset());
+}
+
+/// 临时把 IWDG 超时拉到 ~131s (flash 扇区擦除典型 ~1s, hal 内部自旋无法中途喂狗)
+fn iwdg_slow() {
+    let r = iwdg();
+    r.kr.write(|w| w.key().reset()); // KR = 0x5555 解锁 PR/RLR
+    while r.sr.read().pvu().bit_is_set() {}
+    r.pr.write(|w| w.pr().divide_by256()); // 32 kHz / 256 = 125 Hz
+    while r.sr.read().pvu().bit_is_set() {}
+    r.rlr.write(|w| unsafe { w.bits(0xFFF) }); // 4095 / 125 Hz ≈ 32.7 s
+    while r.sr.read().rvu().bit_is_set() {}
+    r.kr.write(|w| w.key().reset());
+}
+
+/// 恢复正常 IWDG 超时 (500ms) 并装满计数
+fn iwdg_restore() {
+    let r = iwdg();
+    r.kr.write(|w| w.key().reset()); // KR = 0x5555 解锁 PR/RLR
+    while r.sr.read().pvu().bit_is_set() {}
+    r.pr.write(|w| w.pr().divide_by4()); // 8 kHz
+    while r.sr.read().pvu().bit_is_set() {}
+    r.rlr.write(|w| unsafe { w.bits(IWDG_RELOAD) });
+    while r.sr.read().rvu().bit_is_set() {}
+    r.kr.write(|w| w.key().reset());
 }
 
 /// 启动 IWDG。启动后关不掉, 所以放在时钟就绪之后、外设初始化之前;
@@ -202,6 +271,9 @@ mod app {
         telem_last_tick: u32,
         telem_frame: [u8; pacer_core::telemetry::TELEM_FRAME_SIZE],
         delay: BusyDelay,
+        bias_bank: stm32h7xx_hal::flash::LockedFlashBank,
+        bias_off: usize,
+        bias_sec: u8,
     }
 
 
@@ -291,10 +363,30 @@ mod app {
     ));
     let mut imu = Icm20948::new(hal_i2c);
     let imu_ok = imu.init(&mut delay, 400, 8, 1000).is_ok();
+
+    // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ----
+    let (bank1, bank2) = dp.FLASH.split();
+    let (mut bias_bank, bias_off, bias_sec) = match bank2 {
+        Some(b) => (b, BIAS_OFFSET_DUAL, BIAS_SECTOR_DUAL),
+        None => (bank1, BIAS_OFFSET_SINGLE, BIAS_SECTOR_SINGLE),
+    };
+
     if imu_ok {
-        imu.calibrate_gyro(500, &mut delay).ok();
-        imu.calibrate_accel(500, &mut delay).ok();
-        uart_write_str(&mut cli_tx, "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
+        if let Some(rec) = bias_flash_load(&bias_bank, bias_off) {
+            // 有效记录: 直接加载, 免去上电静置标定
+            imu.set_gyro_bias(&rec.gyro);
+            imu.set_accel_bias(&rec.accel);
+            uart_write_str(&mut cli_tx, "PACER IMU OK\r\nPACER IMU CAL LOADED\r\n");
+        } else {
+            // 无有效记录: 常规上电标定 (需静置 ~2.5s) 并立即落盘
+            let g_ok = imu.calibrate_gyro(500, &mut delay).is_ok();
+            let a_ok = imu.calibrate_accel(500, &mut delay).is_ok();
+            if g_ok && a_ok {
+                let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
+                let _ = bias_flash_save(&mut bias_bank, bias_off, bias_sec, &rec);
+            }
+            uart_write_str(&mut cli_tx, "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
+        }
     } else {
         uart_write_str(&mut cli_tx, "PACER NO IMU\r\n");
     }
@@ -389,6 +481,9 @@ mod app {
             telem_last_tick,
             telem_frame,
             delay,
+            bias_bank,
+            bias_off,
+            bias_sec,
         },
     )
     }
@@ -397,7 +492,7 @@ mod app {
     #[task(local = [led, cli_tx, cli_rx, remote_rx, imu, imu_ok, ctrl,
         ch_fl, ch_fr, ch_rl, ch_rr, adc, bat_pin, fsm, cmd_parser, cli_line,
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
-        telem_last_tick, telem_frame, delay], binds = TIM2, priority = 1)]
+        telem_last_tick, telem_frame, delay, bias_bank, bias_off, bias_sec], binds = TIM2, priority = 1)]
     fn ctrl_tick(ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -426,6 +521,9 @@ mod app {
             telem_last_tick: telem_last_tick_ref,
             telem_frame,
             delay,
+            bias_bank,
+            bias_off: bias_off_ref,
+            bias_sec: bias_sec_ref,
         } = ctx.local;
         // 标量状态取拷贝, 任务尾部写回; 其余资源直接用引用绑定
         let mut tick: u32 = *tick_ref;
@@ -678,6 +776,10 @@ mod app {
                                     uart_write_str(&mut *cli_tx, s.as_str());
                                 }
                                 (Some(bs), Some(ax)) => {
+                                    if ctrl.flight.state != FlightState::Disarmed {
+                                        // 写 flash 期间控制环阻塞 ~1s, 仅地面允许
+                                        uart_write_str(&mut *cli_tx, "\r\n[ERR] not disarmed\r\n> ");
+                                    } else {
                                     let (label, cur) = match bs {
                                         BiasSensor::Gyro => ("gyro", imu.gyro_bias()),
                                         BiasSensor::Accel => ("accel", imu.accel_bias()),
@@ -692,15 +794,23 @@ mod app {
                                         BiasSensor::Gyro => imu.set_gyro_bias(&nb),
                                         BiasSensor::Accel => imu.set_accel_bias(&nb),
                                     }
-                                    let mut s = String::<64>::new();
-                                    let _ = write!(s, "\r\n[OK] {} bias set\r\n> ", label);
+                                    // 立即持久化 (flash 坏/写失败只影响下次上电, 不影响本次)
+                                    let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
+                                    let sv = bias_flash_save(bias_bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok();
+                                    let mut s = String::<80>::new();
+                                    let _ = write!(s, "\r\n[OK] {} bias set{}\r\n> ", label,
+                                        if sv { " (saved)" } else { " (flash save FAILED)" });
                                     uart_write_str(&mut *cli_tx, s.as_str());
+                                    }
                                 }
                             }
                         }
                         Some(CliCmd::Calib { sensor }) => {
                             if !imu_ok {
                                 uart_write_str(&mut *cli_tx, "\r\n[ERR] no IMU\r\n> ");
+                            } else if ctrl.flight.state != FlightState::Disarmed {
+                                // 阻塞标定 + flash 擦除会把 400Hz 控制环冻结数秒, 仅地面允许
+                                uart_write_str(&mut *cli_tx, "\r\n[ERR] not disarmed\r\n> ");
                             } else {
                                 uart_write_str(&mut *cli_tx, "\r\n[...] calibrating, keep still (~2.5s)\r\n");
                                 let r = match sensor {
@@ -708,7 +818,14 @@ mod app {
                                     CalibSensor::Accel => imu.calibrate_accel(500, &mut *delay),
                                 };
                                 match r {
-                                    Ok(()) => uart_write_str(&mut *cli_tx, "[OK] calibrated\r\n> "),
+                                    Ok(()) => {
+                                        let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
+                                        let sv = bias_flash_save(bias_bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok();
+                                        let mut s = String::<80>::new();
+                                        let _ = write!(s, "[OK] calibrated{}\r\n> ",
+                                            if sv { " (saved)" } else { " (flash save FAILED)" });
+                                        uart_write_str(&mut *cli_tx, s.as_str());
+                                    }
                                     Err(_) => uart_write_str(&mut *cli_tx, "[ERR] calib failed (IMU read err)\r\n> "),
                                 }
                             }
