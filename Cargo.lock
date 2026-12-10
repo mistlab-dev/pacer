@@ -220,6 +220,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pacer-replay"
+version = "4.0.0"
+dependencies = [
+ "pacer-core",
+]
+
+[[package]]
 name = "pacer-sim"
 version = "4.0.0"
 dependencies = [

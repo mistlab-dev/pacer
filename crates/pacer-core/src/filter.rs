@@ -189,6 +189,13 @@ impl Filter {
         self.gyro_bias
     }
 
+    /// 预置陀螺残余 bias 种子（dps）。对应固件"flash bias 持久化"场景：
+    /// 上电把上次标定值种进来，在线估计只追温度漂移的慢残余。
+    /// 不改变估计逻辑本身（后续 EMA 照常迭代）。
+    pub fn set_gyro_bias_seed(&mut self, bias_dps: Vec3) {
+        self.gyro_bias = bias_dps;
+    }
+
     /// 对应 C `filter_get_attitude`
     pub fn attitude(&self) -> Attitude {
         self.att
@@ -789,5 +796,47 @@ mod tests {
             with,
             without
         );
+    }
+
+    /// PX4 真实日志回放暴露的场景：静止 + 残余 bias 0.87°/s（axis1，接近
+    /// 静止判据 1dps 边界）。bias_adapt 的 EMA(tau=20s) 应在 ~40s 内收敛，
+    /// 把 pitch 稳态误差压到 1° 内。稳态误差 = f(beta 与 bias 的拉锯)。
+    #[test]
+    fn madgwick_bias_adapt_converges_with_realistic_gyro_drift() {
+        let mut f = Filter::new(FilterConfig::default());
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, 9.80665),
+            gyro: Vec3::new(0.0, 0.87, 0.0), // PX4 日志 2eb639d6 落地段实测
+            mag: Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        let dt = 1.0 / 400.0;
+        // 60s
+        let mut final_err = 0.0f32;
+        for i in 0..4000 * 60 {
+            s.timestamp_us = i * 2500;
+            let att = f.update(&s, dt);
+            if i >= 4000 * 60 - 400 {
+                final_err = final_err.max(att.pitch.abs());
+            }
+        }
+        // EMA tau=20s、bias 初值 0：60s 后估计 ≈ 0.87*(1-e^-3) ≈ 0.83，
+        // 残余漂移 0.04°/s，pitch 稳态误差应 < 1°
+        assert!(
+            final_err < 1.0,
+            "60s 后 pitch 误差应 <1°（bias_adapt 收敛）: {}°",
+            final_err
+        );
+    }
+
+    /// set_gyro_bias_seed：flash bias 持久化场景，种子直接生效
+    #[test]
+    fn bias_seed_takes_effect() {
+        let mut f = Filter::new(FilterConfig::default());
+        f.set_gyro_bias_seed(Vec3::new(0.1, 0.2, 0.3));
+        let b = f.gyro_bias_estimate();
+        assert!((b.x - 0.1).abs() < 1e-6 && (b.y - 0.2).abs() < 1e-6 && (b.z - 0.3).abs() < 1e-6);
     }
 }

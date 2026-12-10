@@ -1,0 +1,12 @@
+[package]
+name = "pacer-replay"
+version.workspace = true
+edition.workspace = true
+description = "PX4 真实飞行日志回放：把 ulog 导出的 IMU CSV 喂进 pacer-core 融合管线，与 PX4 EKF 输出对比"
+
+[dependencies]
+pacer-core = { path = "../pacer-core" }
+
+[[bin]]
+name = "pacer-replay"
+path = "src/main.rs"

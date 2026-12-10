@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/pacer-core",
     "crates/pacer-sim",
+    "crates/pacer-replay",
     "firmware",
 ]
 
