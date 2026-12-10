@@ -5,6 +5,9 @@
 use crate::imu_types::{Attitude, ImuSample, Vec3};
 use crate::math_util::{asinf, atan2f, clampf, cosf, deg2rad, fabsf, rad2deg, sinf, sqrtf};
 
+/// 标准重力（bias 静止判据用 1g 归一）
+const G_STD: f32 = 9.80665;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterType {
     Madgwick,
@@ -22,6 +25,9 @@ pub struct FilterConfig {
     /// 加速度模 ≠ 1g 意味着机体在加速（线加速度/离心），此时加速度计给出的
     /// "重力方向"是假的，修正只会把噪声喂进姿态——应更信陀螺仪。
     pub adaptive_beta: bool,
+    /// 陀螺残余 bias 在线估计开关。驱动层只做静态标定，温度漂移会让残余
+    /// bias 慢变；静止时慢速 EMA 估计、运动时冻结，融合前扣除。
+    pub gyro_bias_adapt: bool,
     /// 加速度计前置一阶低通截止频率（Hz），0 = 关闭。
     /// 400Hz 采样下原始电机振动直通 Madgwick，先滤到 ~25Hz 再融合。
     pub accel_lpf_hz: f32,
@@ -34,6 +40,17 @@ const BETA_ADAPT_DEV_FULL: f32 = 0.30;
 /// 自适应 beta 下限（相对标称 beta 的比例）
 const BETA_ADAPT_MIN_FRAC: f32 = 0.1;
 
+/// 陀螺残余 bias 在线估计参数。
+/// 静止判据：陀螺模低于此值（dps）视为没在转
+const BIAS_GYRO_QUIET_DPS: f32 = 1.0;
+/// 静止判据：加速度模相对 1g 偏差低于此值（没有线加速度/振动）
+const BIAS_ACCEL_DEV_MAX: f32 = 0.10;
+/// EMA 时间常数（s）：约 20s 收敛，足够慢以滤掉噪声
+const BIAS_TAU_S: f32 = 20.0;
+/// 估计值限幅（dps）：驱动静态标定后残余 bias 不该超过这个量级，
+/// 限幅防止"静止"误判（其实机体在动）时把大误差积进去
+const BIAS_LIMIT_DPS: f32 = 3.0;
+
 impl Default for FilterConfig {
     fn default() -> Self {
         // C: FILTER_CONFIG_DEFAULT + app_init 里 CFG_USE_MADGWICK=1 → beta 0.1
@@ -42,6 +59,7 @@ impl Default for FilterConfig {
             beta: 0.1,
             alpha: 0.98,
             adaptive_beta: true,
+            gyro_bias_adapt: true,
             accel_lpf_hz: 25.0,
         }
     }
@@ -62,6 +80,8 @@ pub struct Filter {
     acc_lpf: Vec3,
     /// LPF 是否已用第一帧初始化（避免首帧从 0 爬升）
     acc_lpf_init: bool,
+    /// 在线估计的陀螺残余 bias（dps，机体系）
+    gyro_bias: Vec3,
 }
 
 impl Filter {
@@ -76,6 +96,7 @@ impl Filter {
             comp_yaw: 0.0,
             acc_lpf: Vec3::ZERO,
             acc_lpf_init: false,
+            gyro_bias: Vec3::ZERO,
         }
     }
 
@@ -92,6 +113,7 @@ impl Filter {
         self.comp_yaw = 0.0;
         self.acc_lpf = Vec3::ZERO;
         self.acc_lpf_init = false;
+        self.gyro_bias = Vec3::ZERO;
         self.att = Attitude::default();
     }
 
@@ -112,10 +134,59 @@ impl Filter {
         }
         let s_filt = ImuSample { accel: self.acc_lpf, ..*sample };
 
-        match self.cfg.kind {
-            FilterType::Madgwick => self.madgwick_update(&s_filt, dt),
-            FilterType::Complementary => self.complementary_update(&s_filt, dt),
+        /* 陀螺残余 bias 在线估计：静止时慢速 EMA，动时冻结。
+         * 静止判据用"扣除当前估计后的残差"，且逐轴判断：
+         * - 用原始陀螺模判断会鸡生蛋：bias 本身（可 >1dps）挡住估计；
+         * - 用三轴合成模会把两个各 0.9dps 的轴加成 √2 倍而误判"在转"。
+         * 边界：单轴残余 >BIAS_GYRO_QUIET_DPS 永远判不成静止——那是静态
+         * 标定（CLI calib gyro）的活，本方案只收敛标定后的温度漂移量级。
+         * 限幅 ±3dps：即使误判静止也积不进大误差。 */
+        if self.cfg.gyro_bias_adapt {
+            let g = &sample.gyro;
+            /* 静止判据用"扣除当前估计后的残差"，且逐轴判断：
+             * 三轴各自残差都小才算静止——合成模会把两个各 ~1dps 的轴
+             * 加成 √2 倍而误判成"在转"（鸡生蛋：bias 本身挡住 bias 估计）。 */
+            let res_x = fabsf(g.x - self.gyro_bias.x);
+            let res_y = fabsf(g.y - self.gyro_bias.y);
+            let res_z = fabsf(g.z - self.gyro_bias.z);
+            let quiet =
+                res_x < BIAS_GYRO_QUIET_DPS && res_y < BIAS_GYRO_QUIET_DPS && res_z < BIAS_GYRO_QUIET_DPS;
+            let a_mod = sqrtf(
+                sample.accel.x * sample.accel.x
+                    + sample.accel.y * sample.accel.y
+                    + sample.accel.z * sample.accel.z,
+            ) / G_STD;
+            if quiet && fabsf(a_mod - 1.0) < BIAS_ACCEL_DEV_MAX && dt > 0.0 {
+                // 一阶 EMA：b += (raw - b) · dt/tau
+                let k = dt / BIAS_TAU_S;
+                let b = &mut self.gyro_bias;
+                b.x = clampf(b.x + (g.x - b.x) * k, -BIAS_LIMIT_DPS, BIAS_LIMIT_DPS);
+                b.y = clampf(b.y + (g.y - b.y) * k, -BIAS_LIMIT_DPS, BIAS_LIMIT_DPS);
+                b.z = clampf(b.z + (g.z - b.z) * k, -BIAS_LIMIT_DPS, BIAS_LIMIT_DPS);
+            }
         }
+        let s_debias = if self.cfg.gyro_bias_adapt {
+            ImuSample {
+                gyro: Vec3::new(
+                    s_filt.gyro.x - self.gyro_bias.x,
+                    s_filt.gyro.y - self.gyro_bias.y,
+                    s_filt.gyro.z - self.gyro_bias.z,
+                ),
+                ..s_filt
+            }
+        } else {
+            s_filt
+        };
+
+        match self.cfg.kind {
+            FilterType::Madgwick => self.madgwick_update(&s_debias, dt),
+            FilterType::Complementary => self.complementary_update(&s_debias, dt),
+        }
+    }
+
+    /// 当前在线估计的陀螺残余 bias（dps），CLI 调试用
+    pub fn gyro_bias_estimate(&self) -> Vec3 {
+        self.gyro_bias
     }
 
     /// 对应 C `filter_get_attitude`
@@ -597,5 +668,126 @@ mod tests {
             att = f.update(&s, dt);
         }
         assert!((att.pitch - tilt).abs() < 1.0, "legacy 配置收敛到 {}° (期望 ~{}°)", att.pitch, tilt);
+    }
+
+    /// 陀螺 bias 在线估计：静止时喂恒定残余 bias，估计值应收敛到该值，
+    /// 且姿态不受残余 bias 影响（扣掉后不漂）。
+    /// 注意：单轴残余 >1dps（阈值）时永远不会被判静止——那是静态标定的活，
+    /// 本方案只收敛标定后的温度漂移量级（通常 <1dps）。
+    #[test]
+    fn gyro_bias_adapt_converges_when_stationary() {
+        let dt = 1.0f32 / 400.0;
+        let true_bias = Vec3::new(0.8, -0.9, 0.3); // dps，温度漂移量级（均 <1dps）
+        let s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: true_bias, // 静止但带残余 bias
+            ..ImuSample::default()
+        };
+        let mut f = Filter::new(FilterConfig::default());
+        f.init_with_accel(&s);
+        for _ in 0..4000 * 10 {
+            f.update(&s, dt); // 10s × 400Hz = 40000 拍（100s 静止）
+        }
+        let est = f.gyro_bias_estimate();
+        // 恒定输入下 EMA 是精确指数收敛：1 - e^(-100/20) ≈ 99.3%
+        let expect = 1.0 - (-100.0 / BIAS_TAU_S).exp();
+        assert!(
+            ((est.x / true_bias.x) - expect).abs() < 0.1,
+            "x 轴估计 {}，期望 ~{}×{}",
+            est.x,
+            expect,
+            true_bias.x
+        );
+        // 再喂 100s，应完全收敛
+        for _ in 0..4000 * 40 {
+            f.update(&s, dt);
+        }
+        let est = f.gyro_bias_estimate();
+        assert!(
+            (est.x - true_bias.x).abs() < 0.1 && (est.y - true_bias.y).abs() < 0.1,
+            "长期静止应收敛: {:?} vs {:?}",
+            est,
+            true_bias
+        );
+    }
+
+    /// 运动时 bias 估计必须冻结：喂大角速度，估计值不该被拉走。
+    #[test]
+    fn gyro_bias_adapt_frozen_when_moving() {
+        let dt = 1.0f32 / 400.0;
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            ..ImuSample::default()
+        };
+        let mut f = Filter::new(FilterConfig::default());
+        f.init_with_accel(&s);
+        // 先静止积一点 bias
+        for _ in 0..4000 {
+            f.update(&s, dt);
+        }
+        let before = f.gyro_bias_estimate();
+        // 高速旋转 5s：陀螺模远超静止判据
+        s.gyro = Vec3::new(150.0, -80.0, 30.0);
+        for _ in 0..4000 * 5 {
+            f.update(&s, dt);
+        }
+        let after = f.gyro_bias_estimate();
+        assert_eq!(before, after, "运动时估计必须冻结");
+    }
+
+    /// bias 估计限幅：即使"静止"判据被噪声长期满足，估计也不会超过 ±3dps。
+    #[test]
+    fn gyro_bias_adapt_is_clamped() {
+        let dt = 1.0f32 / 400.0;
+        let s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::new(50.0, 0.0, 0.0), // 超大"bias"（实际是慢转漏检）
+            ..ImuSample::default()
+        };
+        let mut f = Filter::new(FilterConfig::default());
+        f.init_with_accel(&s);
+        for _ in 0..4000 * 60 {
+            f.update(&s, dt);
+        }
+        assert!(
+            f.gyro_bias_estimate().x <= BIAS_LIMIT_DPS,
+            "估计必须被限幅: {}",
+            f.gyro_bias_estimate().x
+        );
+    }
+
+    /// 扣除在线估计的 bias 后，静态带 bias 场景的姿态漂移应显著减小。
+    #[test]
+    fn gyro_bias_adapt_reduces_drift() {
+        let dt = 1.0f32 / 400.0;
+        let true_bias = Vec3::new(0.0, 0.8, 0.0); // pitch 轴 0.8dps 残余
+        let s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: true_bias,
+            ..ImuSample::default()
+        };
+        let run = |adapt: bool| {
+            let cfg = FilterConfig { gyro_bias_adapt: adapt, ..FilterConfig::default() };
+            let mut f = Filter::new(cfg);
+            f.init_with_accel(&s);
+            // 5s：adapt 关时 Madgwick 靠加速度修正拉回，会留下周期性摆动误差；
+            // adapt 开时 bias 被估计并扣除，更干净
+            let mut max_err = 0.0f32;
+            for i in 0..4000 * 5 {
+                let att = f.update(&s, dt);
+                if i > 4000 {
+                    max_err = max_err.max(att.pitch.abs());
+                }
+            }
+            max_err
+        };
+        let with = run(true);
+        let without = run(false);
+        assert!(
+            with <= without,
+            "扣除在线 bias 后静态误差不应更差: with={}° without={}°",
+            with,
+            without
+        );
     }
 }

@@ -21,6 +21,12 @@ pub const TOF_OUTLIER_M: f32 = 1.0;
 /// 连续丢帧多久判失效（s）
 pub const TOF_TIMEOUT_S: f32 = 0.3;
 
+/// 竖直加速度限幅（m/s²）：正常飞行（含起降冲击）不会超过这个量级，
+/// 超过基本是螺旋桨振动的毛刺直通积分，限掉防止 vz 被毛刺打飞。
+pub const A_VERT_LIMIT: f32 = 8.0;
+/// ToF 失效后 vz 向 0 衰减的时间常数（s）：盲积分会漂，让速度慢慢"信不过自己"
+const VZ_DECAY_TAU_S: f32 = 0.5;
+
 /// 高度估计融合增益（1/s）
 const K_Z: f32 = 8.0;
 const K_VZ: f32 = 6.0;
@@ -71,8 +77,18 @@ impl AltitudeEstimator {
     /// * `tof_mm` —— 本拍测距，`None` 表示没读到
     /// * `a_vert` —— 竖直线加速度（用 [`vertical_accel`] 算）
     pub fn update(&mut self, tof_mm: Option<u16>, a_vert: f32, dt: f32) {
-        /* 预测：加速度积分 */
-        self.vz += a_vert * dt;
+        /* 预测：加速度积分。
+         * a_vert 先限幅：振动毛刺直通二次积分会把 vz 打飞。
+         * ToF 失效（超时）后加速度不再可信（z 也没法修正），vz 向 0 衰减，
+         * 避免"盲积分漂移"在重新捕获 ToF 时产生大的假速度。 */
+        let a = clampf(a_vert, -A_VERT_LIMIT, A_VERT_LIMIT);
+        if dt > 0.0 {
+            self.vz += a * dt;
+            if !self.valid {
+                let k = dt / VZ_DECAY_TAU_S;
+                self.vz *= (1.0 - k).max(0.0);
+            }
+        }
         self.z += self.vz * dt;
 
         /* 修正：ToF 观测 */
@@ -311,5 +327,56 @@ mod tests {
         // 目标远低于当前 → 不能低于 0.05
         h.target = 0.0;
         assert!(h.throttle(10.0, 0.0, 0.0025) >= 0.05);
+    }
+
+    /// a_vert 限幅：振动毛刺（±50 m/s²）直通积分不应把 vz 打飞。
+    /// ToF 有效时融合会把误差拉回来，这里对比开/关限幅后的速度峰值。
+    #[test]
+    fn vertical_accel_spike_is_clamped() {
+        let mut e = AltitudeEstimator::new();
+        feed(&mut e, Some(1000), 0.0, 400);
+        // 一帧 50 m/s² 的毛刺（电机振动/碰撞尖峰）
+        feed(&mut e, Some(1000), 50.0, 1);
+        // 限幅后 vz 最多被推 8 m/s² × 2.5ms = 0.02 m/s
+        assert!(
+            e.vz.abs() <= A_VERT_LIMIT * 0.0025 + 0.01,
+            "毛刺不应把 vz 打飞: {}",
+            e.vz
+        );
+    }
+
+    /// ToF 失效后 vz 向 0 衰减：盲积分会漂，失效期间速度应逐渐衰减而不是持续增长。
+    #[test]
+    fn vz_decays_after_tof_dropout() {
+        let mut e = AltitudeEstimator::new();
+        feed(&mut e, Some(1000), 0.0, 400);
+        // 先积起一个速度
+        feed(&mut e, Some(1000), 2.0, 200); // 0.5s × 2 m/s²
+        assert!(e.vz > 0.5);
+        // ToF 消失，同加速度继续喂 → vz 不应无界增长。
+        // 失效后衰减与积分平衡：稳态 vz ≈ a·tau = 2×0.5 = 1.0（有界），
+        // 没有衰减的话 2.5s 会积到 ~4.9。
+        for _ in 0..800 {
+            e.update(None, 2.0, 0.0025); // 2s，失效（>0.3s）后衰减
+        }
+        assert!(
+            e.vz < 2.0 * VZ_DECAY_TAU_S + 0.3,
+            "失效后 vz 应有界（≈a·tau）: {}",
+            e.vz
+        );
+        // 撤掉加速度后应最终趋 0（不发散）
+        feed(&mut e, None, 0.0, 1200); // 再 3s
+        assert!(e.vz.abs() < 0.2, "撤掉加速度后 vz 应明显回落: {}", e.vz);
+    }
+
+    /// ToF 有效时限幅不影响正常动态：2 m/s² 的真实加速仍应正常积分。
+    #[test]
+    fn normal_accel_not_clamped() {
+        let mut e = AltitudeEstimator::new();
+        feed(&mut e, Some(1000), 0.0, 40);
+        for _ in 0..400 {
+            e.update(Some(((e.z) * 1000.0) as u16), 2.0, 0.0025);
+        }
+        assert!(e.vz > 0.4, "正常 2 m/s² 不应被限幅影响，实际 vz={}", e.vz);
     }
 }
