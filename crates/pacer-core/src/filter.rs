@@ -2,8 +2,8 @@
 //!
 //! Madgwick 梯度下降姿态估计 (加速度 + 磁力计) 或一阶互补滤波。
 
-use crate::imu_types::{Attitude, ImuSample};
-use crate::math_util::{asinf, atan2f, cosf, deg2rad, fabsf, rad2deg, sinf, sqrtf};
+use crate::imu_types::{Attitude, ImuSample, Vec3};
+use crate::math_util::{asinf, atan2f, clampf, cosf, deg2rad, fabsf, rad2deg, sinf, sqrtf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterType {
@@ -18,7 +18,21 @@ pub struct FilterConfig {
     pub beta: f32,
     /// 互补滤波 alpha (C 默认 0.98)
     pub alpha: f32,
+    /// 自适应 beta 开关：按加速度模偏离 1g 的程度压低 beta。
+    /// 加速度模 ≠ 1g 意味着机体在加速（线加速度/离心），此时加速度计给出的
+    /// "重力方向"是假的，修正只会把噪声喂进姿态——应更信陀螺仪。
+    pub adaptive_beta: bool,
+    /// 加速度计前置一阶低通截止频率（Hz），0 = 关闭。
+    /// 400Hz 采样下原始电机振动直通 Madgwick，先滤到 ~25Hz 再融合。
+    pub accel_lpf_hz: f32,
 }
+
+/// 自适应 beta：dev（加速度模相对 1g 的相对偏差）低于此值不做衰减
+const BETA_ADAPT_DEV_START: f32 = 0.05;
+/// dev 高于此值后衰减到下限
+const BETA_ADAPT_DEV_FULL: f32 = 0.30;
+/// 自适应 beta 下限（相对标称 beta 的比例）
+const BETA_ADAPT_MIN_FRAC: f32 = 0.1;
 
 impl Default for FilterConfig {
     fn default() -> Self {
@@ -27,6 +41,8 @@ impl Default for FilterConfig {
             kind: FilterType::Madgwick,
             beta: 0.1,
             alpha: 0.98,
+            adaptive_beta: true,
+            accel_lpf_hz: 25.0,
         }
     }
 }
@@ -42,6 +58,10 @@ pub struct Filter {
     comp_roll: f32,
     comp_pitch: f32,
     comp_yaw: f32,
+    /// 加速度计 LPF 状态（世界无关，直接在机体系逐轴滤）
+    acc_lpf: Vec3,
+    /// LPF 是否已用第一帧初始化（避免首帧从 0 爬升）
+    acc_lpf_init: bool,
 }
 
 impl Filter {
@@ -54,6 +74,8 @@ impl Filter {
             comp_roll: 0.0,
             comp_pitch: 0.0,
             comp_yaw: 0.0,
+            acc_lpf: Vec3::ZERO,
+            acc_lpf_init: false,
         }
     }
 
@@ -68,14 +90,31 @@ impl Filter {
         self.comp_roll = 0.0;
         self.comp_pitch = 0.0;
         self.comp_yaw = 0.0;
+        self.acc_lpf = Vec3::ZERO;
+        self.acc_lpf_init = false;
         self.att = Attitude::default();
     }
 
     /// 对应 C `filter_update`
     pub fn update(&mut self, sample: &ImuSample, dt: f32) -> Attitude {
+        /* 加速度计前置一阶 LPF：先滤掉电机振动再融合。
+         * 一阶 IIR: y += (x - y) * dt / tau，tau = 1/(2π·fc)。
+         * fc=0 关闭（直通），首帧直接锚定不做爬升。 */
+        let a = &mut self.acc_lpf;
+        if self.cfg.accel_lpf_hz <= 0.0 || !self.acc_lpf_init {
+            self.acc_lpf = sample.accel;
+            self.acc_lpf_init = true;
+        } else if dt > 0.0 {
+            let k = dt / (dt + 1.0 / (2.0 * core::f32::consts::PI * self.cfg.accel_lpf_hz));
+            a.x += (sample.accel.x - a.x) * k;
+            a.y += (sample.accel.y - a.y) * k;
+            a.z += (sample.accel.z - a.z) * k;
+        }
+        let s_filt = ImuSample { accel: self.acc_lpf, ..*sample };
+
         match self.cfg.kind {
-            FilterType::Madgwick => self.madgwick_update(sample, dt),
-            FilterType::Complementary => self.complementary_update(sample, dt),
+            FilterType::Madgwick => self.madgwick_update(&s_filt, dt),
+            FilterType::Complementary => self.complementary_update(&s_filt, dt),
         }
     }
 
@@ -213,8 +252,23 @@ impl Filter {
             ez *= inv_e;
         }
 
+        /* 自适应 beta：加速度模偏离 1g 越多，说明机体在加速，
+         * 加速度计给出的"重力方向"越不可信 → 把 beta 压小、更信陀螺仪。
+         * dev ∈ [START, FULL] 线性衰减，FULL 之后到下限（保留 10% 修正防彻底漂走）。 */
+        let beta = if self.cfg.adaptive_beta {
+            let dev = fabsf(a_norm - 1.0);
+            let t = clampf(
+                (dev - BETA_ADAPT_DEV_START) / (BETA_ADAPT_DEV_FULL - BETA_ADAPT_DEV_START),
+                0.0,
+                1.0,
+            );
+            let frac = 1.0 - t * (1.0 - BETA_ADAPT_MIN_FRAC);
+            self.cfg.beta * frac
+        } else {
+            self.cfg.beta
+        };
+
         /* 梯度下降修正 + 陀螺仪积分 */
-        let beta = self.cfg.beta;
         let gx = gx + beta * ex;
         let gy = gy + beta * ey;
         let gz = gz + beta * ez;
@@ -350,6 +404,7 @@ mod tests {
             kind: FilterType::Complementary,
             beta: 0.1,
             alpha: 0.98,
+            ..FilterConfig::default()
         });
         let dt = 1.0 / 400.0;
         let mut s = ImuSample {
@@ -403,5 +458,144 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 前置 LPF：叠加 60Hz 电机振动时，送进滤波器的加速度本身应被压平。
+    /// LPF 在 Madgwick 之前生效，直接验证它滤掉的是通向融合环节的振动分量。
+    #[test]
+    fn accel_lpf_suppresses_vibration_ripple() {
+        let dt = 1.0f32 / 400.0;
+        let base = crate::imu_types::Vec3::new(0.0, 0.0, 9.80665);
+
+        let run = |lpf_hz: f32| {
+            let cfg = FilterConfig { accel_lpf_hz: lpf_hz, ..FilterConfig::default() };
+            let mut f = Filter::new(cfg);
+            let mut s = ImuSample { accel: base, ..ImuSample::default() };
+            f.init_with_accel(&s);
+            let mut peak = 0.0f32;
+            for i in 0..4000 {
+                // 60Hz、±5 m/s² 的电机振动
+                let vib = 5.0 * (2.0 * core::f32::consts::PI * 60.0 * (i as f32) * dt).sin();
+                s.accel = crate::imu_types::Vec3::new(base.x, base.y, base.z + vib);
+                f.update(&s, dt);
+                if i > 2000 {
+                    peak = peak.max((f.acc_lpf.z - base.z).abs());
+                }
+            }
+            peak
+        };
+        let with = run(25.0);
+        let without = run(0.0);
+        // 60Hz 对 25Hz 一阶 LPF 的理论衰减 ≈ fc/f = 25/60 → 残留 ~2m/s²，直通是 5
+        assert!(
+            with < without * 0.7 && with < 3.0,
+            "LPF 应压低通向融合的振动分量: with={:.2} without={:.2} m/s²",
+            with,
+            without
+        );
+    }
+
+    /// LPF 不破坏真实动态：低频（真实机动）下带 LPF 的估计应收敛到与不带时相同的稳态角。
+    #[test]
+    fn accel_lpf_preserves_static_attitude() {
+        let dt = 1.0f32 / 400.0;
+        let tilt = 20.0f32;
+        let rad = deg2rad(tilt);
+        let s = ImuSample {
+            accel: crate::imu_types::Vec3::new(
+                -9.80665 * rad.sin(),
+                0.0,
+                9.80665 * rad.cos(),
+            ),
+            ..ImuSample::default()
+        };
+        let mut f = Filter::new(FilterConfig::default());
+        f.init_with_accel(&s);
+        let mut att = f.attitude();
+        for i in 0..8000 {
+            att = f.update(&s, dt);
+            let _ = i;
+        }
+        assert!(
+            (att.pitch - tilt).abs() < 1.0,
+            "静态角被 LPF 带偏: {}° (期望 ~{}°)",
+            att.pitch,
+            tilt
+        );
+    }
+
+    /// 自适应 beta：机体持续线加速（accel 模 ≠ 1g）时，加速度计不应把姿态
+    /// 往"假重力方向"拉；beta 压小后估计应保持在陀螺仪积分的真实角附近。
+    ///
+    /// 场景：俯仰 +20° 悬停姿态，但整机以 0.6g 水平加速——加速度计看到的是
+    /// 重力+推力合成的假方向。开自适应时误差应明显小于关自适应（固定 beta）。
+    #[test]
+    fn adaptive_beta_resists_linear_acceleration() {
+        let dt = 1.0f32 / 400.0;
+        let tilt = 20.0f32;
+        let rad = deg2rad(tilt);
+        let run = |adaptive: bool| {
+            let cfg = FilterConfig { adaptive_beta: adaptive, ..FilterConfig::default() };
+            let mut f = Filter::new(cfg);
+            // 静止初始化
+            let s0 = ImuSample {
+                accel: crate::imu_types::Vec3::new(
+                    -9.80665 * rad.sin(),
+                    0.0,
+                    9.80665 * rad.cos(),
+                ),
+                ..ImuSample::default()
+            };
+            f.init_with_accel(&s0);
+            // 持续 0.6g 水平加速 2s：假重力方向比真姿态少 ~31°
+            let fake = tilt - 31.0f32;
+            let frad = deg2rad(fake);
+            let s = ImuSample {
+                accel: crate::imu_types::Vec3::new(
+                    -9.80665 * frad.sin() + 0.0,
+                    0.0,
+                    9.80665 * frad.cos(),
+                ),
+                ..ImuSample::default()
+            };
+            let mut att = f.attitude();
+            for i in 0..800 {
+                att = f.update(&s, dt);
+                let _ = i;
+            }
+            (att.pitch - tilt).abs()
+        };
+        let adaptive_err = run(true);
+        let fixed_err = run(false);
+        assert!(
+            adaptive_err < fixed_err * 0.6,
+            "自适应 beta 应显著抑制线加速度污染: adaptive={}° fixed={}°",
+            adaptive_err,
+            fixed_err
+        );
+    }
+
+    /// 关闭自适应 + 关闭 LPF 时，行为应与旧版（改动前）等价——静态收敛不变。
+    #[test]
+    fn legacy_config_still_converges() {
+        let dt = 1.0f32 / 400.0;
+        let tilt = 10.0f32;
+        let rad = deg2rad(tilt);
+        let s = ImuSample {
+            accel: crate::imu_types::Vec3::new(
+                -9.80665 * rad.sin(),
+                0.0,
+                9.80665 * rad.cos(),
+            ),
+            ..ImuSample::default()
+        };
+        let cfg = FilterConfig { adaptive_beta: false, accel_lpf_hz: 0.0, ..FilterConfig::default() };
+        let mut f = Filter::new(cfg);
+        f.init_with_accel(&s);
+        let mut att = f.attitude();
+        for _ in 0..4000 {
+            att = f.update(&s, dt);
+        }
+        assert!((att.pitch - tilt).abs() < 1.0, "legacy 配置收敛到 {}° (期望 ~{}°)", att.pitch, tilt);
     }
 }
