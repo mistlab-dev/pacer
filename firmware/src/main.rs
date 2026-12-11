@@ -35,6 +35,15 @@ use pacer_core::icm20948::{DelayUs, I2cDev, Icm20948};
 use pacer_core::motor::power_to_pulse;
 #[allow(unused_imports)]
 use pacer_core::remote_fsm::RemoteFsm;
+
+// ---- MAVLink v2 遥测 (common dialect, 替代旧 20B 0xAA 0xA5 帧) ----
+use mavlink::{MavHeader, MAVLinkV2MessageRaw, MessageData};
+use mavlink::dialects::common::{
+    ATTITUDE_DATA, HEARTBEAT_DATA, SYS_STATUS_DATA, MavAutopilot, MavModeFlag, MavState, MavSysStatusSensor, MavType,
+};
+use pacer_core::mavlink::{
+    AttitudeFields, HeartbeatFields, SysStatusFields, PACER_COMPONENT_ID, PACER_SYSTEM_ID,
+};
 use panic_halt as _;
 use rtic::app;
 #[allow(unused_imports)]
@@ -222,6 +231,20 @@ fn uart_write_str(tx: &mut impl embedded_hal::serial::Write<u8>, s: &str) {
     }
 }
 
+/// MAVLink 辅助：组帧 + 发送（blocking UART），内部推进 sequence
+fn mav_serialize_send<D: MessageData>(
+    raw: &mut MAVLinkV2MessageRaw,
+    hdr: &mut MavHeader,
+    data: &D,
+    tx: &mut impl embedded_hal::serial::Write<u8>,
+) {
+    raw.serialize_message_data(*hdr, data);
+    for b in raw.raw_bytes() {
+        let _ = nb::block!(tx.write(*b));
+    }
+    hdr.sequence = hdr.sequence.wrapping_add(1);
+}
+
 #[app(device = stm32h7xx_hal::pac, peripherals = true)]
 mod app {
     use super::*;
@@ -269,7 +292,12 @@ mod app {
         telem_enabled: bool,
         telem_hz: u8,
         telem_last_tick: u32,
-        telem_frame: [u8; pacer_core::telemetry::TELEM_FRAME_SIZE],
+        /// MAVLink v2 帧缓冲（替换旧 telem_frame 20B 帧）
+        mav_raw: MAVLinkV2MessageRaw,
+        /// MAVLink 发送头（system/component/sequence，sequence 递增）
+        mav_hdr: MavHeader,
+        /// 心跳节拍计数（1Hz）
+        hb_last_tick: u32,
         delay: BusyDelay,
         bias_bank: stm32h7xx_hal::flash::LockedFlashBank,
         bias_off: usize,
@@ -438,11 +466,17 @@ mod app {
     let status_count: u32 = 0;
     let imu_err_count: u32 = 0;
 
-    // ---- 遥测流 (CLI 共用 USART1, 二进制帧 0xAA 0xA5) ----
+    // ---- 遥测流 (USART1, MAVLink v2 common dialect) ----
     let telem_enabled = false;
     let telem_hz: u8 = 10;
     let telem_last_tick: u32 = 0;
-    let telem_frame = [0u8; pacer_core::telemetry::TELEM_FRAME_SIZE];
+    let mav_raw = MAVLinkV2MessageRaw::new();
+    let hb_last_tick: u32 = 0;
+    let mav_hdr = MavHeader {
+        system_id: PACER_SYSTEM_ID as u32,
+        component_id: PACER_COMPONENT_ID,
+        sequence: 0,
+    };
 
     // ---- TIM2: 400Hz 控制节拍中断 (替代忙等主循环) ----
     let mut tim2 = dp.TIM2.tick_timer(
@@ -479,7 +513,9 @@ mod app {
             telem_enabled,
             telem_hz,
             telem_last_tick,
-            telem_frame,
+            mav_raw,
+            mav_hdr,
+            hb_last_tick,
             delay,
             bias_bank,
             bias_off,
@@ -492,7 +528,7 @@ mod app {
     #[task(local = [led, cli_tx, cli_rx, remote_rx, imu, imu_ok, ctrl,
         ch_fl, ch_fr, ch_rl, ch_rr, adc, bat_pin, fsm, cmd_parser, cli_line,
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
-        telem_last_tick, telem_frame, delay, bias_bank, bias_off, bias_sec], binds = TIM2, priority = 1)]
+        telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_bank, bias_off, bias_sec], binds = TIM2, priority = 1)]
     fn ctrl_tick(ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -519,7 +555,9 @@ mod app {
             telem_enabled: telem_enabled_ref,
             telem_hz: telem_hz_ref,
             telem_last_tick: telem_last_tick_ref,
-            telem_frame,
+            mav_raw,
+            mav_hdr,
+            hb_last_tick,
             delay,
             bias_bank,
             bias_off: bias_off_ref,
@@ -959,30 +997,100 @@ mod app {
         }
     }
 
-    /* --- 遥测流发送 (telem on @ telem_hz, 二进制帧 0xAA 0xA5 → USART1) --- */
-    if telem_enabled {
-        let interval_ticks = (config::CFG_CONTROL_HZ as u32) / (telem_hz as u32).max(1);
-        let elapsed = tick.wrapping_sub(telem_last_tick);
-        if elapsed >= interval_ticks.max(1) {
-            telem_last_tick = tick;
-            let att = ctrl.filter.attitude();
-            let data = pacer_core::telemetry::TelemetryData {
-                roll_deg: att.roll,
-                pitch_deg: att.pitch,
-                yaw_deg: att.yaw,
-                throttle: ctrl.att_ctrl.output.throttle,
-                voltage: ctrl.battery_v,
-                armed: ctrl.flight.state == FlightState::Armed || ctrl.flight.state == FlightState::Flying,
-                flying: ctrl.flight.state == FlightState::Flying,
-                emergency: ctrl.flight.state == FlightState::Emergency,
-                imu_ok,
+    /* --- 遥测流发送 (USART1, MAVLink v2 common dialect) ---
+     * 心跳恒 1Hz；ATTITUDE + SYS_STATUS 随 telem_hz（telem on 时） */
+    // --- HEARTBEAT @1Hz ---
+    let hb_last_tick_local = *hb_last_tick;
+    let hb_elapsed = tick.wrapping_sub(hb_last_tick_local);
+    if hb_elapsed >= config::CFG_CONTROL_HZ as u32 {
+        *hb_last_tick = tick;
+            let armed = ctrl.flight.state == FlightState::Armed
+                || ctrl.flight.state == FlightState::Flying;
+            let flying = ctrl.flight.state == FlightState::Flying;
+            let emergency = ctrl.flight.state == FlightState::Emergency;
+            let st = if emergency {
+                pacer_core::mavlink::MavAutopilotState::Emergency
+            } else if armed {
+                pacer_core::mavlink::MavAutopilotState::Active
+            } else {
+                pacer_core::mavlink::MavAutopilotState::Standby
             };
-            pacer_core::telemetry::telemetry_encode(&mut *telem_frame, &data);
-            for b in telem_frame.iter().copied() {
-                let _ = nb::block!(cli_tx.write(b));
+            let hf = HeartbeatFields::from_state(armed, flying, emergency, st);
+            // MAV_STATE 紧急态抬升至 CRITICAL 之上一档飞行中含义:
+            // Standby=3 Active=4 Critical=5 Emergency=6, 直接映射
+            let hb = HEARTBEAT_DATA {
+                custom_mode: hf.custom_mode,
+                mavtype: MavType::MAV_TYPE_QUADROTOR,
+                autopilot: MavAutopilot::MAV_AUTOPILOT_GENERIC,
+                base_mode: MavModeFlag::from_bits_truncate(hf.base_mode),
+                system_status: match hf.system_status {
+                    pacer_core::mavlink::MAV_STATE_STANDBY => MavState::MAV_STATE_STANDBY,
+                    pacer_core::mavlink::MAV_STATE_ACTIVE => MavState::MAV_STATE_ACTIVE,
+                    pacer_core::mavlink::MAV_STATE_CRITICAL => MavState::MAV_STATE_CRITICAL,
+                    _ => MavState::MAV_STATE_EMERGENCY,
+                },
+                mavlink_version: 3,
+            };
+            mav_serialize_send(mav_raw, mav_hdr, &hb, &mut *cli_tx);
+        }
+
+        // --- ATTITUDE + SYS_STATUS @telem_hz ---
+        if telem_enabled {
+            let interval_ticks = (config::CFG_CONTROL_HZ as u32) / (telem_hz as u32).max(1);
+            let elapsed = tick.wrapping_sub(telem_last_tick);
+            if elapsed >= interval_ticks.max(1) {
+                telem_last_tick = tick;
+                let att = ctrl.filter.attitude();
+                let data = pacer_core::telemetry::TelemetryData {
+                    roll_deg: att.roll,
+                    pitch_deg: att.pitch,
+                    yaw_deg: att.yaw,
+                    throttle: ctrl.att_ctrl.output.throttle,
+                    voltage: ctrl.battery_v,
+                    armed: ctrl.flight.state == FlightState::Armed || ctrl.flight.state == FlightState::Flying,
+                    flying: ctrl.flight.state == FlightState::Flying,
+                    emergency: ctrl.flight.state == FlightState::Emergency,
+                    imu_ok,
+                };
+                // ATTITUDE (角度单位 rad, 由 pacer_core::mavlink 换算)
+                let af = AttitudeFields::from_telemetry(&data);
+                let att_msg = ATTITUDE_DATA {
+                    time_boot_ms: tick.wrapping_mul(1000 / config::CFG_CONTROL_HZ),
+                    roll: af.roll_rad,
+                    pitch: af.pitch_rad,
+                    yaw: af.yaw_rad,
+                    rollspeed: af.rollspeed,
+                    pitchspeed: af.pitchspeed,
+                    yawspeed: af.yawspeed,
+                };
+                mav_serialize_send(mav_raw, mav_hdr, &att_msg, &mut *cli_tx);
+
+                // SYS_STATUS (电压 mV + 传感器健康位)
+                let sf = SysStatusFields::from_telemetry(&data);
+                let st_msg = SYS_STATUS_DATA {
+                    onboard_control_sensors_present: MavSysStatusSensor::from_bits_truncate(
+                        sf.onboard_control_sensors_present,
+                    ),
+                    onboard_control_sensors_enabled: MavSysStatusSensor::from_bits_truncate(
+                        sf.onboard_control_sensors_enabled,
+                    ),
+                    onboard_control_sensors_health: MavSysStatusSensor::from_bits_truncate(
+                        sf.onboard_control_sensors_health,
+                    ),
+                    load: 0,
+                    voltage_battery: sf.voltage_battery,
+                    current_battery: sf.current_battery,
+                    battery_remaining: sf.battery_remaining,
+                    drop_rate_comm: 0,
+                    errors_comm: 0,
+                    errors_count1: 0,
+                    errors_count2: 0,
+                    errors_count3: 0,
+                    errors_count4: 0,
+                };
+                mav_serialize_send(mav_raw, mav_hdr, &st_msg, &mut *cli_tx);
             }
         }
-    }
 
     /* --- 状态上报 (~1Hz) --- */
     status_count += 1;

@@ -21,6 +21,7 @@ pub mod flight;
 pub mod icm20948;
 pub mod imu_types;
 pub mod math_util;
+pub mod mavlink;
 pub mod motor;
 pub mod pid;
 pub mod quad_mixer;
