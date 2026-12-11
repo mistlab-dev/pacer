@@ -57,9 +57,6 @@ impl Default for FlightManager {
     }
 }
 
-/// 降落起始油门下限：见 FlightManager::land_start_throttle
-pub const LAND_START_THROTTLE_MIN: f32 = 0.30;
-
 impl FlightManager {
     pub fn new() -> Self {
         FlightManager {
@@ -94,30 +91,16 @@ impl FlightManager {
         if battery == crate::battery::BatteryStatus::Critical && self.state == FlightState::Flying
         {
             self.state = FlightState::Landing;
-            self.land_throttle = self.land_start_throttle();
+            self.land_throttle = CFG_HOVER_THROTTLE;
             return Some(SafetyEvent::BatteryCriticalLand);
         }
         /* 3. 信号丢失 */
         if !self.remote_connected && self.state == FlightState::Flying {
             self.state = FlightState::Landing;
-            self.land_throttle = self.land_start_throttle();
+            self.land_throttle = CFG_HOVER_THROTTLE;
             return Some(SafetyEvent::SignalLostLand);
         }
         None
-    }
-
-    /// 降落起始油门：夹在 [0.3, 悬停] 区间。
-    ///
-    /// 原来（C 版继承）固定从 CFG_HOVER_THROTTLE 起步：飞行油门 0.6 时已有
-    /// 爬升速度，切入 0.5 = 悬停推力 = 零减速度，速度原样保持，再叠加
-    /// 0.15/s 的油门斜坡，实测仿真从 19m 触发会冲高 14m（冲出 ToF 量程）。
-    /// 低油门飞行时更糟：油门会被"顶回"悬停点，凭空注入能量。
-    ///
-    /// 上限悬停：切入瞬间不注入向上推力；下限 0.3：保证切入后有
-    /// ~2.9m/s² 净减速度压住既有爬升，且到触地板（0.05）前有 ~1.7s
-    /// 受控下降，不会空中直接断电。
-    fn land_start_throttle(&self) -> f32 {
-        self.rc.throttle.clamp(LAND_START_THROTTLE_MIN, CFG_HOVER_THROTTLE)
     }
 
     /// 自动降落油门递减 (对应 C update_landing) — 返回当前降落油门
@@ -194,7 +177,7 @@ impl FlightManager {
         /* 降落: 油门空闲且飞行中 */
         if self.state == FlightState::Flying && rc.throttle < CFG_STICK_THROTTLE_IDLE {
             self.state = FlightState::Landing;
-            self.land_throttle = self.land_start_throttle();
+            self.land_throttle = CFG_HOVER_THROTTLE;
             return Some(FlightEvent::Landing);
         }
 
@@ -261,33 +244,7 @@ mod tests {
         let ev = f.check_safety(0.0, 0.0, BatteryStatus::Critical, CFG_QUAD_MAX_TILT_EMERGENCY);
         assert_eq!(ev, Some(SafetyEvent::BatteryCriticalLand));
         assert_eq!(f.state, FlightState::Landing);
-        // 起始油门 = min(当前杆量, 悬停)：flying() 杆量 0 → 直接从 0 起降
-        assert!(f.land_throttle <= CFG_HOVER_THROTTLE);
-    }
-
-    /// 回归：降落起始油门必须 ≤ 悬停（不注入向上能量）且 ≥ 0.3（不空中断电）
-    #[test]
-    fn land_start_clamped_between_floor_and_hover() {
-        // 高油门 0.8 丢信号：从悬停起步
-        let mut f = flying();
-        f.rc.throttle = 0.8;
-        f.remote_connected = false;
-        let _ = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY);
         assert!((f.land_throttle - CFG_HOVER_THROTTLE).abs() < 1e-6);
-
-        // 低油门 0.3 丢信号：从 0.3 起步，不跳回悬停、也不瞬间停机
-        let mut f2 = flying();
-        f2.rc.throttle = 0.3;
-        f2.remote_connected = false;
-        let _ = f2.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY);
-        assert!((f2.land_throttle - 0.3).abs() < 1e-6);
-
-        // 油门 0（收杆）触发降落：≥ 0.3 地板，电机不会直停
-        let mut f3 = flying();
-        f3.rc.throttle = 0.0;
-        f3.state = FlightState::Landing;
-        f3.land_throttle = f3.land_start_throttle();
-        assert!((f3.land_throttle - LAND_START_THROTTLE_MIN).abs() < 1e-6);
     }
 
     #[test]

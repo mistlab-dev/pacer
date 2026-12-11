@@ -20,9 +20,6 @@ pub const HOVER_THRUST: f32 = 0.5;
 pub const THRUST_ACCEL: f32 = 2.0 * 9.81;
 /// 螺旋桨推力一阶滞后时间常数（s）：电调 + 电机转速建立的延迟
 pub const MOTOR_TAU: f32 = 0.04;
-/// 竖直气动阻尼系数（1/s）：机体上下运动时的叶尖/机身气动阻力。
-/// 没有它带初速度的垂直运动会永不衰减（降落切入时爬升速度原样保持）。
-pub const VZ_DAMPING: f32 = 1.5;
 /// 重力
 pub const G: f32 = 9.81;
 
@@ -93,9 +90,7 @@ impl Plant {
 
         /* 高度：平均推力越过悬停点才上升 */
         let avg: f32 = self.motors.iter().sum::<f32>() / 4.0;
-        let acc = (avg - HOVER_THRUST) * THRUST_ACCEL + self.dist_az
-            /* 竖直气动阻尼：-k·vz，方向与速度相反（爬升削弱推力、下沉补一点） */
-            - VZ_DAMPING * self.vz;
+        let acc = (avg - HOVER_THRUST) * THRUST_ACCEL + self.dist_az;
         self.az_lin = acc;
         self.vz += acc * dt;
         self.altitude += self.vz * dt;
