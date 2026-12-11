@@ -6,7 +6,13 @@ description = "PX4 真实飞行日志回放：把 ulog 导出的 IMU CSV 喂进 
 
 [dependencies]
 pacer-core = { path = "../pacer-core" }
+mavlink = { version = "0.21.0", default-features = false, features = ["embedded", "dialect-common"] }
 
 [[bin]]
 name = "pacer-replay"
 path = "src/main.rs"
+
+[[bin]]
+name = "mavgen"
+path = "src/mavgen.rs"
+
