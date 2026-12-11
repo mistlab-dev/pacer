@@ -135,22 +135,28 @@ impl Filter {
         let s_filt = ImuSample { accel: self.acc_lpf, ..*sample };
 
         /* 陀螺残余 bias 在线估计：静止时慢速 EMA，动时冻结。
-         * 静止判据用"扣除当前估计后的残差"，且逐轴判断：
-         * - 用原始陀螺模判断会鸡生蛋：bias 本身（可 >1dps）挡住估计；
+         * 主静止判据用"扣除当前估计后的残差"逐轴判断：
          * - 用三轴合成模会把两个各 0.9dps 的轴加成 √2 倍而误判"在转"。
-         * 边界：单轴残余 >BIAS_GYRO_QUIET_DPS 永远判不成静止——那是静态
-         * 标定（CLI calib gyro）的活，本方案只收敛标定后的温度漂移量级。
+         * 回退判据：原始读数逐轴 <1dps 也算静止——种子/估计值本身错了时
+         * （如 flash 种子陈旧），seed 误差 + 真实漂移 会把残差顶过 1dps，
+         * 主判据把估计器永久锁死（鸡生蛋的种子版）。原始读数 <1dps 时真实
+         * 角速度必然 <1dps（bias 只会叠加不会抵消读数），风险暴露与主判据
+         * 在 bias≈0 时等价。
+         * 边界：单轴残余 >1dps 且原始读数也 >1dps 仍判不成静止——那是静态
+         * 标定（CLI calib gyro）的活，本方案只收敛标定后的漂移量级。
          * 限幅 ±3dps：即使误判静止也积不进大误差。 */
         if self.cfg.gyro_bias_adapt {
             let g = &sample.gyro;
-            /* 静止判据用"扣除当前估计后的残差"，且逐轴判断：
-             * 三轴各自残差都小才算静止——合成模会把两个各 ~1dps 的轴
-             * 加成 √2 倍而误判成"在转"（鸡生蛋：bias 本身挡住 bias 估计）。 */
             let res_x = fabsf(g.x - self.gyro_bias.x);
             let res_y = fabsf(g.y - self.gyro_bias.y);
             let res_z = fabsf(g.z - self.gyro_bias.z);
-            let quiet =
-                res_x < BIAS_GYRO_QUIET_DPS && res_y < BIAS_GYRO_QUIET_DPS && res_z < BIAS_GYRO_QUIET_DPS;
+            let quiet_res = res_x < BIAS_GYRO_QUIET_DPS
+                && res_y < BIAS_GYRO_QUIET_DPS
+                && res_z < BIAS_GYRO_QUIET_DPS;
+            let quiet_raw = fabsf(g.x) < BIAS_GYRO_QUIET_DPS
+                && fabsf(g.y) < BIAS_GYRO_QUIET_DPS
+                && fabsf(g.z) < BIAS_GYRO_QUIET_DPS;
+            let quiet = quiet_res || quiet_raw;
             let a_mod = sqrtf(
                 sample.accel.x * sample.accel.x
                     + sample.accel.y * sample.accel.y
@@ -838,5 +844,82 @@ mod tests {
         f.set_gyro_bias_seed(Vec3::new(0.1, 0.2, 0.3));
         let b = f.gyro_bias_estimate();
         assert!((b.x - 0.1).abs() < 1e-6 && (b.y - 0.2).abs() < 1e-6 && (b.z - 0.3).abs() < 1e-6);
+    }
+
+    /// 组合场景（最坏情况）：bias 种子估错（-0.5dps，方向反了），随后机体
+    /// 真实运动（gyro 60°/s + accel 模偏离 1g，beta 被压到 10%）。
+    ///
+    /// 担心的失效模式：beta 压小 → Madgwick 修正慢 → 错误 bias 以积分形式
+    /// 累积暴露（-0.5dps × 2s = 1° 量级）。运动期间静止判据不满足，估计
+    /// 必须冻结在种子值——先验证"不恶化"，误差量级由 sim 闭环场景兜底。
+    #[test]
+    fn wrong_bias_seed_frozen_during_motion() {
+        let dt = 1.0f32 / 400.0;
+        let cfg = FilterConfig { gyro_bias_adapt: true, ..FilterConfig::default() };
+        let mut f = Filter::new(cfg);
+        // 种错：真实残余是 +0.8dps，种子却存了 -0.5dps（flash 数据陈旧/取反错误）
+        let seed = Vec3::new(-0.5, 0.0, 0.0);
+        f.set_gyro_bias_seed(seed);
+
+        let s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::new(60.0 + 0.8, 0.0, 0.0), // 真运动 + 真残余
+            ..ImuSample::default()
+        };
+        for _ in 0..4000 * 2 {
+            f.update(&s, dt);
+        }
+        let est = f.gyro_bias_estimate();
+        // 运动中判不成静止（residual = 60.8 - (-0.5) = 61.3dps >> 1dps），必须冻结
+        assert!(
+            fabsf(est.x - seed.x) < 1e-3,
+            "运动中错误种子必须冻结不恶化: {} → {}",
+            seed.x,
+            est.x
+        );
+
+        // 运动结束后静止 60s：EMA 收敛向真值。tau=20s，60s 后 ≈ 1-e^-3 ≈ 95%
+        // ——注意估计目标是"原始 gyro 读数"（60.8dps 运动源撤掉后剩 0.8dps），
+        //   估计应从 -0.5 爬向 +0.8，最终不超过真值+0.1
+        let s_rest = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::new(0.8, 0.0, 0.0),
+            ..ImuSample::default()
+        };
+        for _ in 0..4000 * 60 {
+            f.update(&s_rest, dt);
+        }
+        let est = f.gyro_bias_estimate();
+        assert!(
+            est.x > 0.6 && est.x < 0.9,
+            "静止后应收敛向真实残余 0.8dps: {}",
+            est.x
+        );
+    }
+
+    /// 组合场景：错误 bias 种子在**静止**时被逐渐纠正（不是永久锁死在种子上）。
+    /// 静止判据用的是"扣除当前估计后的残差"，种子错了 0.5dps 仍远小于 1dps
+    /// 判据，EMA 照常迭代——种子只影响起点，不改变收敛目标。
+    #[test]
+    fn wrong_bias_seed_self_corrects_when_stationary() {
+        let dt = 1.0f32 / 400.0;
+        let mut f = Filter::new(FilterConfig::default());
+        f.set_gyro_bias_seed(Vec3::new(-0.5, 0.0, 0.0)); // 真值 0（真静止）
+        let s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::new(0.0, 0.0, 0.0),
+            ..ImuSample::default()
+        };
+        f.init_with_accel(&s);
+        for _ in 0..4000 * 40 {
+            f.update(&s, dt);
+        }
+        // 40s 后估计 ≈ -0.5 · e^(-40/20) ≈ -0.068，应明显向 0 收敛
+        let est = f.gyro_bias_estimate();
+        assert!(
+            fabsf(est.x) < 0.1,
+            "静止 40s 错误种子应被纠正到 <0.1dps: {}",
+            est.x
+        );
     }
 }

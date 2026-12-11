@@ -330,6 +330,7 @@ dependencies = [
 name = "pacer-replay"
 version = "4.0.0"
 dependencies = [
+ "mavlink",
  "pacer-core",
 ]
 

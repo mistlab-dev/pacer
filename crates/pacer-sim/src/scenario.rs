@@ -406,6 +406,59 @@ pub fn tof_dropout() -> Report {
     }
 }
 
+/// 组合压力场景：flash bias 种子是错的（陈旧数据），随后解锁飞行。
+/// 验证：①错误种子不把闭环带崩（错误 -0.5dps 折算 2s 内 ~1° 姿态误差，
+/// 控制环必须仍能扶平）；②落地静止后在线估计把种子纠正掉。
+pub fn bad_bias_seed() -> Report {
+    let mut r = Rig::new();
+    // 种子错：存的是 -0.5dps，真机残余是 +0.8dps（PX4 日志 2eb639d6 量级）
+    r.ctrl.filter.set_gyro_bias_seed(pacer_core::Vec3::new(-0.5, 0.0, 0.0));
+    r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+
+    // 15° 扰动后看自稳：错误 bias 以 0.5°/s 的等效速率污染姿态积分
+    r.plant.set_attitude(15.0, 0.0);
+    let mut n = Noise::new(7);
+    let s = synth_sample(&r.plant, 0, &mut n);
+    r.ctrl.filter.init_with_accel(&s);
+    r.run(4.0, fly_pose(), true, bat_ok());
+    let final_roll = r.plant.roll;
+    let est_err = (r.last.attitude.roll - r.plant.roll).abs();
+
+    // 落地静止 40s（收油门自动降落停机），看在线估计把错误种子纠正掉
+    let still_flying = r.last.state == FlightState::Flying;
+    r.run(40.0, idle_pose(), true, bat_ok());
+    let bias = r.ctrl.filter.gyro_bias_estimate();
+
+    // 对照组：同场景种子为 0
+    let mut r0 = Rig::new();
+    r0.ctrl.att_ctrl.set_mode(AttMode::Angle);
+    r0.arm_and_takeoff();
+    r0.run(1.0, fly_pose(), true, bat_ok());
+    r0.plant.set_attitude(15.0, 0.0);
+    let mut n0 = Noise::new(7);
+    let s0 = synth_sample(&r0.plant, 0, &mut n0);
+    r0.ctrl.filter.init_with_accel(&s0);
+    r0.run(4.0, fly_pose(), true, bat_ok());
+    let final_roll0 = r0.plant.roll;
+
+    let ok = final_roll.abs() < 4.0
+        && final_roll.abs() < final_roll0.abs() + 2.0
+        && est_err < 3.0
+        && still_flying
+        && bias.x.abs() < 0.2;
+    Report {
+        name: "bias_seed",
+        ok,
+        detail: format!(
+            "错种子 -0.5dps: 15° 扰动后 4s 刚体 {:.2}° (对照种子=0: {:.2}°), 估计误差 {:.2}°, 飞行中={}, 40s 静止后 bias 估计 {:.3}dps",
+            final_roll, final_roll0, est_err, still_flying, bias.x
+        ),
+        frames: r.frames,
+    }
+}
+
 /// 全部场景
 pub fn all() -> Vec<fn() -> Report> {
     vec![
@@ -418,6 +471,7 @@ pub fn all() -> Vec<fn() -> Report> {
         battery_low,
         signal_lost,
         no_imu,
+        bad_bias_seed,
     ]
 }
 
