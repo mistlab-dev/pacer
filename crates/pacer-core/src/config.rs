@@ -104,9 +104,11 @@ pub const CFG_TAKEOFF_THROTTLE: f32 = 0.55;
 pub const CFG_HOVER_THROTTLE: f32 = 0.50;
 /// 起飞油门爬升率 (/s)
 pub const CFG_TAKEOFF_RAMP_RATE: f32 = 0.3;
-/// 降落油门下降率 (/s)
+/// 降落油门下降率 (/s) —— ToF 失效时开环降级路径的油门递减率
 pub const CFG_LANDING_DESCENT_RATE: f32 = 0.15;
 pub const CFG_LANDING_THROTTLE_MIN: f32 = 0.05;
+/// 闭环降落的速度设定点（m/s）——对标 PX4 MPC_LAND_SPEED
+pub const CFG_LAND_RATE_MPS: f32 = 0.5;
 pub const CFG_HOVER_MAX_DRIFT_DEG: f32 = 15.0;
 pub const CFG_PREFLIGHT_LEVEL_DEG: f32 = 10.0;
 

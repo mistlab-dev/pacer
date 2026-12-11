@@ -11,7 +11,7 @@ use crate::battery::{voltage_to_status, BatteryFilter, BatteryStatus};
 use crate::config::*;
 use crate::filter::{Filter, FilterConfig};
 use crate::flight::{FlightEvent, FlightManager, FlightState, RemoteCmd, SafetyEvent};
-use crate::altitude::{AltitudeEstimator, AltitudeHold};
+use crate::altitude::{AltitudeEstimator, AltitudeHold, LAND_TOUCHDOWN_M};
 use crate::imu_types::{Attitude, ImuSample};
 use crate::quad_mixer::QuadMixer;
 
@@ -211,11 +211,40 @@ impl ControlLoop {
                 motors = m.motor;
             }
             FlightState::Landing => {
-                let thr = self.flight.landing_step(dt);
-                self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
-                let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
-                motors = m.motor;
+                if self.alt_est.valid {
+                    /* 闭环降落：目标高度以 CFG_LAND_RATE_MPS 匀速下压，
+                     * 速度 PI 跟踪设定点。切入时既有 vz 立即成为速度环
+                     * 误差项（带限幅），不再是"固定油门凭空起步"。
+                     * ToF 中途恢复时（开环降级中）也能平滑接回。 */
+                    if !self.alt_hold.enabled || !self.alt_hold.landing {
+                        self.alt_hold.start_landing(self.alt_est.z);
+                    }
+                    alt_hold_active = true;
+                    let thr = self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt);
+                    if self.alt_est.z < LAND_TOUCHDOWN_M && self.alt_est.vz <= 0.05 {
+                        /* 触地：ToF 高度贴地且不再下降 → 停机 */
+                        self.flight.state = FlightState::Disarmed;
+                        self.alt_hold.disengage();
+                        self.att_ctrl.set_enabled(false);
+                        self.mixer.disarm();
+                    } else {
+                        self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
+                        let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                        let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                        motors = m.motor;
+                    }
+                } else {
+                    /* ToF 失效降级：开环慢降（油门从悬停递减，参考 PX4
+                     * crash landing 的"传感器全失效"路径）。 */
+                    if self.alt_hold.enabled {
+                        self.alt_hold.disengage();
+                    }
+                    let thr = self.flight.landing_step(dt);
+                    self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
+                    let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                    let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                    motors = m.motor;
+                }
             }
             FlightState::Armed => {
                 self.mixer.arm();

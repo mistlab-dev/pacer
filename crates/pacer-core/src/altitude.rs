@@ -155,10 +155,21 @@ pub struct AltitudeHold {
     pub integral: f32,
     /// 最后一拍油门输出，调试用
     pub output: f32,
+    /// 降落模式：true 时不做位置 P 环，目标高度以 LAND_RATE_MPS 匀速下压，
+    /// vz_target 直接给设定点（PX4/Betaflight 式速度设定点跟踪）。
+    /// 关键性质：切入时对既有 vz 不做特殊处理——它立刻成为速度环误差项，
+    /// 由带限幅的闭环产生减速度，"低油门切入带爬升速度"由此被自然折下。
+    pub landing: bool,
 }
 
 /// 目标垂直速度限幅（m/s）：定高只管高度，不允许它自己猛蹿
 pub const VZ_TARGET_LIMIT: f32 = 0.6;
+
+/// 闭环降落下降速度（m/s）：速度设定点式降落，目标高度以该速率匀速下压。
+/// 对应 PX4 MPC_LAND_SPEED / Betaflight landingDescentRate 的角色。
+pub use crate::config::CFG_LAND_RATE_MPS as LAND_RATE_MPS;
+/// 触地判定高度（m）：ToF 有效时，估计高度低于该值且在下降即判触地
+pub const LAND_TOUCHDOWN_M: f32 = 0.10;
 
 impl Default for AltitudeHold {
     fn default() -> Self {
@@ -177,6 +188,7 @@ impl AltitudeHold {
             vz_target: 0.0,
             integral: 0.0,
             output: 0.0,
+            landing: false,
         }
     }
 
@@ -185,6 +197,17 @@ impl AltitudeHold {
         self.target = z;
         self.integral = 0.0;
         self.vz_target = 0.0;
+        self.landing = false;
+        self.enabled = true;
+    }
+
+    /// 进入闭环降落：目标高度定格当前值，之后每拍以 LAND_RATE_MPS 下压。
+    /// 复用定高的速度 PI——这就是"降落=速度设定点跟踪"的实现形态。
+    pub fn start_landing(&mut self, z: f32) {
+        self.target = z;
+        self.integral = 0.0;
+        self.vz_target = 0.0;
+        self.landing = true;
         self.enabled = true;
     }
 
@@ -193,6 +216,7 @@ impl AltitudeHold {
         self.integral = 0.0;
         self.vz_target = 0.0;
         self.output = 0.0;
+        self.landing = false;
     }
 
     /// 给目标高度加减（摇杆微调）
@@ -204,7 +228,15 @@ impl AltitudeHold {
     pub fn throttle(&mut self, z: f32, vz: f32, dt: f32) -> f32 {
         /* 位置环：高度误差 → 目标垂直速度 */
         let err = self.target - z;
-        self.vz_target = clampf(self.kp_pos * err, -VZ_TARGET_LIMIT, VZ_TARGET_LIMIT);
+        self.vz_target = if self.landing {
+            /* 降落模式：目标高度以 LAND_RATE_MPS 匀速下压，速度设定点
+             * 直接给 -LAND_RATE_MPS。设定点跳变（切入瞬间）由速度环的
+             * 限幅+积分连续性吸收——与 PX4 jerk 平滑器同一角色。 */
+            self.target = (self.target - LAND_RATE_MPS * dt).max(0.0);
+            -LAND_RATE_MPS
+        } else {
+            clampf(self.kp_pos * err, -VZ_TARGET_LIMIT, VZ_TARGET_LIMIT)
+        };
         /* 速度环：PI → 油门 */
         let ev = self.vz_target - vz;
         self.integral = (self.integral + self.ki * ev * dt).clamp(-0.30, 0.30);
@@ -378,5 +410,58 @@ mod tests {
             e.update(Some(((e.z) * 1000.0) as u16), 2.0, 0.0025);
         }
         assert!(e.vz > 0.4, "正常 2 m/s² 不应被限幅影响，实际 vz={}", e.vz);
+    }
+
+    /// 闭环降落核心性质：带爬升速度切入，油门应立即低于悬停产生减速度，
+    /// 而不是像旧开环方案那样从悬停油门起步、爬升速度原样保持。
+    #[test]
+    fn landing_engage_with_climb_speed_brakes() {
+        let mut h = AltitudeHold::new();
+        // 切入瞬间：1.2m 高度、+1.0 m/s 爬升
+        h.start_landing(1.2);
+        let thr = h.throttle(1.2, 1.0, 0.0025);
+        assert!(
+            thr < crate::config::CFG_HOVER_THROTTLE - 0.05,
+            "带爬升速度切入应立刻给出低油门刹车，实际 {}",
+            thr
+        );
+        // 目标高度以 LAND_RATE_MPS 下压
+        assert!(h.target < 1.2, "目标高度应开始下压");
+    }
+
+    /// 闭环降落全程：一阶竖直 plant，切入带 +1 m/s 爬升 → 减速 → 匀速
+    /// 下降 → 触地。全程高度不得高于切入高度（旧 bug 是冲高十几米）。
+    #[test]
+    fn landing_closed_loop_no_overshoot() {
+        let mut h = AltitudeHold::new();
+        let z0 = 1.2f32;
+        let mut z = z0;
+        let mut vz = 1.0f32; // 切入时带爬升速度
+        h.start_landing(z0);
+        let dt = 0.0025;
+        let mut peak = z;
+        let mut landed_at = None;
+        for i in 0..12000 {
+            let thr = h.throttle(z, vz, dt);
+            let a = (thr - 0.62) * 2.0 * G;
+            vz += a * dt;
+            z += vz * dt;
+            if z > peak {
+                peak = z;
+            }
+            if z <= 0.0 {
+                landed_at = Some(i as f32 * dt);
+                break;
+            }
+        }
+        assert!(landed_at.is_some(), "应在 30s 内落地");
+        assert!(
+            peak < z0 + 0.5,
+            "带爬升切入冲高应有界（<0.5m，旧 bug 冲 14m），峰值 {}",
+            peak
+        );
+        // 落地时长合理：减速 ~1s + 1.2m/0.5m/s ≈ 2.4s + 余量
+        let t = landed_at.unwrap();
+        assert!(t > 1.0 && t < 8.0, "落地用时 {:.2}s 不合理", t);
     }
 }

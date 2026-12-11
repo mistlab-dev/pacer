@@ -459,6 +459,83 @@ pub fn bad_bias_seed() -> Report {
     }
 }
 
+/// 头条场景：0.6 油门飞行（带爬升速度）收油门切入自动降落。
+/// 旧开环方案 land_throttle 从悬停 0.5 起步，爬升速度原样保持、
+/// 触发后冲高冲出 ToF 量程（已 revert 的 edf1790 循环论证头条）。
+/// 闭环方案：切入瞬间既有 vz 就是速度环误差，必须有界减速且无冲高。
+/// 注：在 ToF 量程（≤4m）内切入——超量程裸爬本身就是估计器失效工况，
+/// 不作为降落逻辑的考察点。
+pub fn land_with_climb_speed() -> Report {
+    let mut r = Rig::new();
+    r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+    r.arm_and_takeoff();
+    // 0.6 油门爬升到 ~2.5m（量程内），此时必有爬升速度
+    while r.plant.altitude < 2.5 && r.t < 15.0 {
+        r.tick(fly_pose(), true, bat_ok());
+    }
+    let entry_alt = r.plant.altitude;
+    let entry_vz = r.ctrl.alt_est.vz;
+    let est_valid = r.ctrl.alt_est.valid;
+    assert!(est_valid, "切入时 ToF 应有效");
+
+    // 收油门 → Landing，继续跑 12s 看全程
+    r.run(12.0, idle_pose(), true, bat_ok());
+    let peak = r.frames.iter().map(|f| f.altitude).fold(0.0f32, f32::max);
+    let peak_est = r.frames.iter().map(|f| f.alt_est).fold(0.0f32, f32::max);
+    let landed = r.last.state == FlightState::Disarmed;
+    let t_land = r
+        .frames
+        .iter()
+        .find(|f| f.state == FlightState::Disarmed)
+        .map(|f| f.t);
+
+    let ok = est_valid
+        && saw(&r, FlightState::Landing)
+        && landed
+        // 旧 bug：切入后继续冲高（相对切入高度再涨 1m 以上）
+        && peak < entry_alt + 1.0
+        && peak_est < entry_alt + 1.0;
+    Report {
+        name: "land_climb",
+        ok,
+        detail: format!(
+            "切入 {:.2}m vz={:+.2}m/s → 峰值 {:.2}m, 落地={}, 落地时刻 {:?}, 最终 {:?}",
+            entry_alt,
+            entry_vz,
+            peak,
+            landed,
+            t_land,
+            r.last.state
+        ),
+        frames: r.frames,
+    }
+}
+
+/// ToF 失效时切入降落：必须降级开环慢降（油门递减）并最终停机，
+/// 不能拿旧高度硬撑闭环，也不能悬在空中不下来。
+pub fn land_without_tof() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.tof_on = false;
+    // 给估计器 0.3s+ 判失效
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let degraded = !r.ctrl.alt_est.valid;
+    r.run(10.0, idle_pose(), true, bat_ok());
+    let landed = r.last.state == FlightState::Disarmed;
+    let min_alt = r.frames.iter().map(|f| f.altitude).fold(100.0f32, f32::min);
+    let ok = degraded && landed && min_alt < 0.5;
+    Report {
+        name: "land_no_tof",
+        ok,
+        detail: format!(
+            "ToF 失效={}, 开环降级落地={}, 全程最低高度 {:.2}m, 最终 {:?}",
+            degraded, landed, min_alt, r.last.state
+        ),
+        frames: r.frames,
+    }
+}
+
 /// 全部场景
 pub fn all() -> Vec<fn() -> Report> {
     vec![
@@ -472,6 +549,8 @@ pub fn all() -> Vec<fn() -> Report> {
         signal_lost,
         no_imu,
         bad_bias_seed,
+        land_with_climb_speed,
+        land_without_tof,
     ]
 }
 
