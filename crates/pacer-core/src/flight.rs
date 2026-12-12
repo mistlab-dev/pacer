@@ -369,6 +369,8 @@ mod tests {
          * 在切入后极短时间（甚至首拍）就误判超时停桨 */
         f.begin_landing(CFG_HOVER_THROTTLE);
         assert_eq!(f.land_timer, 0.0, "切入降落必须清零 land_timer");
+        // begin_landing 只清计时不改状态；真正切回 Landing 后首拍才走降落路径
+        f.state = FlightState::Landing;
         let thr = f.landing_step(dt);
         assert_eq!(f.state, FlightState::Landing, "第二降首拍不得立即超时停桨");
         assert!(thr > 0.0);
