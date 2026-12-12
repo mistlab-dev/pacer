@@ -107,6 +107,16 @@ pub const CFG_TAKEOFF_RAMP_RATE: f32 = 0.3;
 /// 降落油门下降率 (/s) —— ToF 失效时开环降级路径的油门递减率
 pub const CFG_LANDING_DESCENT_RATE: f32 = 0.15;
 pub const CFG_LANDING_THROTTLE_MIN: f32 = 0.05;
+/// 切入自动降落时的起始油门下限：低于此值第一拍可能空中断电误判触地
+pub const CFG_LAND_START_THROTTLE_MIN: f32 = 0.30;
+/// 降落超时兜底：Landing 持续超过此值强制 disarm（参照 BF failsafe
+/// 超时强制 disarm 思路，防 ToF 永不恢复时怠速悬置耗电/桨持续转动）
+pub const CFG_LAND_TIMEOUT_SEC: f32 = 30.0;
+/// 开环降级降落的切入刹车偏置：起始油门在"当前油门 clamp [下限,悬停]"
+/// 基础上再减此值，使切入瞬间产生有界向下加速度（对应 PX4 crash
+/// landing 的恒减速思路），否则 plant 带爬升切入时悬停油门=零加速度、
+/// 既有 vz 原样保持，冲高不可控。闭环路径无此问题（速度 PI 消化 vz）。
+pub const CFG_LAND_BRAKE_OFFSET: f32 = 0.10;
 /// 闭环降落的速度设定点（m/s）——对标 PX4 MPC_LAND_SPEED
 pub const CFG_LAND_RATE_MPS: f32 = 0.5;
 pub const CFG_HOVER_MAX_DRIFT_DEG: f32 = 15.0;

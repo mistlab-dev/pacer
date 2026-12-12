@@ -205,6 +205,11 @@ impl AttitudeCtrl {
         }
     }
 
+    /// 当前目标油门（最近一次 set_input 的值，降落切入时作起始油门参考）
+    pub fn throttle(&self) -> f32 {
+        self.target_throttle
+    }
+
     /// 对应 C `attitude_set_mode`
     pub fn set_mode(&mut self, mode: AttMode) {
         if self.mode != mode {

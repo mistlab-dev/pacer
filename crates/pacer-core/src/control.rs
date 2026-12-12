@@ -183,8 +183,13 @@ impl ControlLoop {
         self.flight.remote_connected = input.remote_valid;
         let tilt = self.flight.tilt(att.roll, att.pitch);
         let flight_ev = self.flight.handle_sticks(self.stick_us / 1000, tilt, self.battery_status);
-        let safety_ev =
-            self.flight.check_safety(att.roll, att.pitch, self.battery_status, self.tilt_max);
+        let safety_ev = self.flight.check_safety(
+            att.roll,
+            att.pitch,
+            self.battery_status,
+            self.tilt_max,
+            self.att_ctrl.throttle(),
+        );
         if self.flight.handle_emergency_clear(self.emg_us / 1000) {
             self.stick_us = 0;
             self.emg_us = 0;
@@ -446,8 +451,17 @@ mod tests {
         assert_eq!(out.state, FlightState::Landing);
         assert_eq!(out.flight_ev, Some(FlightEvent::Landing));
 
-        // 降到底 → 停机
+        // 油门递减到怠速后保持 Landing（修后不再凭油门耗尽判触地，
+        // 旧缺陷：3s 空中停桨自由落体）；ToF 恢复后由闭环判据停机
         run(&mut c, RemoteCmd::default(), 6.0);
+        assert_eq!(c.state(), FlightState::Landing);
+        assert!(
+            (c.flight.land_throttle - crate::config::CFG_LANDING_THROTTLE_MIN).abs() < 1e-6,
+            "油门应递减到怠速下限 {}",
+            c.flight.land_throttle
+        );
+        // 降落超时兜底（30s）强制 disarm
+        run(&mut c, RemoteCmd::default(), 30.0);
         assert_eq!(c.state(), FlightState::Disarmed);
     }
 

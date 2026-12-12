@@ -522,15 +522,63 @@ pub fn land_without_tof() -> Report {
     r.run(0.5, fly_pose(), true, bat_ok());
     let degraded = !r.ctrl.alt_est.valid;
     r.run(10.0, idle_pose(), true, bat_ok());
-    let landed = r.last.state == FlightState::Disarmed;
-    let min_alt = r.frames.iter().map(|f| f.altitude).fold(100.0f32, f32::min);
-    let ok = degraded && landed && min_alt < 0.5;
+    // 修后语义：油门耗尽保持怠速慢降到触地（真值高度贴地），不再凭
+    // 油门判触地空中 disarm；超时兜底 disarm 也合法（但 10s < 30s 不会触发）
+    let landed_ground = r.frames.iter().map(|f| f.altitude).fold(100.0f32, f32::min) < 0.5;
+    let not_falling = r.frames.iter().all(|f| f.state != FlightState::Disarmed || f.altitude < 0.5);
+    let ok = degraded && landed_ground && not_falling;
     Report {
         name: "land_no_tof",
         ok,
         detail: format!(
-            "ToF 失效={}, 开环降级落地={}, 全程最低高度 {:.2}m, 最终 {:?}",
-            degraded, landed, min_alt, r.last.state
+            "ToF 失效={}, 开环降级慢降触地={}, 无空中停桨={}, 最终 {:?}",
+            degraded, landed_ground, not_falling, r.last.state
+        ),
+        frames: r.frames,
+    }
+}
+
+/// 降级降落中途 ToF 恢复：开环慢降途中估计器重新有效，
+/// 必须自动接回闭环（不许一条道开环降到底），且接回瞬间
+/// 油门/高度无跳变（不许凭空注入能量），最终落地 disarm。
+pub fn land_tof_recover() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.5, fly_pose(), true, bat_ok());
+    let entry_alt = r.plant.altitude;
+    // ToF 断 → 判失效 → 收油门切入 Landing（此时走开环降级）
+    r.tof_on = false;
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let degraded = !r.ctrl.alt_est.valid;
+    // 短窗口降级后恢复（刹车生效下降级降落很快触地，窗口要短）
+    r.run(0.6, idle_pose(), true, bat_ok());
+    // 中途恢复 ToF，此时仍在空中、仍在 Landing
+    let alt_at_recover = r.plant.altitude;
+    let state_at_recover = r.last.state;
+    assert!(degraded, "恢复前应处于开环降级");
+    assert_eq!(state_at_recover, FlightState::Landing, "恢复时应仍在降落");
+    assert!(alt_at_recover > 0.5, "恢复时应有足够高度考察接回");
+    r.tof_on = true;
+    // 给估计器重新判有效的时间，再继续跑到落地
+    r.run(10.0, idle_pose(), true, bat_ok());
+    let landed = r.last.state == FlightState::Disarmed && r.plant.altitude < 0.5;
+    // 接回特征：恢复并接回闭环后触地判据（z<0.10 且不下降）应接管停机。
+    // 降级期间盲积分有存量漂移，断言"末段（最后 2s）估计-真值偏差收敛"
+    // 而非全程上界。
+    let tail_t = r.frames.last().map(|f| f.t).unwrap_or(0.0);
+    let tail_gap_max = r
+        .frames
+        .iter()
+        .filter(|f| f.t > tail_t - 2.0)
+        .map(|f| (f.alt_est - f.altitude).abs())
+        .fold(0.0f32, f32::max);
+    let ok = degraded && landed && tail_gap_max < 0.5;
+    Report {
+        name: "land_tof_recover",
+        ok,
+        detail: format!(
+            "切入 {:.2}m → 降级降落至 {:.2}m 恢复 ToF → 接回闭环落地={}, 末段估计-真值最大偏差 {:.2}m, 最终 {:?}",
+            entry_alt, alt_at_recover, landed, tail_gap_max, r.last.state
         ),
         frames: r.frames,
     }
@@ -551,6 +599,7 @@ pub fn all() -> Vec<fn() -> Report> {
         bad_bias_seed,
         land_with_climb_speed,
         land_without_tof,
+        land_tof_recover,
     ]
 }
 

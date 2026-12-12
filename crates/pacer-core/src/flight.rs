@@ -42,6 +42,10 @@ pub struct RemoteCmd {
 pub struct FlightManager {
     pub state: FlightState,
     pub land_throttle: f32,
+    /// 降级开环慢降的切入刹车偏置是否已应用（首拍一次性）
+    pub land_brake_applied: bool,
+    /// Landing 状态累计时长（降级超时兜底用，参照 BF failsafe 超时）
+    pub land_timer: f32,
     pub takeoff_throttle: f32,
     /// 当前摇杆输入 (rx 任务更新)
     pub rc: RemoteCmd,
@@ -62,6 +66,8 @@ impl FlightManager {
         FlightManager {
             state: FlightState::Disarmed,
             land_throttle: 0.0,
+            land_brake_applied: false,
+            land_timer: 0.0,
             takeoff_throttle: 0.0,
             rc: RemoteCmd::default(),
             imu_ok: false,
@@ -73,6 +79,20 @@ impl FlightManager {
         sqrtf(roll * roll + pitch * pitch)
     }
 
+    /// 统一的降落切入：起始油门取当前实际油门 clamp [下限, 悬停]。
+    /// 上限悬停：高于悬停的油门（如 0.6 巡航）切入时不再保持爬升注入能量
+    /// （遗留 bug b 的降级路径镜像）；下限防第一拍空中断电误判触地。
+    /// 刹车偏置不在此处应用——切入时尚不知道走闭环还是降级，由
+    /// landing_step 首拍按需应用（land_brake_applied）。
+    pub fn begin_landing(&mut self, current_throttle: f32) {
+        self.land_throttle = crate::math_util::clampf(
+            current_throttle,
+            crate::config::CFG_LAND_START_THROTTLE_MIN,
+            CFG_HOVER_THROTTLE,
+        );
+        self.land_brake_applied = false;
+    }
+
     /// 安全检查 (对应 C check_safety) — 在控制环 400Hz 调用
     /// 返回 Some(事件) 供日志/LED
     pub fn check_safety(
@@ -81,6 +101,7 @@ impl FlightManager {
         pitch: f32,
         battery: crate::battery::BatteryStatus,
         max_tilt: f32,
+        current_throttle: f32,
     ) -> Option<SafetyEvent> {
         /* 1. 倾斜保护 */
         if self.state == FlightState::Flying && self.tilt(roll, pitch) > max_tilt {
@@ -91,31 +112,50 @@ impl FlightManager {
         if battery == crate::battery::BatteryStatus::Critical && self.state == FlightState::Flying
         {
             self.state = FlightState::Landing;
-            self.land_throttle = CFG_HOVER_THROTTLE;
+            self.begin_landing(current_throttle);
             return Some(SafetyEvent::BatteryCriticalLand);
         }
         /* 3. 信号丢失 */
         if !self.remote_connected && self.state == FlightState::Flying {
             self.state = FlightState::Landing;
-            self.land_throttle = CFG_HOVER_THROTTLE;
+            self.begin_landing(current_throttle);
             return Some(SafetyEvent::SignalLostLand);
         }
         None
     }
 
     /// 自动降落油门递减 (对应 C update_landing) — 返回当前降落油门
+    ///
+    /// 安全语义（修 C 版继承缺陷：原实现油门耗尽即判触地 disarm，
+    /// ToF 失效慢降 3s 就会在高空空中停桨自由落体）：
+    /// 1. 油门递减到下限后保持怠速慢降，不再凭油门判定触地——
+    ///    降级路径没有传感器，无法知道是否落地；
+    /// 2. 真正的触地停机由闭环触地判据负责（ToF 恢复后 z<触地阈值
+    ///    且不下降），或由降落超时兜底强制 disarm；
+    /// 3. 超时兜底：Landing 持续超过 CFG_LAND_TIMEOUT_SEC 强制 disarm
+    ///    （参照 Betaflight failsafe 60s 超时思路，防空中永久悬置）。
     pub fn landing_step(&mut self, dt: f32) -> f32 {
         if self.state != FlightState::Landing {
             return 0.0;
         }
-        self.land_throttle -= CFG_LANDING_DESCENT_RATE * dt;
-        if self.land_throttle < 0.0 {
-            self.land_throttle = 0.0;
-        }
-        /* 触地: 油门降到最低 → 停机 */
-        if self.land_throttle <= CFG_LANDING_THROTTLE_MIN {
+        self.land_timer += dt;
+        if self.land_timer > crate::config::CFG_LAND_TIMEOUT_SEC {
             self.state = FlightState::Disarmed;
             return 0.0;
+        }
+        /* 降级路径首拍：应用切入刹车偏置（有界向下加速度压制既有爬升）。
+         * ToF 中途恢复→再失效会重新走降级，但那时已在下降，偏置只在
+         * 切入后的首次降级执行，用标志控制。 */
+        if !self.land_brake_applied {
+            self.land_brake_applied = true;
+            self.land_throttle -= crate::config::CFG_LAND_BRAKE_OFFSET;
+            if self.land_throttle < crate::config::CFG_LANDING_THROTTLE_MIN {
+                self.land_throttle = crate::config::CFG_LANDING_THROTTLE_MIN;
+            }
+        }
+        self.land_throttle -= CFG_LANDING_DESCENT_RATE * dt;
+        if self.land_throttle < CFG_LANDING_THROTTLE_MIN {
+            self.land_throttle = CFG_LANDING_THROTTLE_MIN;
         }
         self.land_throttle
     }
@@ -177,7 +217,7 @@ impl FlightManager {
         /* 降落: 油门空闲且飞行中 */
         if self.state == FlightState::Flying && rc.throttle < CFG_STICK_THROTTLE_IDLE {
             self.state = FlightState::Landing;
-            self.land_throttle = CFG_HOVER_THROTTLE;
+            self.begin_landing(self.rc.throttle);
             return Some(FlightEvent::Landing);
         }
 
@@ -233,7 +273,7 @@ mod tests {
     fn tilt_emergency() {
         let mut f = flying();
         // tilt = sqrt(55² + 35²) ≈ 65.2 > 60
-        let ev = f.check_safety(55.0, 35.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY);
+        let ev = f.check_safety(55.0, 35.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
         assert_eq!(ev, Some(SafetyEvent::TiltEmergency));
         assert_eq!(f.state, FlightState::Emergency);
     }
@@ -241,7 +281,7 @@ mod tests {
     #[test]
     fn battery_critical_auto_land() {
         let mut f = flying();
-        let ev = f.check_safety(0.0, 0.0, BatteryStatus::Critical, CFG_QUAD_MAX_TILT_EMERGENCY);
+        let ev = f.check_safety(0.0, 0.0, BatteryStatus::Critical, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
         assert_eq!(ev, Some(SafetyEvent::BatteryCriticalLand));
         assert_eq!(f.state, FlightState::Landing);
         assert!((f.land_throttle - CFG_HOVER_THROTTLE).abs() < 1e-6);
@@ -251,7 +291,7 @@ mod tests {
     fn signal_lost_auto_land() {
         let mut f = flying();
         f.remote_connected = false;
-        let ev = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY);
+        let ev = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
         assert_eq!(ev, Some(SafetyEvent::SignalLostLand));
         assert_eq!(f.state, FlightState::Landing);
     }
@@ -259,28 +299,46 @@ mod tests {
     #[test]
     fn normal_battery_no_event() {
         let mut f = flying();
-        let ev = f.check_safety(5.0, 5.0, BatteryStatus::Warning, CFG_QUAD_MAX_TILT_EMERGENCY);
+        let ev = f.check_safety(5.0, 5.0, BatteryStatus::Warning, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
         assert_eq!(ev, None);
         assert_eq!(f.state, FlightState::Flying);
     }
 
     #[test]
-    fn landing_descends_to_touchdown() {
+    fn landing_throttle_decays_and_holds_idle() {
+        let mut f = flying();
+        f.state = FlightState::Landing;
+        f.land_throttle = CFG_HOVER_THROTTLE;
+        f.begin_landing(CFG_HOVER_THROTTLE);
+        f.land_brake_applied = true; // 不考察刹车偏置
+        let dt = CFG_CONTROL_DT;
+        /* 修后语义：油门递减到下限后保持怠速，不再凭油门判触地 disarm
+         * （原缺陷：3s 油门耗尽即空中停桨自由落体） */
+        for _ in 0..5000 {
+            let thr = f.landing_step(dt);
+            assert_eq!(f.state, FlightState::Landing, "油门耗尽不得空中 disarm");
+            assert!(thr >= CFG_LANDING_THROTTLE_MIN - 1e-6);
+        }
+        assert!((f.land_throttle - CFG_LANDING_THROTTLE_MIN).abs() < 1e-6);
+    }
+
+    #[test]
+    fn landing_timeout_forces_disarm() {
         let mut f = flying();
         f.state = FlightState::Landing;
         f.land_throttle = CFG_HOVER_THROTTLE;
         let dt = CFG_CONTROL_DT;
-        let mut landed = false;
-        /* 0.5 / 0.15 ≈ 3.3s @400Hz ≈ 1333 帧 */
-        for _ in 0..5000 {
+        let mut frames = (crate::config::CFG_LAND_TIMEOUT_SEC / dt) as usize + 100;
+        let mut disarmed = false;
+        while frames > 0 {
+            frames -= 1;
             let _thr = f.landing_step(dt);
             if f.state == FlightState::Disarmed {
-                landed = true;
+                disarmed = true;
                 break;
             }
         }
-        assert!(landed);
-        assert!(f.land_throttle <= CFG_LANDING_THROTTLE_MIN);
+        assert!(disarmed, "超时必须强制 disarm 兜底");
     }
 
     #[test]
