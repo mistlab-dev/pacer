@@ -8,6 +8,7 @@ use pacer_core::battery::raw_to_voltage;
 use pacer_core::config::*;
 use pacer_core::control::{ControlLoop, TickInput, TickOutput};
 use pacer_core::attitude::AttMode;
+use pacer_core::remote_fsm::RemoteFreshness;
 use pacer_core::flight::{FlightEvent, FlightState, RemoteCmd, SafetyEvent};
 
 pub const DT: f32 = CFG_CONTROL_DT;
@@ -38,6 +39,9 @@ pub struct Frame {
     pub alt_est: f32,
     /// 本拍定高是否在接管油门
     pub hold: bool,
+    /// issue #8：本拍遥控帧新鲜度（共享 RemoteFreshness 判定，观测用，
+    /// 不影响 remote_valid / 丢控行为）
+    pub rc_fresh: bool,
 }
 
 /// 仿真台架
@@ -52,6 +56,14 @@ pub struct Rig {
     pub last: TickOutput,
     /// 是否接着 ToF（关掉用来验证传感器掉线时的降级）
     pub tof_on: bool,
+    /// issue #8：共享遥控帧新鲜度跟踪器（与固件同一实现）。
+    /// 仿真通过 `rc_frame(t_ms)` 把"一帧合法帧在 t 到达"喂进去，
+    /// 不写 remote_valid —— 丢控行为保持原样。
+    pub rc_freshness: RemoteFreshness,
+    /// 仿真遥控帧到达周期（秒）。None = 帧流已停。
+    pub rc_frame_period: Option<f32>,
+    /// 下帧到达时刻（秒）
+    rc_next_frame_t: f32,
 }
 
 impl Rig {
@@ -68,11 +80,30 @@ impl Rig {
             seen: Vec::new(),
             last: first,
             tof_on: true,
+            rc_freshness: RemoteFreshness::new(),
+            rc_frame_period: Some(0.02),
+            rc_next_frame_t: 0.0,
         }
+    }
+
+    /// issue #8：把一帧合法遥控帧在当前时刻喂进共享新鲜度跟踪器。
+    /// 与固件调的是同一个 RemoteFreshness 实现（仿真/固件共用判定）。
+    pub fn rc_frame(&mut self) {
+        let t_ms = (self.t * 1000.0) as u32;
+        self.rc_freshness.note_legal_frame(t_ms);
     }
 
     /// 跑一拍：采样 → 控制 → 刚体积分
     pub fn tick(&mut self, rc: RemoteCmd, remote_valid: bool, battery_v: f32) -> TickOutput {
+        // issue #8：遥控帧流（默认 50Hz 到达）。rc_frame_period=None 表示
+        // 帧已停止。这里只喂共享新鲜度跟踪器，remote_valid 原样透传，
+        // 丢控行为不变。
+        if let Some(period) = self.rc_frame_period {
+            if self.t >= self.rc_next_frame_t {
+                self.rc_frame();
+                self.rc_next_frame_t = self.t + period;
+            }
+        }
         let sample = synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise);
         let tof_mm = if self.tof_on { self.plant.tof_mm(&mut self.noise) } else { None };
         let out = self.ctrl.step(
@@ -87,12 +118,15 @@ impl Rig {
         );
         // 闭环：控制输出推动刚体
         self.plant.step(&out.motors, DT);
+        // issue #8：推进共享新鲜度观测时刻（Rig.t → 毫秒），只作观测
+        let _ = self.rc_freshness.on_tick((self.t * 1000.0) as u32);
         self.t += DT;
         if !self.seen.contains(&out.state) {
             self.seen.push(out.state);
         }
         let thrust = out.motors.iter().sum::<f32>() / 4.0;
         if (self.ctrl.ticks % RECORD_EVERY) == 0 {
+            let rc_fresh = self.rc_freshness.fresh_at((self.t * 1000.0) as u32);
             self.frames.push(Frame {
                 t: self.t,
                 state: out.state,
@@ -102,6 +136,7 @@ impl Rig {
                 altitude: self.plant.altitude,
                 alt_est: out.altitude,
                 hold: out.alt_hold_active,
+                rc_fresh,
             });
         }
         self.last = out;
@@ -584,6 +619,50 @@ pub fn land_tof_recover() -> Report {
     }
 }
 
+/// issue #8：遥控帧新鲜度观测（共享 RemoteFreshness 判定，仿真/固件同源）。
+/// 帧流正常 → fresh=true；帧流停掉 → 超过新鲜窗口后 fresh=false。
+/// 关键边界：不喂 remote_valid=false，丢控行为（issue #7 的立即降落）
+/// 完全不变——飞机照常按原逻辑飞行。
+pub fn remote_freshness() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    let fresh_while_streaming = r.frames.iter().rev().take(5).all(|f| f.rc_fresh);
+    let fresh_direct = r.rc_freshness.fresh_at((r.t * 1000.0) as u32);
+
+    // 帧流停止（不碰 remote_valid！）
+    r.rc_frame_period = None;
+    // 跑过新鲜窗口
+    let window_ms = pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0;
+    r.run(window_ms + 0.5, fly_pose(), true, bat_ok());
+    let stale_after_stop = !r.rc_freshness.fresh_at((r.t * 1000.0) as u32);
+    // 丢控行为未被触碰：飞控没有收到 remote_valid=false，不应进 Landing
+    let still_flying = r.last.state == FlightState::Flying;
+    // 观测字段也反映不新鲜
+    let frame_stale = r.frames.last().map(|f| !f.rc_fresh).unwrap_or(false);
+
+    // 恢复帧流 → 重新新鲜（与固件同一判定恢复语义）
+    r.rc_frame_period = Some(0.02);
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let fresh_after_resume = r.rc_freshness.fresh_at((r.t * 1000.0) as u32);
+
+    let ok = fresh_while_streaming
+        && fresh_direct
+        && stale_after_stop
+        && still_flying
+        && frame_stale
+        && fresh_after_resume;
+    Report {
+        name: "rc_fresh",
+        ok,
+        detail: format!(
+            "帧流中 fresh={}, 停帧后 stale={}, 恢复后 fresh={}, 丢控行为未变(未进降落)={}, 观测字段同步={}",
+            fresh_direct, stale_after_stop, fresh_after_resume, still_flying, frame_stale
+        ),
+        frames: r.frames,
+    }
+}
+
 /// 全部场景
 pub fn all() -> Vec<fn() -> Report> {
     vec![
@@ -600,6 +679,7 @@ pub fn all() -> Vec<fn() -> Report> {
         land_with_climb_speed,
         land_without_tof,
         land_tof_recover,
+        remote_freshness,
     ]
 }
 

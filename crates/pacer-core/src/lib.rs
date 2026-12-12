@@ -35,5 +35,5 @@ pub use filter::{Filter, FilterConfig, FilterType};
 pub use imu_types::{Attitude, ImuSample, Vec3};
 pub use pid::Pid;
 pub use quad_mixer::{MixerConfig, QuadMixer};
-pub use remote_fsm::{RemoteCmd, RemoteFsm};
+pub use remote_fsm::{RemoteCmd, RemoteFsm, RemoteFreshness};
 pub use telemetry::{TelemetryData, TELEM_FRAME_SIZE};
