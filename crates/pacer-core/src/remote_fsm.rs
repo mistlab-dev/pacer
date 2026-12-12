@@ -29,6 +29,10 @@ pub struct RemoteStats {
     pub drop_count: u32,
     pub connected: bool,
     pub last_rx_ms: u32,
+    /// 遥控帧新鲜度（issue #8）：最后一帧合法帧距今是否在新鲜窗口内。
+    /// 仅用于观测帧是否停止，不接入 remote_valid / remote_connected，
+    /// 不改变任何丢控行为（issue #7 的立即降落逻辑不受影响）。
+    pub fresh: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +52,8 @@ pub struct RemoteFsm {
     new_data: bool,
     frame_count: u32,
     drop_count: u32,
+    /// issue #8：共享新鲜度跟踪（只记录合法帧，观测用）
+    freshness: RemoteFreshness,
 }
 
 impl Default for RemoteFsm {
@@ -67,6 +73,7 @@ impl RemoteFsm {
             new_data: false,
             frame_count: 0,
             drop_count: 0,
+            freshness: RemoteFreshness::new(),
         }
     }
 
@@ -109,6 +116,10 @@ impl RemoteFsm {
         };
         self.new_data = true;
         self.frame_count += 1;
+        // issue #8：只有合法帧（帧头 + XOR 通过才走到这里）刷新新鲜度时间戳。
+        // 注意这里不知道当前时间——由调用方在帧完成时通过
+        // freshness().note_legal_frame(t_ms) 显式给出（固件 tick 换算 /
+        // 仿真 Rig.t 换算），parse 层不依赖硬件时间源。
     }
 
     /// 对应 C `remote_fsm_push_byte` — 返回是否完成一帧
@@ -181,6 +192,90 @@ impl RemoteFsm {
             drop_count: self.drop_count,
             connected: self.frame_count > 0,
             last_rx_ms: 0,
+            fresh: self.freshness.fresh(),
+        }
+    }
+
+    /// issue #8：共享的遥控帧新鲜度跟踪器（可变借用，供喂帧/推进时间）
+    pub fn freshness(&mut self) -> &mut RemoteFreshness {
+        &mut self.freshness
+    }
+
+    /// issue #8：新鲜度只读查询
+    pub fn fresh(&self) -> bool {
+        self.freshness.fresh()
+    }
+}
+
+/// 遥控帧新鲜度窗口（issue #8，检测专用）：
+/// 仅用于判定"遥控帧已停止"——距最后一帧合法帧超过此窗口即判不新鲜。
+/// 这不是丢信号后"等待多久再动作"的产品时长（该时长尚未决定），
+/// 也不是 CFG_REMOTE_TIMEOUT_SEC / CFG_NO_SIGNAL_TIMEOUT_SEC 的复用或替代，
+/// 三个数值语义不同，不得混用。
+pub const CFG_REMOTE_FRESHNESS_WINDOW_MS: u32 = 500;
+
+/// issue #8: 遥控帧新鲜度跟踪器 — 仿真与固件共用的唯一判定实现。
+///
+/// 调用方提供时间（固件由 400Hz tick 计数换算毫秒，仿真用 Rig.t 换算），
+/// 本结构不依赖任何硬件定时器。
+/// 只记录"最后一帧合法帧"（帧头 + XOR 校验通过）的时间；
+/// 丢帧 / 坏校验帧不得刷新时间。
+/// 结果只作观测暴露，不接入 remote_valid / remote_connected
+/// （否则会新触发 issue #7 的立即降落）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RemoteFreshness {
+    /// 最后一帧合法帧的时刻（单位由调用方约定，推荐毫秒）
+    last_legal_ms: u32,
+    /// 是否已收到过至少一帧合法帧
+    seen_legal: bool,
+    /// 调用方推进到的当前时刻（note_legal_frame 时同步置为帧时刻）
+    now_ms: u32,
+}
+
+impl RemoteFreshness {
+    pub const fn new() -> Self {
+        RemoteFreshness { last_legal_ms: 0, seen_legal: false, now_ms: 0 }
+    }
+
+    /// 记录一帧合法帧到达的时刻 t_ms（毫秒）。同时把当前时刻推进到
+    /// t_ms（帧到达即"现在"）。
+    pub fn note_legal_frame(&mut self, t_ms: u32) {
+        self.last_legal_ms = t_ms;
+        self.now_ms = t_ms;
+        self.seen_legal = true;
+    }
+
+    /// 推进时间到 t_ms 并返回最新判定（可每拍调用，供 stats().fresh 观测）
+    pub fn on_tick(&mut self, t_ms: u32) -> bool {
+        self.now_ms = t_ms;
+        self.fresh_at(t_ms)
+    }
+
+    /// 无参查询：基于最近一次 on_tick / note_legal_frame 的时刻判定。
+    /// 供 RemoteStats::fresh 等无时间上下文的观测口使用。
+    pub fn fresh(&self) -> bool {
+        if !self.seen_legal {
+            return false;
+        }
+        self.now_ms.wrapping_sub(self.last_legal_ms) <= CFG_REMOTE_FRESHNESS_WINDOW_MS
+    }
+
+    /// 在时刻 t_ms 判定遥控是否新鲜：
+    /// 从未收到合法帧 → 不新鲜；距最后一帧合法帧超过新鲜窗口 → 不新鲜。
+    /// u32 环绕安全：用差值比较，不用绝对大小比较。
+    pub fn fresh_at(&self, t_ms: u32) -> bool {
+        if !self.seen_legal {
+            return false;
+        }
+        t_ms.wrapping_sub(self.last_legal_ms) <= CFG_REMOTE_FRESHNESS_WINDOW_MS
+    }
+
+    /// 距最后一帧合法帧的毫秒数（从未收到合法帧返回 None）
+    pub fn ms_since_legal(&self, t_ms: u32) -> Option<u32> {
+        if !self.seen_legal {
+            None
+        } else {
+            Some(t_ms.wrapping_sub(self.last_legal_ms))
         }
     }
 }
@@ -283,5 +378,134 @@ mod tests {
         assert_eq!(cmd.roll, 1.0);
         assert_eq!(cmd.pitch, -1.0);
         assert_eq!(cmd.yaw, 1.0);
+    }
+
+    // ===== issue #8: 遥控帧新鲜度（共享判定，观测用，不接入丢控行为） =====
+
+    use super::CFG_REMOTE_FRESHNESS_WINDOW_MS;
+
+    /// 推一整帧并记录合法帧时间（仿真/固件共用路径：帧完成后调
+    /// freshness().note_legal_frame）
+    fn push_frame_at(fsm: &mut RemoteFsm, t_ms: u32) -> bool {
+        let f = frame(0.5, 0.0, 0.0, 0.0);
+        let mut completed = false;
+        for &b in &f {
+            completed = fsm.push_byte(b);
+        }
+        if completed {
+            fsm.freshness().note_legal_frame(t_ms);
+        }
+        completed
+    }
+
+    #[test]
+    fn fresh_right_after_legal_frame() {
+        let mut fsm = RemoteFsm::new();
+        assert!(push_frame_at(&mut fsm, 1000));
+        // 刚收到合法帧：新鲜
+        assert!(fsm.fresh_at(1000));
+        assert!(fsm.stats().fresh);
+    }
+
+    #[test]
+    fn stays_fresh_while_frames_keep_arriving() {
+        let mut fsm = RemoteFsm::new();
+        // 正常 50Hz 帧：每 20ms 一帧，持续远超一个窗口
+        let mut t = 0u32;
+        while t < 10_000 {
+            t += 20;
+            assert!(push_frame_at(&mut fsm, t), "第 {}ms 帧应合法", t);
+            assert!(fsm.fresh_at(t), "连续来帧期间必须保持新鲜 (t={})", t);
+        }
+        assert!(fsm.stats().fresh);
+    }
+
+    #[test]
+    fn becomes_stale_after_frames_stop() {
+        let mut fsm = RemoteFsm::new();
+        assert!(push_frame_at(&mut fsm, 1000));
+        // 窗口内仍新鲜
+        assert!(fsm.fresh_at(1000 + CFG_REMOTE_FRESHNESS_WINDOW_MS));
+        // 窗口刚过：不新鲜
+        assert!(!fsm.fresh_at(1000 + CFG_REMOTE_FRESHNESS_WINDOW_MS + 1));
+        assert!(!fsm.stats().fresh);
+        assert_eq!(
+            fsm.freshness().ms_since_legal(1000 + CFG_REMOTE_FRESHNESS_WINDOW_MS + 1),
+            Some(CFG_REMOTE_FRESHNESS_WINDOW_MS + 1)
+        );
+    }
+
+    #[test]
+    fn bad_crc_frame_does_not_refresh() {
+        let mut fsm = RemoteFsm::new();
+        assert!(push_frame_at(&mut fsm, 1000));
+        // 坏 CRC 帧（帧头对、校验错）：不得刷新时间戳
+        let mut bad = frame(0.9, 0.0, 0.0, 0.0);
+        bad[18] ^= 0xFF;
+        let mut completed = false;
+        for &b in &bad {
+            completed = fsm.push_byte(b);
+        }
+        assert!(completed, "坏 CRC 帧也会完成字节流，只是被 parse 丢弃");
+        // 调用方（固件/仿真）只在 parse 接受（poll() 返回 Some）时才记时间，
+        // 坏帧不会触发 note_legal_frame —— 本测试不记即正确接线的模拟。
+        assert_eq!(fsm.stats().drop_count, 1);
+        // 窗口外必须仍判不新鲜（坏帧没有续命）
+        assert!(!fsm.fresh_at(1000 + CFG_REMOTE_FRESHNESS_WINDOW_MS + 1));
+        // 对照：若是合法帧则会续命到新鲜
+        assert!(push_frame_at(&mut fsm, 1000 + CFG_REMOTE_FRESHNESS_WINDOW_MS + 1));
+        assert!(fsm.fresh_at(1000 + CFG_REMOTE_FRESHNESS_WINDOW_MS + 1));
+    }
+
+    #[test]
+    fn no_legal_frame_ever_not_fresh() {
+        let mut fsm = RemoteFsm::new();
+        // 一帧合法帧都没有（哪怕推过垃圾字节）
+        for &b in &[0x01u8, 0x02, 0xAA, 0x55, 0x03] {
+            fsm.push_byte(b);
+        }
+        assert!(!fsm.fresh_at(999_999));
+        assert!(!fsm.stats().fresh);
+    }
+
+    #[test]
+    fn shared_judgment_one_implementation() {
+        // 仿真与固件必须用同一个 RemoteFreshness 判定——直接构造两条
+        // 调用路径：固件（tick→ms）与仿真（Rig.t→ms），断言同一输入
+        // 下结果一致，且都落在窗口边界语义上。
+        let fw_path = {
+            let mut f = RemoteFreshness::new();
+            // 固件: 400Hz, tick*LOOP_US/1000 → 2.5ms/拍
+            f.note_legal_frame(100 * 5 / 2); // tick=100 → 250ms
+            f.fresh_at(250 + CFG_REMOTE_FRESHNESS_WINDOW_MS)
+        };
+        let sim_path = {
+            let mut s = RemoteFreshness::new();
+            // 仿真: Rig.t (s) → ms
+            s.note_legal_frame((0.25f32 * 1000.0) as u32);
+            s.fresh_at(250 + CFG_REMOTE_FRESHNESS_WINDOW_MS)
+        };
+        assert!(fw_path, "固件路径窗口内应新鲜");
+        assert!(sim_path, "仿真路径窗口内应新鲜");
+        assert_eq!(fw_path, sim_path, "两条路径必须同判");
+        // 边界外一致
+        let fw_out = {
+            let mut f = RemoteFreshness::new();
+            f.note_legal_frame(250);
+            f.fresh_at(251 + CFG_REMOTE_FRESHNESS_WINDOW_MS)
+        };
+        assert!(!fw_out);
+    }
+
+    #[test]
+    fn u32_wraparound_safe() {
+        let mut fsm = RemoteFreshness::new();
+        // 时间回绕（固件 tick.wrapping_add 场景）：最后一帧在 u32 顶部附近
+        fsm.note_legal_frame(u32::MAX - 100);
+        // 回绕后 50ms：差值 wrapping 应为 150ms，仍在窗口内
+        assert!(fsm.fresh_at(50));
+        assert_eq!(fsm.ms_since_legal(50), Some(150));
+        // 回绕后远超窗口
+        assert!(!fsm.fresh_at(CFG_REMOTE_FRESHNESS_WINDOW_MS + 200));
     }
 }
