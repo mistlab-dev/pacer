@@ -13,3 +13,7 @@ crates/pacer-sim/tests/gps_inject.rs（3 个测试），需要在使用方机器
 - 未分配任何引脚，未使用/未配置 USART1（调试/CLI）或 USART3（遥控）。
 - 未实现返航（RTH）、未改失控行为、未加自动降落、未改降落逻辑。
 - 未声称 GPS 硬件已连接：硬件未接线，仅为软件解析 + 仿真注入。
+
+## 2026-12-12 PR #18 review-fix（cbd0500 之上）
+
+- 本轮 review-fix（编译错误、RMC 字段下界、nmea_coord 小数位切分）同样未在本机编译或测试（按任务要求禁跑 cargo/rustc，OOM 风险），仅经人工代码审阅验证。

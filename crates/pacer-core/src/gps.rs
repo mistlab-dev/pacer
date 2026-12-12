@@ -68,8 +68,10 @@ impl Gps {
     pub fn feed(&mut self, byte: u8) {
         if byte == b'\n' || byte == b'\r' {
             if !self.buf.is_empty() {
-                self.parse_sentence(&self.buf);
+                // 先把缓冲内容拷出，避免同时可变/不可变借用 self（parse_sentence 需要 &mut self）
+                let line: String<NMEA_MAX_LEN> = self.buf.clone();
                 self.buf.clear();
+                self.parse_sentence(&line);
             }
             return;
         }
@@ -208,7 +210,8 @@ impl Gps {
 
     /// RMC：$GPRMC,time,status,lat,N/S,lon,E/W,...*CS
     fn parse_rmc(&mut self, f: &Vec<&str, 32>) {
-        if f.len() < 6 {
+        // 需要至少 7 个字段：f[6] 是 E/W，短句（即使校验和正确）按无效处理，不越界
+        if f.len() < 7 {
             self.fix.valid = false;
             return;
         }
@@ -253,17 +256,37 @@ impl Default for Gps {
     }
 }
 
-/// NMEA 坐标 ddmm.mmmm → 十进制度（dd + mm.mmmm/60）
+/// NMEA 坐标 ddmm.mmm… → 十进制度（dd + mm.mmm…/60）
+/// 按小数点切分：小数点前紧邻的两位是整分，再往前是度；小数部分可 3/4 位甚至缺省。
+/// 非法输入（缺数字、分 >=60、非数字等）返回 None，不 panic。
 fn nmea_coord(s: &str) -> Option<f64> {
-    if s.len() < 4 {
+    // 找小数点；"ddmm"（无小数点，分小数缺省）也允许
+    let (int_part, frac_part) = match s.find('.') {
+        Some(i) => (&s[..i], &s[i + 1..]),
+        None => (s, ""),
+    };
+    // 整分是小数点前最后两位；度部分至少 1 位（纬度 dd=2、经度 ddd=3 都满足）
+    if int_part.len() < 3 {
         return None;
     }
-    let deg_digits = s.len() - 7; // 固定 4 位分小数 "mm.mmmm"
-    if deg_digits < 2 {
+    let deg_str = &int_part[..int_part.len() - 2];
+    let min_str = &int_part[int_part.len() - 2..];
+    // 小数部分必须全为数字（可为空串 = 无小数）
+    if !frac_part.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let deg: f64 = s[..deg_digits].parse().ok()?;
-    let min: f64 = s[deg_digits..].parse().ok()?;
+    let deg: f64 = deg_str.parse().ok()?;
+    let min_int: f64 = min_str.parse().ok()?;
+    let min_frac: f64 = if frac_part.is_empty() {
+        0.0
+    } else {
+        let mut scale = 1.0;
+        for _ in 0..frac_part.len() {
+            scale *= 10.0;
+        }
+        frac_part.parse::<f64>().ok()? / scale
+    };
+    let min = min_int + min_frac;
     if !(0.0..60.0).contains(&min) {
         return None;
     }
@@ -340,8 +363,11 @@ mod tests {
     #[test]
     fn bad_checksum_reported_invalid() {
         let mut g = Gps::new();
-        // 篡改校验和
-        let bad = "$" + GGA_BODY + "*FF\n";
+        // 篡改校验和（no_std 下用 heapless String 拼接，&str 不能用 + 相加）
+        let mut bad = String::<160>::new();
+        bad.push('$').ok();
+        bad.push_str(GGA_BODY).ok();
+        bad.push_str("*FF\n").ok();
         g.feed_bytes(bad.as_bytes());
         assert!(!g.fix().valid);
         assert_eq!(g.checksum_errors(), 1);
@@ -433,7 +459,7 @@ mod tests {
         g.feed_bytes(sentence(GGA_BODY).as_bytes());
         let before = g.fix().clone();
         g.feed_bytes(sentence("GPZDA,123519,23,03,1994,00,00").as_bytes());
-        assert_eq!(g.fix(), before);
+        assert_eq!(g.fix(), &before);
     }
 
     #[test]
@@ -444,5 +470,51 @@ mod tests {
             g.feed(*b);
         }
         assert!(g.fix().valid);
+    }
+
+    #[test]
+    fn short_rmc_with_valid_checksum_invalid_no_panic() {
+        // 恰好 6 个字段的 RMC（缺 E/W，f[6] 不存在），校验和正确：
+        // 必须按无效处理而不是越界 panic
+        let mut g = Gps::new();
+        g.feed_bytes(sentence("GPRMC,123519,A,4807.038,N,01131.000").as_bytes());
+        assert!(!g.fix().valid);
+        assert_eq!(g.sentences(), 1);
+        assert_eq!(g.checksum_errors(), 0);
+    }
+
+    #[test]
+    fn coord_four_fractional_minute_digits() {
+        // 4 位分小数（标准 NMEA 常见格式）也要正确解析
+        let mut g = Gps::new();
+        let body = "GPGGA,123519,4807.0380,N,01131.0000,E,1,8,0.9,545.4,M,47.0,M,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        let f = g.fix();
+        assert!(f.valid);
+        assert!((f.lat_deg - 48.11730).abs() < 1e-5, "lat={}", f.lat_deg);
+        assert!((f.lon_deg - 11.516667).abs() < 1e-5, "lon={}", f.lon_deg);
+    }
+
+    #[test]
+    fn coord_malformed_rejected_no_panic() {
+        // 缺度位 / 缺分位 / 分钟 >=60 / 非数字：全部返回 None，fix 无效且不 panic
+        for bad in ["07.038,N", "4807..038", "4899.038", "48xx.038", "4807.03x"] {
+            let body = match bad {
+                "07.038,N" => "GPGGA,123519,07.038,N,01131.000,E,1,8,0.9,545.4,M,47.0,M,,",
+                "4807..038" => "GPGGA,123519,4807..038,N,01131.000,E,1,8,0.9,545.4,M,47.0,M,,",
+                "4899.038" => "GPGGA,123519,4899.038,N,01131.000,E,1,8,0.9,545.4,M,47.0,M,,",
+                "48xx.038" => "GPGGA,123519,48xx.038,N,01131.000,E,1,8,0.9,545.4,M,47.0,M,,",
+                _ => "GPGGA,123519,4807.03x,N,01131.000,E,1,8,0.9,545.4,M,47.0,M,,",
+            };
+            let mut g = Gps::new();
+            g.feed_bytes(sentence(body).as_bytes());
+            assert!(!g.fix().valid, "bad coord {} must be invalid", bad);
+        }
+        // 纯函数层面的边界检查：分 60.0 非法、无小数点的 ddmm 合法
+        assert!(nmea_coord("4807.038").is_some());
+        assert!((nmea_coord("4807.038").unwrap() - 48.1173).abs() < 1e-9);
+        assert!(nmea_coord("4860.000").is_none());
+        assert!(nmea_coord("01131.000").is_some());
+        assert!((nmea_coord("01131.000").unwrap() - 11.516666666666667).abs() < 1e-9);
     }
 }
