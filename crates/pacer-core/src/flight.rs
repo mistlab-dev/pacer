@@ -44,7 +44,7 @@ pub struct FlightManager {
     pub land_throttle: f32,
     /// 降级开环慢降的切入刹车偏置是否已应用（首拍一次性）
     pub land_brake_applied: bool,
-    /// Landing 状态累计时长（降级超时兜底用，参照 BF failsafe 超时）
+    /// Landing 状态累计时长（降落超时兜底用，参照 BF failsafe 超时）
     pub land_timer: f32,
     pub takeoff_throttle: f32,
     /// 当前摇杆输入 (rx 任务更新)
@@ -91,6 +91,10 @@ impl FlightManager {
             CFG_HOVER_THROTTLE,
         );
         self.land_brake_applied = false;
+        /* 每次切入降落都清零计时：land_timer 只在 new() 时为 0，
+         * 不清零的话同一次上电里第二次降落会在切入瞬间就超时停桨
+         * （第一次降落的计时残留）。 */
+        self.land_timer = 0.0;
     }
 
     /// 安全检查 (对应 C check_safety) — 在控制环 400Hz 调用
@@ -339,6 +343,35 @@ mod tests {
             }
         }
         assert!(disarmed, "超时必须强制 disarm 兜底");
+    }
+
+    #[test]
+    fn second_landing_resets_timer() {
+        let mut f = flying();
+        f.state = FlightState::Landing;
+        f.begin_landing(CFG_HOVER_THROTTLE);
+        /* 第一次降落跑满超时窗口但不超时（差 1s） */
+        let dt = CFG_CONTROL_DT;
+        let n = ((CFG_LAND_TIMEOUT_SEC - 1.0) / dt) as u32;
+        for _ in 0..n {
+            f.landing_step(dt);
+        }
+        assert_eq!(f.state, FlightState::Landing);
+        assert!(f.land_timer >= CFG_LAND_TIMEOUT_SEC - 1.0 - 1e-4);
+        /* 触地停机（landing_step 的 disarm 兜底也可以）→ 重新起飞 */
+        f.landing_step(dt);
+        while f.state == FlightState::Landing {
+            f.landing_step(dt);
+        }
+        assert_eq!(f.state, FlightState::Disarmed);
+        f.state = FlightState::Flying;
+        /* 第二次切入降落：计时必须从 0 开始，否则残留计时会让它
+         * 在切入后极短时间（甚至首拍）就误判超时停桨 */
+        f.begin_landing(CFG_HOVER_THROTTLE);
+        assert_eq!(f.land_timer, 0.0, "切入降落必须清零 land_timer");
+        let thr = f.landing_step(dt);
+        assert_eq!(f.state, FlightState::Landing, "第二降首拍不得立即超时停桨");
+        assert!(thr > 0.0);
     }
 
     #[test]
