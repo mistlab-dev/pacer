@@ -24,6 +24,7 @@ pub mod math_util;
 pub mod mavlink;
 pub mod motor;
 pub mod pid;
+pub mod position;
 pub mod quad_mixer;
 pub mod remote_fsm;
 pub mod telemetry;

@@ -13,6 +13,7 @@ use crate::filter::{Filter, FilterConfig};
 use crate::flight::{FlightEvent, FlightManager, FlightState, RemoteCmd, SafetyEvent};
 use crate::altitude::{AltitudeEstimator, AltitudeHold, LAND_TOUCHDOWN_M};
 use crate::imu_types::{Attitude, ImuSample};
+use crate::position::{PosHoldCtrl, PosVel};
 use crate::quad_mixer::QuadMixer;
 
 /// 连续丢帧超过该数量即判定 IMU 失效（禁止解锁）
@@ -31,6 +32,8 @@ pub struct TickInput {
     pub battery_raw: Option<u16>,
     /// 本拍 ToF 测距（mm），None 表示没装或没读到
     pub tof_mm: Option<u16>,
+    /// 本拍水平位置/速度反馈（GPS/光流），None 表示没有定位源
+    pub pos: Option<PosVel>,
 }
 
 /// 单拍输出
@@ -50,6 +53,8 @@ pub struct TickOutput {
     pub altitude: f32,
     /// 本拍定高是否真的在接管油门
     pub alt_hold_active: bool,
+    /// 本拍水平位置环是否真的在接管姿态
+    pub pos_hold_active: bool,
 }
 
 /// 飞控闭环状态
@@ -64,6 +69,10 @@ pub struct ControlLoop {
     pub battery_status: BatteryStatus,
     pub alt_est: AltitudeEstimator,
     pub alt_hold: AltitudeHold,
+    /// 水平位置环 (#17)：锁定目标后接管 roll/pitch 姿态目标。
+    /// 反馈由 TickInput.pos 提供（GPS/光流由上层接），无定位源时
+    /// 不接管；遥控 roll/pitch 杆量超死区自动交回手动。
+    pub pos_hold: PosHoldCtrl,
     /// 紧急倾斜阈值（度），CLI 可调
     pub tilt_max: f32,
     /// 滤波器是否已用首帧加速度初始化
@@ -101,6 +110,7 @@ impl ControlLoop {
             battery_status: BatteryStatus::Ok,
             alt_est: AltitudeEstimator::new(),
             alt_hold: AltitudeHold::new(),
+            pos_hold: PosHoldCtrl::new(),
             tilt_max: CFG_QUAD_MAX_TILT_EMERGENCY,
             att_ready: false,
             imu_frames: 0,
@@ -116,6 +126,17 @@ impl ControlLoop {
     /// IMU 挂载状态（与硬件探测结果一致，上电时设置一次）
     pub fn set_imu_ok(&mut self, ok: bool) {
         self.flight.imu_ok = ok;
+    }
+
+    /// 锁定水平目标位置（进入定点/朝该点飞）。目标坐标由上层给
+    /// （通常是按下按钮那一刻定位系统上报的位置）。
+    pub fn engage_pos_hold(&mut self, x: f32, y: f32) {
+        self.pos_hold.engage(x, y);
+    }
+
+    /// 退出水平位置环，交回遥控
+    pub fn disengage_pos_hold(&mut self) {
+        self.pos_hold.disengage();
     }
 
     pub fn state(&self) -> FlightState {
@@ -198,9 +219,24 @@ impl ControlLoop {
         /* 5. 姿态控制 + 混控 → 电机推力 */
         let mut motors = [0.0f32; 4];
         let mut alt_hold_active = false;
+        let mut pos_hold_active = false;
         // 定高开着但 ToF 失效 → 立刻交回手动，不允许拿旧高度硬撑
         if self.alt_hold.enabled && !self.alt_est.valid && self.flight.state == FlightState::Flying {
             self.alt_hold.disengage();
+        }
+        // 位置环开着但定位失效 / 飞手推杆 → 交回手动（同定高语义）。
+        // 另外姿态环被切到 Rate（acro）模式也视为飞手接管——位置环
+        // 输出目标角，在 Rate 模式下无意义。
+        const POS_STICK_DEADZONE: f32 = 0.20;
+        let pilot_takes_over = self.pos_hold.target.is_some()
+            && (rc.roll.abs() > POS_STICK_DEADZONE
+                || rc.pitch.abs() > POS_STICK_DEADZONE
+                || self.att_ctrl.mode() == crate::attitude::AttMode::Rate);
+        if self.pos_hold.target.is_some()
+            && (input.pos.is_none() || pilot_takes_over)
+            && self.flight.state == FlightState::Flying
+        {
+            self.pos_hold.disengage();
         }
         match self.flight.state {
             FlightState::Flying => {
@@ -210,7 +246,23 @@ impl ControlLoop {
                 } else {
                     self.flight.takeoff_ramp(rc.throttle, dt)
                 };
-                self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
+                /* #17：位置环接管姿态——目标角来自 PosHoldCtrl，
+                 * 油门与 yaw 仍归遥控（油门可被 alt_hold 接管，
+                 * 两层正交组合：alt_hold 管 vz、pos_hold 管 xy） */
+                if self.pos_hold.target.is_some() && input.pos.is_some() {
+                    pos_hold_active = true;
+                    let pv = input.pos.unwrap();
+                    let (tp, tr) = self.pos_hold.update(pv, att.yaw, self.tilt_max);
+                    // 目标角（度）→ 折算成 Angle 模式杆量
+                    self.att_ctrl.set_input(
+                        eff_thr,
+                        tr / CFG_QUAD_MAX_ANGLE,
+                        tp / CFG_QUAD_MAX_ANGLE,
+                        rc.yaw,
+                    );
+                } else {
+                    self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
+                }
                 let out = self.att_ctrl.update(&att, &self.last_sample, dt);
                 let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
                 motors = m.motor;
@@ -282,6 +334,7 @@ impl ControlLoop {
             battery_voltage: self.battery_v,
             altitude: self.alt_est.z,
             alt_hold_active,
+            pos_hold_active,
         }
     }
 
@@ -352,6 +405,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -363,6 +417,7 @@ mod tests {
                     remote_valid: true,
                     battery_raw: Some(bat_ok()),
                     tof_mm: None,
+                    pos: None,
                 },
                 DT,
             );
@@ -494,6 +549,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -510,6 +566,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -543,6 +600,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(low),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -555,6 +613,7 @@ mod tests {
                     remote_valid: true,
                     battery_raw: Some(low),
                     tof_mm: None,
+                    pos: None,
                 },
                 DT,
             );
@@ -578,6 +637,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -601,6 +661,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -613,6 +674,7 @@ mod tests {
                     remote_valid: true,
                     battery_raw: Some(bat_ok()),
                     tof_mm: None,
+                    pos: None,
                 },
                 DT,
             );
@@ -675,6 +737,7 @@ mod tests {
             remote_valid: true,
             battery_raw: Some(bat_ok()),
             tof_mm: Some(2500),
+            pos: None,
         };
         // 先让估计器初始化并判有效，同时收油门切入降落
         let mut saw_valid = false;

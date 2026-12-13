@@ -1166,6 +1166,9 @@ mod app {
                 battery_raw: bat_raw,
                 // 还没装 ToF：定高逻辑已就绪，传感器接上后把这里换成实测值即可
                 tof_mm: None,
+                // 还没有 GPS/光流：位置环逻辑已就绪（#17），定位源接上后
+                // 把这里换成实测 PosVel 即可
+                pos: None,
             },
             CONTROL_DT,
         );
