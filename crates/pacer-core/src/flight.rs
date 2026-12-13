@@ -172,6 +172,34 @@ impl FlightManager {
         user_throttle.max(self.takeoff_throttle)
     }
 
+    /// 统一解锁入口（#13）：串口 motor arm 与摇杆解锁共用同一套
+    /// 安全条件——IMU 正常、遥控已连接、电池非 Critical、机体水平。
+    /// 状态不是 Disarmed 也拒绝（NotDisarmed），不做隐式状态跳转。
+    pub fn try_arm(
+        &mut self,
+        tilt_deg: f32,
+        battery: crate::battery::BatteryStatus,
+    ) -> ArmResult {
+        if self.state != FlightState::Disarmed {
+            return ArmResult::Rejected(ArmRejectReason::NotDisarmed);
+        }
+        if !self.imu_ok {
+            return ArmResult::Rejected(ArmRejectReason::ImuFault);
+        }
+        if !self.remote_connected {
+            return ArmResult::Rejected(ArmRejectReason::RemoteLost);
+        }
+        if battery == crate::battery::BatteryStatus::Critical {
+            return ArmResult::Rejected(ArmRejectReason::BatteryCritical);
+        }
+        if tilt_deg > CFG_PREFLIGHT_LEVEL_DEG {
+            return ArmResult::Rejected(ArmRejectReason::Tilted);
+        }
+        self.state = FlightState::Armed;
+        self.takeoff_throttle = 0.0;
+        ArmResult::Armed
+    }
+
     /// 摇杆解锁/上锁/起飞/降落逻辑 (对应 C rx_task, 200Hz 调用)
     /// stick_hold_ms: 当前摇杆姿势已持续毫秒数 (由调用方计时)
     pub fn handle_sticks(
@@ -255,6 +283,23 @@ pub enum FlightEvent {
     Takeoff,
     Landing,
     ArmRejectedTilt,
+}
+
+/// 串口/摇杆共用的解锁拒绝原因（#13：串口 motor arm 不得绕过
+/// 摇杆解锁的安全条件，拒绝时要给出能看懂的原因）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmRejectReason {
+    NotDisarmed,
+    ImuFault,
+    RemoteLost,
+    BatteryCritical,
+    Tilted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmResult {
+    Armed,
+    Rejected(ArmRejectReason),
 }
 
 #[cfg(test)]
@@ -376,6 +421,60 @@ mod tests {
     }
 
     #[test]
+    /// #13：串口 motor arm 必须走与摇杆解锁同一套安全条件，
+    /// 不满足时拒绝并保持 Disarmed。
+    #[test]
+    fn try_arm_enforces_same_conditions_as_stick_arm() {
+        let mut f = FlightManager::new();
+        f.imu_ok = true;
+        f.remote_connected = true;
+        let dt = CFG_CONTROL_DT;
+        let _ = dt;
+
+        // IMU 故障 → 拒绝
+        f.imu_ok = false;
+        assert_eq!(
+            f.try_arm(0.0, BatteryStatus::Ok),
+            ArmResult::Rejected(ArmRejectReason::ImuFault)
+        );
+        assert_eq!(f.state, FlightState::Disarmed);
+        f.imu_ok = true;
+
+        // 遥控未连接 → 拒绝
+        f.remote_connected = false;
+        assert_eq!(
+            f.try_arm(0.0, BatteryStatus::Ok),
+            ArmResult::Rejected(ArmRejectReason::RemoteLost)
+        );
+        assert_eq!(f.state, FlightState::Disarmed);
+        f.remote_connected = true;
+
+        // 电池 Critical → 拒绝
+        assert_eq!(
+            f.try_arm(0.0, BatteryStatus::Critical),
+            ArmResult::Rejected(ArmRejectReason::BatteryCritical)
+        );
+        assert_eq!(f.state, FlightState::Disarmed);
+
+        // 机体不水平 → 拒绝（10° 门槛）
+        assert_eq!(
+            f.try_arm(CFG_PREFLIGHT_LEVEL_DEG + 1.0, BatteryStatus::Ok),
+            ArmResult::Rejected(ArmRejectReason::Tilted)
+        );
+        assert_eq!(f.state, FlightState::Disarmed);
+
+        // 全部满足 → 解锁
+        assert_eq!(f.try_arm(2.0, BatteryStatus::Ok), ArmResult::Armed);
+        assert_eq!(f.state, FlightState::Armed);
+
+        // 已 Armed 再 arm → 拒绝（不做隐式状态跳转）
+        assert_eq!(
+            f.try_arm(0.0, BatteryStatus::Ok),
+            ArmResult::Rejected(ArmRejectReason::NotDisarmed)
+        );
+        assert_eq!(f.state, FlightState::Armed);
+    }
+
     fn arm_takeoff_land_sequence() {
         let mut f = FlightManager::new();
         f.imu_ok = true;

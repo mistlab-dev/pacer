@@ -25,7 +25,7 @@ use pacer_core::cli::{self, BiasSensor, CalibSensor, CliBuf, CliCmd};
 #[allow(unused_imports)]
 use pacer_core::control::{ControlLoop, TickInput};
 #[allow(unused_imports)]
-use pacer_core::flight::FlightState;
+use pacer_core::flight::{ArmRejectReason, ArmResult, FlightState};
 #[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
@@ -734,11 +734,30 @@ mod app {
                             uart_write_str(&mut *cli_tx, "\r\n[OK] motors stopped\r\n> ");
                         }
                         Some(CliCmd::MotorArm) => {
-                            if ctrl.flight.state == FlightState::Disarmed {
-                                ctrl.flight.state = FlightState::Armed;
-                                uart_write_str(&mut *cli_tx, "\r\n[OK] armed\r\n> ");
-                            } else {
-                                uart_write_str(&mut *cli_tx, "\r\n[ERR] not disarmed\r\n> ");
+                            /* #13：串口解锁不得绕过摇杆解锁的安全条件
+                             * （IMU 正常、遥控已连接、电池非 Critical、
+                             * 机体水平），拒绝时给出能看懂的原因。 */
+                            let att = ctrl.filter.attitude();
+                            let tilt = ctrl.flight.tilt(att.roll, att.pitch);
+                            match ctrl
+                                .flight
+                                .try_arm(tilt, ctrl.battery_status)
+                            {
+                                ArmResult::Armed => {
+                                    uart_write_str(&mut *cli_tx, "\r\n[OK] armed\r\n> ");
+                                }
+                                ArmResult::Rejected(reason) => {
+                                    let why = match reason {
+                                        ArmRejectReason::NotDisarmed => "not disarmed",
+                                        ArmRejectReason::ImuFault => "imu fault",
+                                        ArmRejectReason::RemoteLost => "remote not connected",
+                                        ArmRejectReason::BatteryCritical => "battery critical",
+                                        ArmRejectReason::Tilted => "airframe not level",
+                                    };
+                                    let mut s = String::<64>::new();
+                                    let _ = write!(s, "\r\n[ERR] arm rejected: {}\r\n> ", why);
+                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                }
                             }
                         }
                         Some(CliCmd::MotorDisarm) => {
