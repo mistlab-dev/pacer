@@ -122,6 +122,14 @@ impl FlightManager {
             self.begin_landing(current_throttle);
             return Some(SafetyEvent::SignalLostLand);
         }
+        /* 4. IMU 失效 (#12)：飞行中姿态反馈不可信时继续盲飞是
+         * 无保护状态。降落的闭环/降级路径同样依赖姿态反馈，
+         * IMU 没了"降落"不成立 → 进 Emergency（电机停、姿态
+         * 控制禁用），与倾斜保护同级，需紧急恢复姿势解除。 */
+        if !self.imu_ok && self.state == FlightState::Flying {
+            self.state = FlightState::Emergency;
+            return Some(SafetyEvent::ImuFaultEmergency);
+        }
         None
     }
 
@@ -274,6 +282,10 @@ pub enum SafetyEvent {
     TiltEmergency,
     BatteryCriticalLand,
     SignalLostLand,
+    /// #12：飞行中 IMU 连续失效（姿态反馈不可信，继续盲飞）。
+    /// 进入 Emergency（电机停、姿态控制禁用），不走降落——
+    /// 闭环/慢降路径同样依赖姿态反馈，IMU 没了降不了。
+    ImuFaultEmergency,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

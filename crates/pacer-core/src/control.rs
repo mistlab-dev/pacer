@@ -379,6 +379,60 @@ mod tests {
         assert_eq!(ctrl.state(), FlightState::Flying);
     }
 
+    /// #12：飞行中 IMU 连续丢帧超限 → 进 Emergency（电机停），
+    /// 不是继续盲飞，也不是走降落（降落同样依赖姿态反馈）。
+    #[test]
+    fn imu_loss_in_flight_goes_emergency() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+
+        // 飞行中不给采样，连续超过 IMU_MISS_LIMIT(10) 帧
+        let mut fired_ev = None;
+        let mut last = None;
+        for _ in 0..400 {
+            last = Some(c.step(
+                TickInput { rc: fly_pose(), remote_valid: true, ..Default::default() },
+                DT,
+            ));
+            if last.as_ref().unwrap().safety_ev.is_some() {
+                fired_ev = last.as_ref().unwrap().safety_ev;
+            }
+        }
+        let last = last.unwrap();
+        assert!(!c.flight.imu_ok, "丢帧超限应判 IMU 失效");
+        assert_eq!(c.state(), FlightState::Emergency, "飞行中 IMU 失效应进 Emergency");
+        assert_eq!(
+            fired_ev,
+            Some(SafetyEvent::ImuFaultEmergency),
+            "应上报 ImuFaultEmergency 事件"
+        );
+        assert!(
+            last.motors.iter().all(|&m| m <= 0.0),
+            "Emergency 状态电机应停转/怠速"
+        );
+    }
+
+    /// #12：IMU 失效 Emergency 可用紧急恢复姿势回到 Disarmed，
+    /// 保护不是锁死状态。
+    #[test]
+    fn imu_emergency_recoverable_via_emergency_clear() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        // 触发 IMU 失效保护
+        for _ in 0..400 {
+            c.step(
+                TickInput { rc: fly_pose(), remote_valid: true, ..Default::default() },
+                DT,
+            );
+        }
+        assert_eq!(c.state(), FlightState::Emergency);
+
+        // 紧急恢复姿势（油门低 + yaw 左 + pitch 前推）保持 2s
+        let clear_pose = RemoteCmd { throttle: 0.0, roll: 0.0, pitch: 1.0, yaw: -1.0 };
+        run(&mut c, clear_pose, 2.2);
+        assert_eq!(c.state(), FlightState::Disarmed, "紧急恢复姿势保持应回到 Disarmed");
+    }
+
     #[test]
     fn imu_initialises_on_first_frame() {
         let mut c = ControlLoop::new();
