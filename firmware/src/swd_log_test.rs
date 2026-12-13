@@ -2,9 +2,15 @@
 #![no_main]
 
 use core::fmt::Write;
+use core::panic::PanicInfo;
 use cortex_m_rt::entry;
-use panic_halt as _;
 use stm32h7xx_hal::{pac, prelude::*, serial::Serial};
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}
+
 
 #[entry]
 fn main() -> ! {
