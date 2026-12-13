@@ -144,6 +144,16 @@ pub const CFG_ARM_STICK_TIMEOUT_SEC: f32 = 3.0;
 /// 确定，不得把 0.5s 当作等待时长使用（见 #15）。
 pub const CFG_NO_SIGNAL_TIMEOUT_SEC: f32 = 0.5;
 
+/// #15：失联后先保持等待（悬停）的时长——**暂定值，Tian 尚未拍板**。
+/// 语义：遥控帧停止（#23 新鲜度判定）进入 LostLinkWait 后，超过此时长
+/// 仍联系不上才转入返航（RTH）。等待期内遥控恢复随时交回 Flying。
+/// Tian 定了之后只改这一个常数。
+pub const CFG_LOSTLINK_WAIT_SEC: f32 = 5.0;
+
+/// #15：返航水平位置控制的倾斜限角。返航是自动飞行，飞手不可见杆量，
+/// 倾角上限比手动自稳更保守（与 CFG_POS_TILT_MAX_DEG 同级取小）。
+pub const CFG_RTH_TILT_MAX_DEG: f32 = 20.0;
+
 /* ==================== 摇杆姿势检测 ==================== */
 
 pub const CFG_STICK_THROTTLE_LOW: f32 = 0.05;

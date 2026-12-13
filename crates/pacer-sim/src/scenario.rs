@@ -367,8 +367,9 @@ pub fn battery_low() -> Report {
 }
 
 /// 信号丢失：遥控帧停发（走新鲜度判定，#23/#41）。
-/// 失联后**不降落**（#7，Tian：「不能没遥控直接降落啊」）——保持
-/// Flying 等待（#15，等待时长未定），断开沿上报 RemoteLostHold。
+/// 失联后**不降落**（#7，Tian：「不能没遥控直接降落啊」）——进入
+/// LostLinkWait 悬停等待（#15），断开沿上报 RemoteLostWait；
+/// 无定位反馈时超时也继续等待（返航不可行，不发明新动作）。
 pub fn signal_lost() -> Report {
     let mut r = Rig::new();
     r.arm_and_takeoff();
@@ -382,17 +383,124 @@ pub fn signal_lost() -> Report {
         true,
         bat_ok(),
     );
-    // 断开沿已被状态机观测到（等待阶段的入口标志）
-    let lost_observed = r.ctrl.flight.remote_lost;
-    let ok = r.last.state == FlightState::Flying && lost_observed;
+    // 断开沿：进 LostLinkWait 悬停等待（状态机显式阶段，#15）
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    let wait_alt = r.plant.altitude;
+    // 无定位（pos_on=false）：等满超时时长也必须继续等待，不得
+    // 降落也不得返航（返航需要定位，core 不猜硬件）
+    r.pos_on = false;
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let still_waiting = r.last.state == FlightState::LostLinkWait;
+    let ok = entered_wait && still_waiting;
     Report {
         name: "signal",
         ok,
         detail: format!(
-            "失联不降落(保持 Flying)={}, 失联已观测={}(等待后返航见 #15), 最终 {:?}",
-            r.last.state == FlightState::Flying,
-            lost_observed,
-            r.last.state
+            "失联进等待(LostLinkWait)={}, 无定位等满 {:.0}s 仍等待={}（不降落不返航）, 等待期高度 {:.2}→{:.2}m, 遥控恢复见 lostlink_rth",
+            entered_wait,
+            pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+            still_waiting,
+            wait_alt,
+            r.plant.altitude
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #15：失联 → 等待 → 超时返航（RTH 主链路）。
+/// 风把飞机吹离起飞点 → 遥控帧停发进 LostLinkWait → 超时且有定位 →
+/// Rth 位置环飞回原点（#27 局部坐标以起飞点为原点）→ 遥控恢复交回
+/// Flying。另断言返航中定位丢失 → Landing（自主慢降兜底）。
+pub fn lostlink_rth() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+
+    // 风推 +x，把飞机吹离起飞点（位置环未接管的正常飞行）
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    let drifted = r.plant.pos_x; // 距起飞点的水平偏移（起飞点=原点）
+
+    // 停发遥控帧 → LostLinkWait（新鲜度判定，与固件同源）
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+
+    // 等待超时（有定位反馈 pos_on=true 默认开）→ Rth
+    let wait_need = pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2;
+    r.run(wait_need, fly_pose(), true, bat_ok());
+    let entered_rth = r.last.state == FlightState::Rth;
+    let rth_start = ((r.plant.pos_x).powi(2) + (r.plant.pos_y).powi(2)).sqrt();
+
+    // 返航：位置环跟踪原点，水平距离应收敛
+    r.run(10.0, fly_pose(), true, bat_ok());
+    let rth_end = ((r.plant.pos_x).powi(2) + (r.plant.pos_y).powi(2)).sqrt();
+
+    // 遥控恢复 → 交回 Flying（飞手推杆超死区即接管为手动）
+    r.rc_frame_period = Some(0.02);
+    r.rc_next_frame_t = r.t;
+    r.run(0.2, fly_pose(), true, bat_ok());
+    let back_to_flying = r.last.state == FlightState::Flying;
+
+    let ok = drifted > 0.3 && entered_wait && entered_rth && rth_end < 0.5 && back_to_flying;
+    Report {
+        name: "lostlink_rth",
+        ok,
+        detail: format!(
+            "漂移 {:.2}m → LostLinkWait={} → Rth={} (起点 {:.2}m) → 返航后 {:.2}m → 遥控恢复回 Flying={}",
+            drifted, entered_wait, entered_rth, rth_start, rth_end, back_to_flying
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #15：返航中定位丢失 → 转 Landing 自主慢降（位置闭环不可继续时，
+/// 剩余自主动作只有慢降；不悬置耗电）。
+pub fn lostlink_rth_gps_lost() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let in_rth = r.last.state == FlightState::Rth;
+    // 定位源消失 → Landing
+    r.pos_on = false;
+    let out = r.tick(fly_pose(), true, bat_ok());
+    let fell_to_landing = out.state == FlightState::Landing
+        || out.safety_ev == Some(pacer_core::flight::SafetyEvent::RthGpsLost);
+
+    let ok = in_rth && fell_to_landing;
+    Report {
+        name: "rth_gps_lost",
+        ok,
+        detail: format!(
+            "进入 Rth={}, 定位丢失转 Landing={}（最终 {:?}）",
+            in_rth, fell_to_landing, out.state
         ),
         frames: r.frames,
     }
@@ -753,8 +861,9 @@ pub fn remote_freshness() -> Report {
     let window_ms = pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0;
     r.run(window_ms + 0.5, fly_pose(), true, bat_ok());
     let stale_after_stop = !r.rc_freshness.fresh_at((r.t * 1000.0) as u32);
-    // #7：失联后不降落——状态保持 Flying（等待阶段，等待后返航见 #15）
-    let still_flying = r.last.state == FlightState::Flying;
+    // #7/#15：失联后不降落——进 LostLinkWait 显式等待阶段（等待后
+    // 返航见 #15，有定位才可返航）
+    let still_flying = r.last.state == FlightState::LostLinkWait;
     // 观测字段也反映不新鲜
     let frame_stale = r.frames.last().map(|f| !f.rc_fresh).unwrap_or(false);
 
@@ -773,7 +882,7 @@ pub fn remote_freshness() -> Report {
         name: "rc_fresh",
         ok,
         detail: format!(
-            "帧流中 fresh={}, 停帧后 stale={}, 恢复后 fresh={}, 失联不降落(保持 Flying)={}, 观测字段同步={}",
+            "帧流中 fresh={}, 停帧后 stale={}, 恢复后 fresh={}, 失联不降落(进 LostLinkWait)={}, 观测字段同步={}",
             fresh_direct, stale_after_stop, fresh_after_resume, still_flying, frame_stale
         ),
         frames: r.frames,
@@ -803,17 +912,18 @@ pub fn timing_input_stress() -> Report {
     let still_flying_drops = r.last.state == FlightState::Flying; // 每帧率 < MISS_LIMIT，不误判失效
     r.drop_imu_frames = false;
 
-    // 3) 遥控停发：走新鲜度判定（帧停超窗 → 失联），失联不降落（#7）
+    // 3) 遥控停发：走新鲜度判定（帧停超窗 → 失联），失联不降落（#7），
+    //    进 LostLinkWait 等待阶段（#15）
     r.rc_frame_period = None;
     let window_ms = pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0;
     r.run(window_ms + 0.2, fly_pose(), true, bat_ok());
     let lost_detected = r.ctrl.flight.remote_lost && !r.rc_freshness.fresh();
-    let not_landed = r.last.state == FlightState::Flying;
+    let not_landed = r.last.state == FlightState::LostLinkWait;
 
     // 恢复
     r.rc_frame_period = Some(0.02);
     r.run(0.5, fly_pose(), true, bat_ok());
-    let recovered = r.rc_freshness.fresh();
+    let recovered = r.rc_freshness.fresh() && r.last.state == FlightState::Flying;
 
     let ok = stable_var_dt && miss_grew && still_flying_drops && lost_detected && not_landed && recovered;
     Report {
@@ -844,6 +954,8 @@ pub fn all() -> Vec<fn() -> Report> {
         land_without_tof,
         land_tof_recover,
         pos_hold_wind_reject,
+        lostlink_rth,
+        lostlink_rth_gps_lost,
         remote_freshness,
         timing_input_stress,
     ]

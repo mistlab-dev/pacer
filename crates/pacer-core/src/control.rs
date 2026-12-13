@@ -103,6 +103,10 @@ pub struct ControlLoop<M: Mixer = QuadMixer> {
     miss_streak: u32,
     /// 最近一帧有效采样（供角速率环使用）
     last_sample: ImuSample,
+    /// #15：进入 Rth 前的姿态环模式（失联自主要求 Angle 模式——
+    /// 位置环输出目标角，Rate 模式下会被当角速度；退出自主阶段
+    /// 恢复原模式，尊重飞手在 CLI 里选的 acro/Rate）
+    rth_prev_att_mode: crate::attitude::AttMode,
 }
 
 impl Default for ControlLoop<QuadMixer> {
@@ -140,6 +144,7 @@ impl<M: Mixer> ControlLoop<M> {
             emg_us: 0,
             miss_streak: 0,
             last_sample: ImuSample::default(),
+            rth_prev_att_mode: crate::attitude::AttMode::Angle,
         }
     }
 
@@ -224,7 +229,7 @@ impl<M: Mixer> ControlLoop<M> {
         self.flight.remote_connected = input.remote_valid;
         let tilt = self.flight.tilt(att.roll, att.pitch);
         let flight_ev = self.flight.handle_sticks(self.stick_us / 1000, tilt, self.battery_status);
-        let safety_ev = self.flight.check_safety(
+        let mut safety_ev = self.flight.check_safety(
             att.roll,
             att.pitch,
             self.battery_status,
@@ -336,6 +341,76 @@ impl<M: Mixer> ControlLoop<M> {
                     motors = m.motor;
                 }
             }
+            /* #15：失联等待——悬停保持（定高接管油门优先，否则直取
+             * 悬停油门；不走 takeoff_ramp，那是起飞渐变，ramp 完成后
+             * 恒 0.55 > 悬停 0.5 会带来持续爬升）。遥控恢复由
+             * check_safety 交回 Flying。等待超时且有定位反馈 →
+             * begin_rth 转返航；无定位继续等。 */
+            FlightState::LostLinkWait => {
+                let thr = if self.alt_hold.enabled && self.alt_est.valid {
+                    alt_hold_active = true;
+                    self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
+                } else {
+                    CFG_HOVER_THROTTLE
+                };
+                self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
+                let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
+                motors = m.motor;
+                /* 返航不可行（无定位）时不发明新动作，继续等待；
+                 * 等待期由其他安全链（电池/倾斜/超时）兜底。 */
+                if self.flight.lostlink_timer >= crate::config::CFG_LOSTLINK_WAIT_SEC
+                    && input.pos.is_some()
+                {
+                    // 局部坐标以起飞点为原点，返航目标 = 原点 (0,0)。
+                    // 自主飞行必须 Angle 模式（位置环输出目标角），
+                    // 记录原模式待退出自主后恢复
+                    self.rth_prev_att_mode = self.att_ctrl.mode();
+                    self.att_ctrl.set_mode(crate::attitude::AttMode::Angle);
+                    self.pos_hold.engage(0.0, 0.0);
+                    if self.flight.begin_rth() {
+                        safety_ev = Some(SafetyEvent::RthBegin);
+                    }
+                }
+            }
+            /* #15：自动返航——PosHoldCtrl 跟踪原点（起飞点），油门
+             * 归定高；失联中遥控 yaw 指令不可信，航向保持不动（0 指令）。
+             * 定位丢失 → 转 Landing 慢降（自主可控的剩余动作）；
+             * 遥控恢复 → check_safety 交回 Flying，位置环随即释放。 */
+            FlightState::Rth => {
+                match input.pos {
+                    Some(pv) => {
+                        pos_hold_active = true;
+                        let thr = if self.alt_hold.enabled && self.alt_est.valid {
+                            alt_hold_active = true;
+                            self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
+                        } else {
+                            CFG_HOVER_THROTTLE
+                        };
+                        let (tp, tr) = self.pos_hold.update(pv, att.yaw, crate::config::CFG_RTH_TILT_MAX_DEG);
+                        // 目标角（度）→ 折算成 Angle 模式杆量，与 Flying
+                        // 分支 pos_hold 接管路径同构
+                        self.att_ctrl.set_input(
+                            thr,
+                            tr / CFG_QUAD_MAX_ANGLE,
+                            tp / CFG_QUAD_MAX_ANGLE,
+                            0.0,
+                        );
+                        let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                        let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
+                        motors = m.motor;
+                    }
+                    None => {
+                        /* 返航中定位彻底丢失：位置无法闭环，剩余自主
+                         * 动作只有慢降。转入 Landing（复用闭环/降级
+                         * 两条路径）。 */
+                        self.pos_hold.disengage();
+                        self.flight.state = FlightState::Landing;
+                        self.flight.begin_landing(self.att_ctrl.throttle());
+                        safety_ev = Some(SafetyEvent::RthGpsLost);
+                    }
+                }
+            }
             FlightState::Armed => {
                 self.mixer.arm();
                 self.att_ctrl.set_enabled(true);
@@ -349,6 +424,15 @@ impl<M: Mixer> ControlLoop<M> {
                 }
                 self.att_ctrl.set_enabled(false);
             }
+        }
+
+        /* #15：离开 Rth（遥控恢复回 Flying / 定位丢失转 Landing）时
+         * 恢复自主前的姿态环模式。rth_prev_att_mode 在进入自主时被
+         * 记录；恢复后把它重置为 Angle（哨兵值：与"从未自主"一致，
+         * 下次进入自主会重新记录）。 */
+        if self.flight.state != FlightState::Rth && self.rth_prev_att_mode != crate::attitude::AttMode::Angle {
+            self.att_ctrl.set_mode(self.rth_prev_att_mode);
+            self.rth_prev_att_mode = crate::attitude::AttMode::Angle;
         }
 
         TickOutput {
@@ -669,10 +753,10 @@ mod tests {
             },
             DT,
         );
-        // #7：失联不得立刻降落
-        assert_eq!(out.state, FlightState::Flying);
-        assert_eq!(out.safety_ev, Some(SafetyEvent::RemoteLostHold));
-        // 失联持续：只报一次（断开沿）
+        // #7/#15：失联不得立刻降落，进 LostLinkWait 悬停等待
+        assert_eq!(out.state, FlightState::LostLinkWait);
+        assert_eq!(out.safety_ev, Some(SafetyEvent::RemoteLostWait));
+        // 失联持续：只报一次（断开沿），状态保持等待
         let out2 = c.step(
             TickInput {
                 sample: Some(level_sample()),
@@ -684,8 +768,117 @@ mod tests {
             },
             DT,
         );
-        assert_eq!(out2.state, FlightState::Flying);
+        assert_eq!(out2.state, FlightState::LostLinkWait);
         assert_eq!(out2.safety_ev, None);
+    }
+
+    /// #15：LostLinkWait 无定位等满超时时长 → 不得转 Rth，继续等待
+    #[test]
+    fn lostlink_wait_without_pos_never_rth() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let rc = fly_pose();
+        let base = TickInput {
+            sample: Some(level_sample()),
+            rc,
+            remote_valid: false,
+            battery_raw: Some(bat_ok()),
+            tof_mm: None,
+            pos: None,
+        };
+        // 等待远超 CFG_LOSTLINK_WAIT_SEC（10s）
+        let frames = (10.0 / DT) as usize;
+        for _ in 0..frames {
+            let out = c.step(base, DT);
+            assert_ne!(
+                out.state,
+                FlightState::Rth,
+                "无定位反馈不得返航（core 不猜硬件）"
+            );
+        }
+        assert_eq!(c.state(), FlightState::LostLinkWait);
+        // 且不得降落（#7：不能没遥控直接降落）
+        assert_ne!(c.state(), FlightState::Landing);
+    }
+
+    /// #15：LostLinkWait 有定位 + 等待超时 → 转 Rth；位置环接管姿态；
+    /// 遥控恢复 → 回 Flying；Rate 模式进自主时被强制切 Angle 并在退出
+    /// 后恢复（sim/固件 att_ctrl 默认 Rate，位置环目标角在 Rate 下
+    /// 会被当角速度疯转）
+    #[test]
+    fn lostlink_rth_flow_with_pos() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        assert_eq!(c.att_ctrl.mode(), crate::attitude::AttMode::Rate);
+
+        let pos = crate::position::PosVel { x: 5.0, y: -3.0, vx: 0.0, vy: 0.0 };
+        let lost = TickInput {
+            sample: Some(level_sample()),
+            rc: fly_pose(),
+            remote_valid: false,
+            battery_raw: Some(bat_ok()),
+            tof_mm: None,
+            pos: Some(pos),
+        };
+        // 新鲜窗口 + 等待超时
+        let frames =
+            ((crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0
+                + crate::config::CFG_LOSTLINK_WAIT_SEC
+                + 0.1) / DT) as usize;
+        let mut rth_started = false;
+        for _ in 0..frames {
+            let out = c.step(lost, DT);
+            if out.safety_ev == Some(SafetyEvent::RthBegin) {
+                rth_started = true;
+            }
+        }
+        assert!(rth_started, "等待超时+有定位必须转 Rth 并报 RthBegin");
+        assert_eq!(c.state(), FlightState::Rth);
+        // 自主飞行强制 Angle 模式（位置环输出目标角）
+        assert_eq!(
+            c.att_ctrl.mode(),
+            crate::attitude::AttMode::Angle,
+            "Rth 自主必须 Angle 模式"
+        );
+
+        // 遥控恢复 → 回 Flying，Rate 模式恢复（飞手的 acro 选择不丢）
+        let back = TickInput { remote_valid: true, ..lost };
+        let out = c.step(back, DT);
+        assert_eq!(out.state, FlightState::Flying);
+        assert_eq!(
+            c.att_ctrl.mode(),
+            crate::attitude::AttMode::Rate,
+            "退出自主必须恢复自主前的姿态环模式"
+        );
+    }
+
+    /// #15：Rth 中定位丢失 → Landing（自主慢降兜底），位置环释放
+    #[test]
+    fn rth_pos_loss_goes_landing() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let pos = crate::position::PosVel { x: 2.0, y: 0.0, vx: 0.0, vy: 0.0 };
+        let lost = TickInput {
+            sample: Some(level_sample()),
+            rc: fly_pose(),
+            remote_valid: false,
+            battery_raw: Some(bat_ok()),
+            tof_mm: None,
+            pos: Some(pos),
+        };
+        let frames =
+            ((crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0
+                + crate::config::CFG_LOSTLINK_WAIT_SEC
+                + 0.1) / DT) as usize;
+        for _ in 0..frames {
+            let _ = c.step(lost, DT);
+        }
+        assert_eq!(c.state(), FlightState::Rth);
+        // 定位消失 → 下一拍 Landing
+        let out = c.step(TickInput { pos: None, ..lost }, DT);
+        assert_eq!(out.state, FlightState::Landing);
+        assert_eq!(out.safety_ev, Some(SafetyEvent::RthGpsLost));
+        assert!(!c.pos_hold.target.is_some(), "位置环必须释放");
     }
 
     #[test]

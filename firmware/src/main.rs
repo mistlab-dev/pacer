@@ -1666,8 +1666,12 @@ mod app {
     if hb_elapsed >= config::CFG_CONTROL_HZ as u32 {
         *hb_last_tick = tick;
             let armed = ctrl.flight.state == FlightState::Armed
-                || ctrl.flight.state == FlightState::Flying;
-            let flying = ctrl.flight.state == FlightState::Flying;
+                || ctrl.flight.state == FlightState::Flying
+                || ctrl.flight.state == FlightState::LostLinkWait
+                || ctrl.flight.state == FlightState::Rth;
+            let flying = ctrl.flight.state == FlightState::Flying
+                || ctrl.flight.state == FlightState::LostLinkWait
+                || ctrl.flight.state == FlightState::Rth;
             let emergency = ctrl.flight.state == FlightState::Emergency;
             let st = if emergency {
                 pacer_core::mavlink::MavAutopilotState::Emergency
@@ -1708,8 +1712,13 @@ mod app {
                     yaw_deg: att.yaw,
                     throttle: ctrl.att_ctrl.output.throttle,
                     voltage: ctrl.battery_v,
-                    armed: ctrl.flight.state == FlightState::Armed || ctrl.flight.state == FlightState::Flying,
-                    flying: ctrl.flight.state == FlightState::Flying,
+                    armed: ctrl.flight.state == FlightState::Armed
+                        || ctrl.flight.state == FlightState::Flying
+                        || ctrl.flight.state == FlightState::LostLinkWait
+                        || ctrl.flight.state == FlightState::Rth,
+                    flying: ctrl.flight.state == FlightState::Flying
+                        || ctrl.flight.state == FlightState::LostLinkWait
+                        || ctrl.flight.state == FlightState::Rth,
                     emergency: ctrl.flight.state == FlightState::Emergency,
                     imu_ok,
                 };
