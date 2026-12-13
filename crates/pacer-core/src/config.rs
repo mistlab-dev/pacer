@@ -24,6 +24,19 @@ pub const CFG_CONTROL_HZ: u32 = 400;
 pub const CFG_CONTROL_DT: f32 = 1.0 / CFG_CONTROL_HZ as f32;
 pub const CFG_CONTROL_INTERVAL_US: u32 = 1_000_000 / CFG_CONTROL_HZ;
 
+/// 控制拍计数 → 毫秒（issue #8 新鲜度时间源，固件/仿真共用同一换算）。
+///
+/// 注意不能写 `tick * (CFG_CONTROL_INTERVAL_US / 1000)`：
+/// 控制间隔 2500μs，整数预除 2500/1000=2 会把每拍截成 2ms（真值 2.5ms），
+/// 新鲜度窗口 500ms 会被拉长成 625ms 实际时长。
+/// 正确做法是先乘后除（tick*2500/1000 = tick*5/2），中间量放 u64：
+/// u32 下 tick*2500 在 tick ≈ 1.7e6（约 71 分钟）就会溢出，
+/// u64 覆盖到毫秒值本身回绕（u32 ms ≈ 49.7 天），与既有
+/// last_rx_ms / time_boot_ms 的 u32 回绕语义一致。
+pub fn ticks_to_ms(tick: u32) -> u32 {
+    ((tick as u64 * CFG_CONTROL_INTERVAL_US as u64) / 1000) as u32
+}
+
 /* ==================== 电机 PWM (硬件 Timer) ==================== */
 
 /// ESC 输出 50Hz, 1000~2000μs 脉宽
@@ -155,3 +168,33 @@ pub const CFG_BATTERY_SAMPLE_HZ: u32 = 10;
 
 /// PE1 = 4*16+1
 pub const CFG_LED_PIN: u8 = 65;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticks_to_ms_is_real_milliseconds() {
+        // 400Hz → 每拍 2.5ms：整数预除 (2500/1000=2) 会截成 2ms
+        assert_eq!(ticks_to_ms(0), 0);
+        assert_eq!(ticks_to_ms(1), 2); // 2.5ms 截断到 2ms（与 t*1000 取整一致）
+        assert_eq!(ticks_to_ms(2), 5);
+        assert_eq!(ticks_to_ms(100), 250); // 与仿真 Rig.t=0.25s 同值
+        assert_eq!(ticks_to_ms(400), 1000);
+    }
+
+    #[test]
+    fn ticks_to_ms_wraparound_safe() {
+        // u32 中间量会在 tick≈1.7e6（约 71 分钟）溢出；u64 不应在此范围出错
+        assert_eq!(ticks_to_ms(2_000_000), 5_000_000);
+        // 毫秒计数在 u32 顶部回绕：tick*2500/1000 = tick*5/2
+        // tick=1717986918 → 4294967295（u32::MAX），下一拍回绕
+        let near = 1_717_986_918u32;
+        assert_eq!(ticks_to_ms(near), u32::MAX);
+        assert_eq!(ticks_to_ms(near + 1), 1); // 4294967297 截回 u32 → 1
+        // 回绕附近差值比较（wrapping_sub）语义仍成立：相邻两拍差 2.5ms 截断
+        let a = ticks_to_ms(near);
+        let b = ticks_to_ms(near.wrapping_add(1));
+        assert_eq!(b.wrapping_sub(a), 2);
+    }
+}

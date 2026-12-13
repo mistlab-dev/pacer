@@ -968,9 +968,11 @@ mod app {
             // 办法是看本帧是否被 parse 接受：接受时 new_data 置位）
             if fsm.poll().is_some() {
                 // 帧被 parse 接受（帧头 + XOR 校验通过）→ 记录合法帧时间。
-                // 时间源：tick 计数 400Hz → 每拍 2.5ms（LOOP_US/1000）。
+                // 时间源：tick 计数 400Hz → 每拍 2.5ms，用 pacer-core
+                // config::ticks_to_ms（先乘后除；旧写法 wrapping_mul(2500/1000)
+                // 会把每拍截成 2ms，500ms 窗口实际拉长到 625ms）。
                 // 只刷新新鲜度观测时间戳，不影响 remote_valid / 丢控行为。
-                let t_ms = tick.wrapping_mul(config::CFG_CONTROL_INTERVAL_US / 1000);
+                let t_ms = config::ticks_to_ms(tick);
                 fsm.freshness().note_legal_frame(t_ms);
             }
         }
@@ -1148,9 +1150,10 @@ mod app {
 
     /* --- 控制闭环：一拍完整逻辑在 pacer-core::control::step --- */
     {
-        // issue #8：推进共享新鲜度观测时刻（400Hz tick → 毫秒）。
+        // issue #8：推进共享新鲜度观测时刻（400Hz tick → 毫秒，
+        // 用 pacer-core config::ticks_to_ms，与仿真同换算语义）。
         // 只更新 fresh 观测位，不进入 remote_valid，不影响丢控行为。
-        let t_ms = tick.wrapping_mul(config::CFG_CONTROL_INTERVAL_US / 1000);
+        let t_ms = config::ticks_to_ms(tick);
         let _ = fsm.freshness().on_tick(t_ms);
         let rc = fsm.cmd();
         let out = ctrl.step(

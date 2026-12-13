@@ -205,6 +205,12 @@ impl RemoteFsm {
     pub fn fresh(&self) -> bool {
         self.freshness.fresh()
     }
+
+    /// issue #8：在时刻 t_ms 判定新鲜度（转发到内部 RemoteFreshness，
+    /// 观测用；u32 环绕安全，判定语义与 fresh() 一致）
+    pub fn fresh_at(&self, t_ms: u32) -> bool {
+        self.freshness.fresh_at(t_ms)
+    }
 }
 
 /// 遥控帧新鲜度窗口（issue #8，检测专用）：
