@@ -6,13 +6,14 @@ description = "PACER flight control firmware for STM32H743 (Rust + embedded-hal)
 
 [features]
 # 临时诊断：跳过 IWDG 启动，用于区分早期停机是否看门狗复位循环。默认关闭，正式 release 仍启动 IWDG。
-diag_no_iwdg = []
+diag_no_iwdg = ["panic-halt"]
 
 [[bin]]
 name = "swd_log_test"
 path = "src/swd_log_test.rs"
 test = false
 bench = false
+required-features = ["diag_no_iwdg"]
 
 [profile.release_logtest]
 inherits = "release"
@@ -47,6 +48,7 @@ test = false
 bench = false
 
 [dependencies]
+panic-halt = { version = "0.2", optional = true }
 pacer-core = { path = "../crates/pacer-core" }
 cortex-m = "0.7"
 cortex-m-rt = "0.7"

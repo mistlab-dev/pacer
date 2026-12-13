@@ -11,7 +11,6 @@ fn panic(_info: &PanicInfo) -> ! {
     loop {}
 }
 
-
 #[entry]
 fn main() -> ! {
     let dp = pac::Peripherals::take().unwrap();
