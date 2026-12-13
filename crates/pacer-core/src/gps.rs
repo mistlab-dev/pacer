@@ -366,6 +366,9 @@ pub struct LocalPos {
 /// 把一个定位点换算成相对家点的局部平面坐标（米）。
 /// 定位无效或没有家点时返回 None——**无效 fix 不得产生可用位置**
 /// （#27）。调用方拿到 None 必须当作"没有可用位置"，不得拿去返航。
+/// no_std：f64 没有 `cos` 方法（core 无 libm），坐标换算用 f32 +
+/// math_util::cosf——纬度 f32 有效位 ~1e-7（≈1cm 级），远小于 GPS
+/// 定位误差，f64 精度无实际收益。
 pub fn local_pos_from_fix(
     fix: &GpsFix,
     home: &HomePoint,
@@ -373,14 +376,17 @@ pub fn local_pos_from_fix(
     if !fix.valid {
         return None;
     }
-    let lat0 = home.lat_deg.to_radians();
-    let dlat = (fix.lat_deg - home.lat_deg).to_radians();
-    let dlon = (fix.lon_deg - home.lon_deg).to_radians();
-    let x = dlat * EARTH_RADIUS_M;
-    let y = dlon * lat0.cos() * EARTH_RADIUS_M;
+    let r_m = EARTH_RADIUS_M as f32;
+    let lat0_f32 = home.lat_deg as f32;
+    let dlat_deg_f32 = (fix.lat_deg - home.lat_deg) as f32;
+    let dlon_deg_f32 = (fix.lon_deg - home.lon_deg) as f32;
+    let lat0_rad = crate::math_util::deg2rad(lat0_f32);
+    let dlat_m = crate::math_util::deg2rad(dlat_deg_f32) * r_m;
+    let dlon_m =
+        crate::math_util::deg2rad(dlon_deg_f32) * crate::math_util::cosf(lat0_rad) * r_m;
     Some(LocalPos {
-        x: x as f32,
-        y: y as f32,
+        x: dlat_m,
+        y: dlon_m,
     })
 }
 

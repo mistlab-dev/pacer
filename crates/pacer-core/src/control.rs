@@ -67,14 +67,15 @@ pub struct TickOutput {
 }
 
 /// 飞控闭环状态
-/// 飞控闭环状态（#35：持有 Box<dyn Mixer>，不再派生 Clone——
-/// trait 对象不可克隆；需要新闭环时用 ControlLoop::new() 重建）
-pub struct ControlLoop {
+/// 飞控闭环状态（#35：分配层经泛型 `M: Mixer` 机型解耦——no_std 无
+/// alloc，trait 对象 `Box<dyn Mixer>` 不可用，改用编译期泛型分发，
+/// 行为等价且零堆开销。默认实现 = X 型四旋翼 QuadMixer）。
+pub struct ControlLoop<M: Mixer = QuadMixer> {
     pub filter: Filter,
     pub att_ctrl: AttitudeCtrl,
     /// #35：分配层按机型无关的 Mixer trait 持有，控制律不依赖四旋翼
     /// 类型。默认 X 型四旋翼实现（行为与之前一致）。
-    pub mixer: Box<dyn Mixer>,
+    pub mixer: M,
     pub flight: FlightManager,
     pub battery_filter: BatteryFilter,
     pub battery_v: f32,
@@ -104,18 +105,25 @@ pub struct ControlLoop {
     last_sample: ImuSample,
 }
 
-impl Default for ControlLoop {
+impl Default for ControlLoop<QuadMixer> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ControlLoop {
+impl ControlLoop<QuadMixer> {
+    /// 默认闭环 = X 型四旋翼（兼容旧调用方签名）
     pub fn new() -> Self {
+        Self::with_mixer(QuadMixer::default())
+    }
+}
+
+impl<M: Mixer> ControlLoop<M> {
+    pub fn with_mixer(mixer: M) -> Self {
         ControlLoop {
             filter: Filter::new(FilterConfig::default()),
             att_ctrl: AttitudeCtrl::new(),
-            mixer: Box::new(QuadMixer::default()),
+            mixer,
             flight: FlightManager::new(),
             battery_filter: BatteryFilter::new(),
             battery_v: 0.0,
@@ -231,7 +239,7 @@ impl ControlLoop {
         /* 5. 姿态控制 + 分配 → 电机推力（#35：控制输出机体指令，
          * 分配层负责电机化） */
         let mut motors = [0.0f32; MOTOR_CH_MAX];
-        let mut num_motors = self.mixer.num_channels();
+        let num_motors = self.mixer.num_channels();
         let mut alt_hold_active = false;
         let mut pos_hold_active = false;
         // 定高开着但 ToF 失效 → 立刻交回手动，不允许拿旧高度硬撑

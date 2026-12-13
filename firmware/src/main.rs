@@ -31,6 +31,7 @@ use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState}
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{crc32, BiasRecord, BIAS_RECORD_SIZE};
 use pacer_core::params::Params;
+use pacer_core::mixer::Mixer as MixerTrait;
 #[allow(unused_imports)]
 use pacer_core::icm20948::{DelayUs, I2cDev, Icm20948};
 #[allow(unused_imports)]
@@ -377,13 +378,16 @@ const IMU_STALE_LIMIT: u32 = 1000;
  * 没有 400Hz 节拍在跑，阻塞无碍。CLI/状态/MAVLink 三路都保留。
  */
 struct UartTxQueue {
-    tx: stm32h7xx_hal::serial::Tx<USART1>,
-    buf: heapless::Deque<u8, 1024>,
+    tx: stm32h7xx_hal::serial::Tx<pac::USART1>,
+    /// 容量取 16KB：`log` 命令一次性导出 256 条记录（≈10KB）要完整
+    /// 入队再逐拍 drain，1KB 会溢出丢字节（审查发现 #40 缺口）。
+    /// H743 RAM 充裕，16KB 静态缓冲可承受。
+    buf: heapless::Deque<u8, 16384>,
     overflow: u32,
 }
 
 impl UartTxQueue {
-    fn new(tx: stm32h7xx_hal::serial::Tx<USART1>) -> Self {
+    fn new(tx: stm32h7xx_hal::serial::Tx<pac::USART1>) -> Self {
         UartTxQueue { tx, buf: heapless::Deque::new(), overflow: 0 }
     }
 
@@ -559,7 +563,7 @@ unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
 mod app {
     use super::*;
     use stm32h7xx_hal::pwm::{Pwm, ComplementaryDisabled, ComplementaryImpossible};
-    use stm32h7xx_hal::serial::{Rx, Serial, Tx};
+    use stm32h7xx_hal::serial::{Rx, Serial};
     use stm32h7xx_hal::adc::{self, Adc, Enabled as AdcEnabled};
     use stm32h7xx_hal::device::{ADC1, TIM1, USART1, USART3};
     #[allow(unused_imports)]
@@ -696,7 +700,7 @@ mod app {
             &ccdr.clocks,
         )
         .unwrap();
-    let (mut cli_tx_raw, cli_rx) = usart1.split();
+    let (cli_tx_raw, cli_rx) = usart1.split();
     // #29：USART1 输出走队列缓冲，控制拍内只做非阻塞 drain
     let mut cli_tx = UartTxQueue::new(cli_tx_raw);
 
@@ -735,12 +739,17 @@ mod app {
     cli_tx.write_blocking( if imu_ok { "1\r\n" } else { "0\r\n" });
 
     // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ----
+    // #39 审查修复：dual-bank 时复位原因记录写 **bank1** 扇区 0——
+    // 零偏记录在 bank2 扇区 0，若像原实现那样拿 bias_bank 擦扇区 0，
+    // 每次上电都会把 IMU 零偏擦掉（数据损坏）。bank1 的归属用
+    // Option::take 显式建模：单 bank 配置下它交给 bias_bank，
+    // dual-bank 下留给复位记录专用，两个分支互不覆盖。
     let (bank1, bank2) = dp.FLASH.split();
-    // #25：dual-bank 判定先取（bank2 下面 match 会 move）
+    let mut bank1_opt = Some(bank1);
     let has_bank2 = bank2.is_some();
     let (mut bias_bank, bias_off, bias_sec) = match bank2 {
         Some(b) => (b, BIAS_OFFSET_DUAL, BIAS_SECTOR_DUAL),
-        None => (bank1, BIAS_OFFSET_SINGLE, BIAS_SECTOR_SINGLE),
+        None => (bank1_opt.take().unwrap(), BIAS_OFFSET_SINGLE, BIAS_SECTOR_SINGLE),
     };
     cli_tx.write_blocking( "STAGE3: FLASH split OK\r\n");
 
@@ -768,14 +777,48 @@ mod app {
     let mut s = heapless::String::<64>::new();
     let _ = write!(s, "RST: last={}\r\n", rst_name);
     cli_tx.write_blocking(s.as_str());
-    // 持久化：dual-bank 时 bank1 扇区 0 与零偏（bank2）/参数（bank2 扇区1
-    // 或 bank1 扇区14）互不覆盖；单 bank 无空闲扇区 → 只打印不持久化。
+    // 读上次持久化的复位记录（dual-bank）：与本次 RCC.RSR 实测互相印证
+    // ——上次若是看门狗复位而本次记录丢了（如首次写入前掉电），这里可见。
+    if let Some(rst_bank) = bank1_opt.as_ref() {
+        let data = rst_bank.read_all();
+        if RST_OFFSET_DUAL + RSTREC_SIZE <= data.len() {
+            let mut buf = [0u8; RSTREC_SIZE];
+            buf.copy_from_slice(&data[RST_OFFSET_DUAL..RST_OFFSET_DUAL + RSTREC_SIZE]);
+            match rst_decode(&buf) {
+                Some((code, abnormal)) => {
+                    let prev = match code {
+                        RST_CODE_POR => "power-on",
+                        RST_CODE_PIN => "pin (NRST)",
+                        RST_CODE_SW => "software",
+                        RST_CODE_BOR => "brownout",
+                        RST_CODE_WWDG => "watchdog (WWDG)",
+                        RST_CODE_IWDG => "watchdog (IWDG)",
+                        _ => "other",
+                    };
+                    let mut s2 = heapless::String::<64>::new();
+                    let _ = write!(
+                        s2,
+                        "RST: prev_record={} abnormal={}\r\n",
+                        prev,
+                        abnormal as u8
+                    );
+                    cli_tx.write_blocking(s2.as_str());
+                }
+                None => {
+                    cli_tx.write_blocking("RST: prev_record=none (fresh flash or invalid)\r\n");
+                }
+            }
+        }
+    }
+    // 持久化：dual-bank 时复位记录放 bank1 扇区 0（bank1_opt 仍在手，
+    // 与零偏 bank2 扇区 0 / 参数 bank2 扇区 1 互不覆盖）；单 bank 无
+    // 空闲扇区（bias 15 / params 14 已占）→ 只打印不持久化。
     let rst_rec = rst_encode(rst_code, rst_was_abnormal);
-    if has_bank2 {
+    if let Some(mut rst_bank) = bank1_opt {
         iwdg_slow();
         {
-            let mut un = bias_bank.unlocked();
-            let _ = un.erase_sector(0);
+            let mut un = rst_bank.unlocked();
+            let _ = un.erase_sector(RST_SECTOR_DUAL);
             let _ = un.program(RST_OFFSET_DUAL, rst_rec.iter());
         }
         iwdg_restore();
@@ -970,7 +1013,7 @@ mod app {
             cli_rx,
             remote_rx,
             imu,
-            imu_ok,
+            imu_ok: imu_ok_ref,
             ctrl,
             ch_fl,
             ch_fr,
@@ -989,7 +1032,7 @@ mod app {
             telem_last_tick: telem_last_tick_ref,
             imu_last_fp: imu_last_fp_ref,
             imu_stale_count: imu_stale_count_ref,
-            rc_pending: rc_pending_ref,
+            rc_pending,
             rc_pending_overflow: rc_pending_overflow_ref,
             log_buf,
             mav_raw,
@@ -1009,7 +1052,7 @@ mod app {
         let mut telem_enabled: bool = *telem_enabled_ref;
         let mut telem_hz: u8 = *telem_hz_ref;
         let mut telem_last_tick: u32 = *telem_last_tick_ref;
-        let mut imu_ok: bool = *imu_ok;
+        let mut imu_ok: bool = *imu_ok_ref;
         // #37：IMU 数据死住检测状态（拍尾写回）
         let mut imu_last_fp: [u32; 6] = *imu_last_fp_ref;
         let mut imu_stale_count: u32 = *imu_stale_count_ref;
@@ -1784,30 +1827,31 @@ mod app {
             CONTROL_DT,
         );
         esc_set!(ch_fl, ch_fr, ch_rl, ch_rr, &out);
-    }
 
-    /* --- #40：最小飞行记录（10Hz 采样，RAM 环形）---
-     * 只做内存写入（μs 级），不做任何阻塞发送；导出走 CLI `log`
-     * （经 #29 发送队列异步出）。 */
-    if tick % (config::CFG_CONTROL_HZ / 10) == 0 {
-        let entry = LogEntry {
-            t_s: (tick / (config::CFG_CONTROL_HZ / 10)) as u16,
-            state: out.state as u8,
-            roll: (out.attitude.roll as f32) as i16,
-            pitch: (out.attitude.pitch as f32) as i16,
-            thr: (out.motors[0] * 100.0) as u8,
-            alt_cm: (out.altitude * 100.0) as i16,
-            tick_us: (TICK_CYCLES_LAST.load(core::sync::atomic::Ordering::Relaxed) / 256) as u16,
-            fresh: fsm.stats().fresh as u8,
-        };
-        if log_buf.is_full() {
-            // 环形：丢最旧
-            for i in 0..log_buf.len() - 1 {
-                log_buf[i] = log_buf[i + 1];
+        /* --- #40：最小飞行记录（10Hz 采样，RAM 环形）---
+         * 只做内存写入（μs 级），不做任何阻塞发送；导出走 CLI `log`
+         * （经 #29 发送队列异步出）。放在闭环块内——TickOutput `out`
+         * 的作用域在这里结束，原实现写在块外编译不过（审查修复）。 */
+        if tick % (config::CFG_CONTROL_HZ / 10) == 0 {
+            let entry = LogEntry {
+                t_s: (tick / (config::CFG_CONTROL_HZ / 10)) as u16,
+                state: out.state as u8,
+                roll: (out.attitude.roll as f32) as i16,
+                pitch: (out.attitude.pitch as f32) as i16,
+                thr: (out.motors[0] * 100.0) as u8,
+                alt_cm: (out.altitude * 100.0) as i16,
+                tick_us: (TICK_CYCLES_LAST.load(core::sync::atomic::Ordering::Relaxed) / 256) as u16,
+                fresh: fsm.stats().fresh as u8,
+            };
+            if log_buf.is_full() {
+                // 环形：丢最旧（is_full() 时 len=256，减法不会下溢）
+                for i in 0..log_buf.len() - 1 {
+                    log_buf[i] = log_buf[i + 1];
+                }
+                let _ = log_buf.pop();
             }
-            let _ = log_buf.pop();
+            let _ = log_buf.push(entry);
         }
-        let _ = log_buf.push(entry);
     }
 
         // ---- 标量状态写回 (下一次中断仍要延续) ----
@@ -1817,7 +1861,7 @@ mod app {
         *telem_enabled_ref = telem_enabled;
         *telem_hz_ref = telem_hz;
         *telem_last_tick_ref = telem_last_tick;
-        *imu_ok = imu_ok;
+        *imu_ok_ref = imu_ok;
         *imu_last_fp_ref = imu_last_fp;
         *imu_stale_count_ref = imu_stale_count;
         *rc_pending_overflow_ref = rc_pending_overflow;

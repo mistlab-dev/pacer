@@ -144,6 +144,15 @@ impl Rig {
         } else {
             None
         };
+        // #41：可变步长——本拍实际步长（±10% 抖动）必须**同时**喂给
+        // 控制闭环与刚体积分：只抖仿真时钟而不抖 dt 的话，控制环和
+        // 物理吃的仍是固定 2.5ms，"变步长验证"就成了假验证。
+        let dt_eff = if self.var_dt {
+            let j = 1.0 + 0.1 * ((self.tick_count % 7) as f32 - 3.0) / 3.0;
+            DT * j
+        } else {
+            DT
+        };
         let out = self.ctrl.step(
             TickInput {
                 sample,
@@ -153,19 +162,12 @@ impl Rig {
                 tof_mm,
                 pos,
             },
-            DT,
+            dt_eff,
         );
-        // 闭环：控制输出推动刚体
-        self.plant.step(&out.motors, DT);
+        // 闭环：控制输出推动刚体（同一 dt）
+        self.plant.step(&out.motors, dt_eff);
         // issue #8：推进共享新鲜度观测时刻（Rig.t → 毫秒），只作观测
         let _ = self.rc_freshness.on_tick((self.t * 1000.0) as u32);
-        // #41：可变步长——仿真时间推进带 ±10% 抖动
-        let dt_eff = if self.var_dt {
-            let j = 1.0 + 0.1 * ((self.tick_count % 7) as f32 - 3.0) / 3.0;
-            DT * j
-        } else {
-            DT
-        };
         self.t += dt_eff;
         if !self.seen.contains(&out.state) {
             self.seen.push(out.state);
