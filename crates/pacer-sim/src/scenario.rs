@@ -56,7 +56,7 @@ pub struct Rig {
     pub last: TickOutput,
     /// 是否接着 ToF（关掉用来验证传感器掉线时的降级）
     pub tof_on: bool,
-/// issue #8：共享遥控帧新鲜度跟踪器（与固件同一实现）。
+    /// issue #8：共享遥控帧新鲜度跟踪器（与固件同一实现）。
     /// 仿真通过 `rc_frame(t_ms)` 把"一帧合法帧在 t 到达"喂进去，
     /// 不写 remote_valid —— 丢控行为保持原样。
     pub rc_freshness: RemoteFreshness,
@@ -82,7 +82,7 @@ impl Rig {
             seen: Vec::new(),
             last: first,
             tof_on: true,
-rc_freshness: RemoteFreshness::new(),
+            rc_freshness: RemoteFreshness::new(),
             rc_frame_period: Some(0.02),
             rc_next_frame_t: 0.0,
             pos_on: true,
