@@ -7,6 +7,10 @@ on:
     branches: [master]
   workflow_dispatch:
 
+# 门禁只读仓库，不需要写权限的 GITHUB_TOKEN
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -20,8 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # 该 action 默认注入 RUSTFLAGS=-D warnings；宿主测试不涉及链接脚本，可放心保留
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # 显式写明，不吃 action 的默认值：升级后默认值一变，门禁会悄悄失效
+          rustflags: "-D warnings"
       - name: 单元测试与集成测试（不含固件）
         run: cargo test --workspace --exclude pacer-firmware
       - name: 仿真全场景（任一场景不达标即失败）
@@ -33,19 +39,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: "-D warnings"
       - name: 构建 thumbv7em-none-eabihf
         run: cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
-      # 只"编译通过"不代表镜像能跑：链接脚本丢失时 rust-lld 照样成功退出，
-      # 产出的 ELF 入口点为 0，烧进去不会启动。这里直接校验 ELF 头的 e_entry。
-      - name: 镜像自检（入口点必须非 0）
+      # 只"编译通过"不代表镜像能跑：链接脚本没生效时 rust-lld 照样成功退出，
+      # 产出的 ELF 入口点为 0，烧进去不会启动。直接校验 ELF 头的 e_entry 落在 Flash 应用区。
+      - name: 镜像自检（入口点必须落在 Flash 应用区）
         run: |
           python3 - <<'PY'
           import struct, sys
           path = "target/thumbv7em-none-eabihf/release/pacer"
           data = open(path, "rb").read()
           entry = struct.unpack_from("<I", data, 24)[0]
+          flash_start, flash_end = 0x0800_0000, 0x081E_0000  # 1920K 应用区，末尾 128K 留给零偏扇区
           print(f"entry=0x{entry:08X}  file={len(data)} bytes")
-          if entry == 0:
-              print("::error::ELF 无入口点，-Tlink.x 未生效，镜像不可启动")
+          if not (flash_start <= entry < flash_end):
+              print("::error::e_entry 不在 Flash 应用区，链接脚本/memory.x 没生效，镜像不可启动")
               sys.exit(1)
           PY
