@@ -14,6 +14,10 @@ use heapless::{String, Vec};
 /// NMEA 语句缓冲上限（GGA/RMC 最长约 82 字符，留余量）
 pub const NMEA_MAX_LEN: usize = 128;
 
+/// 单条语句允许的最大逗号字段数（GGA 15 个、RMC 13 个，留余量）。
+/// 超过即判整条语句无效，不 panic。
+pub const MAX_FIELDS: usize = 32;
+
 /// GPS 定位结果
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpsFix {
@@ -47,9 +51,10 @@ pub struct Gps {
     /// 最近一次解析出的定位（无效语句时仍保留上一条有效结果，但 fix.valid 以最近解析为准）
     fix: GpsFix,
     home: Option<HomePoint>,
-    /// 统计：收到的完整语句数 / 校验失败数
+    /// 统计：收到的完整语句数 / 校验失败数 / 被丢弃的非 ASCII 噪声字节数
     sentences: u32,
     checksum_errors: u32,
+    noise_bytes: u32,
 }
 
 impl Gps {
@@ -60,6 +65,7 @@ impl Gps {
             home: None,
             sentences: 0,
             checksum_errors: 0,
+            noise_bytes: 0,
         }
     }
 
@@ -73,6 +79,14 @@ impl Gps {
                 self.buf.clear();
                 self.parse_sentence(&line);
             }
+            return;
+        }
+        // NMEA 是纯 ASCII 文本。0x80 以上的字节若 push 成 char 会变成 2 字节 UTF-8，
+        // 后续字段切分（按字节下标切 &str）就可能落在字符边界之间而 panic。
+        // 串口噪声里这种字节很常见，因此直接判整条语句作废，不进入缓冲。
+        if !(0x20..=0x7E).contains(&byte) {
+            self.buf.clear();
+            self.noise_bytes += 1;
             return;
         }
         // 缓冲溢出：丢弃当前缓冲并计数，不 panic
@@ -110,6 +124,11 @@ impl Gps {
 
     pub fn checksum_errors(&self) -> u32 {
         self.checksum_errors
+    }
+
+    /// 被丢弃的非 ASCII 噪声字节数（串口误码、波特率不匹配时常见）
+    pub fn noise_bytes(&self) -> u32 {
+        self.noise_bytes
     }
 
     /// 解析一条完整 NMEA 语句（含 '$' 头和 '*' 校验）
@@ -155,7 +174,16 @@ impl Gps {
             return;
         }
         // 类型识别：GGA 或 RMC
-        let fields: Vec<&str, 32> = body.split(',').collect();
+        // 注意不能用 `.collect()`：heapless 的 FromIterator 在超过容量时直接
+        // panic("Vec::from_iter overflow")。串口收到一条逗号很多的垃圾语句
+        // （校验和可以照样凑对）就会把整机打进复位。这里手动压栈，超限按无效语句处理。
+        let mut fields: Vec<&str, MAX_FIELDS> = Vec::new();
+        for part in body.split(',') {
+            if fields.push(part).is_err() {
+                self.fix.valid = false;
+                return;
+            }
+        }
         if fields.is_empty() {
             self.fix.valid = false;
             return;
@@ -194,6 +222,11 @@ impl Gps {
         };
         let lat = if f[3] == "S" { -lat } else { lat };
         let lon = if f[5] == "W" { -lon } else { lon };
+        // 经纬度越界（字段被截断/拼错）：按无效处理，不写 fix、不污染 home
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            self.fix.valid = false;
+            return;
+        }
         self.fix = GpsFix {
             lat_deg: lat,
             lon_deg: lon,
@@ -236,6 +269,11 @@ impl Gps {
         };
         let lat = if f[4] == "S" { -lat } else { lat };
         let lon = if f[6] == "W" { -lon } else { lon };
+        // 经纬度越界（字段被截断/拼错）：按无效处理，不写 fix、不污染 home
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            self.fix.valid = false;
+            return;
+        }
         self.fix = GpsFix {
             lat_deg: lat,
             lon_deg: lon,
@@ -260,6 +298,11 @@ impl Default for Gps {
 /// 按小数点切分：小数点前紧邻的两位是整分，再往前是度；小数部分可 3/4 位甚至缺省。
 /// 非法输入（缺数字、分 >=60、非数字等）返回 None，不 panic。
 fn nmea_coord(s: &str) -> Option<f64> {
+    // 下面按字节下标切 &str：先确认纯 ASCII，否则可能切在 UTF-8 字符边界之间而 panic。
+    // （feed 已经把非 ASCII 字节挡在缓冲外，这里再兜一层，防止别处直接复用本函数）
+    if !s.is_ascii() {
+        return None;
+    }
     // 找小数点；"ddmm"（无小数点，分小数缺省）也允许
     let (int_part, frac_part) = match s.find('.') {
         Some(i) => (&s[..i], &s[i + 1..]),
@@ -516,5 +559,57 @@ mod tests {
         assert!(nmea_coord("4860.000").is_none());
         assert!(nmea_coord("01131.000").is_some());
         assert!((nmea_coord("01131.000").unwrap() - 11.516666666666667).abs() < 1e-9);
+    }
+
+    #[test]
+    fn non_ascii_input_never_panics() {
+        // 直接喂给 nmea_coord 的纯函数兜底：0xB5 在 UTF-8 里是 2 字节，
+        // "µµ1" 的 len-2=3 会落在字符中间 —— 旧实现按字节切 &str 时 panic。
+        assert!(nmea_coord("\u{b5}\u{b5}1").is_none());
+
+        // 整条链路上：0x80 以上的串口噪声字节在 feed 阶段就被丢弃，不进缓冲
+        let mut raw: std::vec::Vec<u8> = std::vec::Vec::new();
+        raw.extend_from_slice(b"$GPGGA,");
+        raw.extend_from_slice(&[0xB5, 0xB5, b'1']);
+        raw.extend_from_slice(b",N,01131.000,E,1,8,0.9,545.4,M,47.0,M,,\r\n");
+        let mut g = Gps::new();
+        g.feed_bytes(&raw);
+        assert!(g.noise_bytes() >= 2, "非 ASCII 字节应被计数丢弃");
+        assert!(!g.fix().valid);
+        assert!(g.home().is_none());
+    }
+
+    #[test]
+    fn too_many_fields_rejected_no_panic() {
+        // 超过 MAX_FIELDS 的语句：旧实现用 heapless `collect()`，会 panic
+        // ("Vec::from_iter overflow")。校验和凑对的一条垃圾语句就能把整机打进复位。
+        let mut body = String::<200>::new();
+        body.push_str("GPGGA").ok();
+        for _ in 0..40 {
+            body.push(',').ok();
+        }
+        let mut g = Gps::new();
+        g.feed_bytes(sentence(&body).as_bytes());
+        assert!(!g.fix().valid);
+        assert!(g.home().is_none());
+    }
+
+    #[test]
+    fn out_of_range_coordinate_rejected() {
+        // 纬度 95°（> 90）：字段被拼错时会出现，必须判无效且不写 home
+        let mut g = Gps::new();
+        g.feed_bytes(
+            sentence("GPGGA,123519,9500.000,N,01131.000,E,1,8,0.9,545.4,M,47.0,M,,").as_bytes(),
+        );
+        assert!(!g.fix().valid);
+        assert!(g.home().is_none());
+
+        // 经度 200°（> 180）同理
+        let mut g = Gps::new();
+        g.feed_bytes(
+            sentence("GPGGA,123519,4807.038,N,20000.000,E,1,8,0.9,545.4,M,47.0,M,,").as_bytes(),
+        );
+        assert!(!g.fix().valid);
+        assert!(g.home().is_none());
     }
 }
