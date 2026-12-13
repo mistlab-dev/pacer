@@ -45,7 +45,6 @@ use mavlink::dialects::common::{
 use pacer_core::mavlink::{
     AttitudeFields, HeartbeatFields, SysStatusFields, PACER_COMPONENT_ID, PACER_SYSTEM_ID,
 };
-use panic_halt as _;
 use rtic::app;
 #[allow(unused_imports)]
 use stm32h7xx_hal::{
@@ -246,6 +245,99 @@ fn mav_serialize_send<D: MessageData>(
     hdr.sequence = hdr.sequence.wrapping_add(1);
 }
 
+/* ---- 早期 USART1 panic / HardFault 诊断 (替代 panic_halt) ----
+ * 故障发生在 init 任意阶段时, 重新最简 bring-up PA9/PA10, 把 panic 位置与
+ * 故障寄存器打到同一通路; 不依赖 RTIC/主循环。
+ */
+struct DiagTx(stm32h7xx_hal::serial::Tx<stm32h7xx_hal::device::USART1>);
+
+impl DiagTx {
+    fn init() -> Option<Self> {
+        let dp = unsafe { stm32h7xx_hal::pac::Peripherals::steal() };
+        let pwr = dp.PWR.constrain();
+        let vos = pwr.freeze();
+        let ccdr = dp
+            .RCC
+            .constrain()
+            .sysclk(256.MHz())
+            .pclk1(64.MHz())
+            .pclk2(64.MHz())
+            .freeze(vos, &dp.SYSCFG);
+        let gpioa = dp.GPIOA.split(ccdr.peripheral.GPIOA);
+        let tx = gpioa.pa9.into_alternate::<7>();
+        let rx = gpioa.pa10.into_alternate::<7>();
+        let serial = dp
+            .USART1
+            .serial(
+                (tx, rx),
+                115_200.Hz(),
+                ccdr.peripheral.USART1,
+                &ccdr.clocks,
+            )
+            .ok()?;
+        let (tx, _) = serial.split();
+        Some(DiagTx(tx))
+    }
+
+    fn puts(&mut self, s: &str) {
+        for b in s.bytes() {
+            while !self.0.is_txe() {}
+            let _ = self.0.write(b);
+        }
+        while !self.0.is_txe() {}
+    }
+
+    fn hex(&mut self, v: u32) {
+        let mut s = heapless::String::<16>::new();
+        let _ = write!(s, "0x{:08X}\r\n", v);
+        self.puts(&s);
+    }
+}
+
+/// 诊断标记表：`#[used]` 强制保留 init 阶段 / panic / HardFault 字符串，
+/// 防止链接期把独立字面量所在的匿名 rodata 段回收。
+#[used]
+static DIAG_MARKERS: [&str; 11] = [
+    "PACER BOOT",
+    "STAGE0: clock+IWDG+USART1 OK",
+    "STAGE1: USART3 OK",
+    "STAGE2: I2C1 OPEN",
+    "STAGE2b: IMU init imu_ok=",
+    "STAGE3: FLASH split OK",
+    "STAGE4: TIM1 PWM OK",
+    "STAGE5: ADC1 OK",
+    "STAGE6: TIM2/RTIC READY",
+    "PACER PANIC",
+    "HARD FAULT",
+];
+
+#[panic_handler]
+fn diag_panic(info: &core::panic::PanicInfo) -> ! {
+    if let Some(mut u) = DiagTx::init() {
+        u.puts("PACER PANIC\r\n");
+        if let Some(loc) = info.location() {
+            let mut s = heapless::String::<128>::new();
+            let _ = write!(s, "{}:{}:{}]\r\n", loc.file(), loc.line(), loc.column());
+            u.puts(&s);
+        }
+    }
+    loop {}
+}
+
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
+    use cortex_m::peripheral::SCB;
+    if let Some(mut u) = DiagTx::init() {
+        u.puts("HARD FAULT\r\nHFSR=");
+        u.hex((*SCB::PTR).hfsr.read());
+        u.puts("CFSR=");
+        u.hex((*SCB::PTR).cfsr.read());
+        u.puts("BFAR=");
+        u.hex((*SCB::PTR).bfar.read());
+    }
+    loop {}
+}
+
 #[app(device = stm32h7xx_hal::pac, peripherals = true)]
 mod app {
     use super::*;
@@ -336,7 +428,10 @@ mod app {
     dp.DBGMCU
         .apb4fz1
         .modify(|_, w| w.dbg_iwdg1().set_bit());
-    iwdg_start();
+    // 诊断对照：跳过IWDG，确认是否500ms看门狗抢在首行日志前复位；正式release仍启动。
+    if !cfg!(feature = "diag_no_iwdg") {
+        iwdg_start();
+    }
 
     // ---- GPIO ----
     let gpiob = dp.GPIOB.split(ccdr.peripheral.GPIOB);
@@ -364,7 +459,7 @@ mod app {
 
     uart_write_str(
         &mut cli_tx,
-        "\r\n=== PACER (STM32H743, Rust) ===\r\nPACER INIT START\r\nType 'help' for CLI commands\r\n> ",
+        "\r\n=== PACER (STM32H743, Rust) ===\r\nPACER BOOT\r\nSTAGE0: clock+IWDG+USART1 OK\r\nType 'help' for CLI commands\r\n> ",
     );
 
     // ---- USART3: PD8/PD9 @115200 (遥控/无线回传) ----
@@ -380,6 +475,7 @@ mod app {
         )
         .unwrap();
     let (_remote_tx, remote_rx) = usart3.split();
+    uart_write_str(&mut cli_tx, "STAGE1: USART3 OK\r\n");
 
     // ---- I2C1 + ICM20948 ----
     let scl = gpiob.pb6.into_alternate::<4>().set_open_drain();
@@ -390,8 +486,11 @@ mod app {
         ccdr.peripheral.I2C1,
         &ccdr.clocks,
     ));
+    uart_write_str(&mut cli_tx, "STAGE2: I2C1 OPEN\r\n");
     let mut imu = Icm20948::new(hal_i2c);
     let imu_ok = imu.init(&mut delay, 400, 8, 1000).is_ok();
+    uart_write_str(&mut cli_tx, "STAGE2b: IMU init imu_ok=");
+    uart_write_str(&mut cli_tx, if imu_ok { "1\r\n" } else { "0\r\n" });
 
     // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ----
     let (bank1, bank2) = dp.FLASH.split();
@@ -399,6 +498,7 @@ mod app {
         Some(b) => (b, BIAS_OFFSET_DUAL, BIAS_SECTOR_DUAL),
         None => (bank1, BIAS_OFFSET_SINGLE, BIAS_SECTOR_SINGLE),
     };
+    uart_write_str(&mut cli_tx, "STAGE3: FLASH split OK\r\n");
 
     if imu_ok {
         if let Some(rec) = bias_flash_load(&bias_bank, bias_off) {
@@ -444,11 +544,18 @@ mod app {
     ch_rr.enable();
     uart_write_str(
         &mut cli_tx,
-        "PACER PWM ENABLED (1000us idle)\r\nPACER LINK DEBUG ON\r\n> ",
+        "PACER PWM ENABLED (1000us idle)\r\nSTAGE4: TIM1 PWM OK\r\nPACER LINK DEBUG ON\r\n> ",
     );
 
     // ---- ADC1 电池 ----
     let bat_pin = gpioa.pa5.into_analog();
+    // ADC 内核时钟默认 mux=PLL2P，但本工程未使能 PLL2_P；切到 PER(HSI)，
+    // 否则 HAL adc() 内核时钟检查在 pll2_p_ck().expect 处 panic（adc.rs:401）。
+    unsafe {
+        (*pac::RCC::ptr())
+            .d3ccipr
+            .modify(|_, w| w.adcsel().per());
+    }
     let adc_cal = dp.ADC1.adc(
         ccdr.clocks.per_ck().unwrap_or(Hertz::MHz(25)),
         &mut delay,
@@ -458,6 +565,7 @@ mod app {
     let mut adc = adc_cal.enable();
     adc.set_resolution(adc::Resolution::TwelveBit);
     adc.set_sample_time(adc::AdcSampleTime::T_64);
+    uart_write_str(&mut cli_tx, "STAGE5: ADC1 OK\r\n");
 
     // ---- 状态 ----
     let fsm = RemoteFsm::new();
@@ -487,7 +595,7 @@ mod app {
     );
     tim2.listen(stm32h7xx_hal::timer::Event::TimeOut);
 
-    uart_write_str(&mut cli_tx, "PACER RTIC READY\r\n> ");
+    uart_write_str(&mut cli_tx, "PACER RTIC READY\r\nSTAGE6: TIM2/RTIC READY\r\n> ");
 
     (
         Shared {},

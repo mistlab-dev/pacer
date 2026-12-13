@@ -2,7 +2,7 @@
 
 本目录归档 2026-12-13 在鹿小班 LXB743ZI-P1（STM32H743ZIT6，Cortex-M7，2MB Flash）真机上定位“正式固件烧入后 USART1 完全静默、启动早期停机”过程中用到的探针脚本、隔离诊断源码、烧录日志与时序图。
 
-> 说明：这里的 `.rs` 是当时真机验证过的**快照**；可直接编译的活源码位于仓库工作树 `firmware/src/diag_*.rs`，对应的 `firmware/Cargo.toml` bin 条目、`release_diag` profile、`diag_no_iwdg` feature 属于本次未提交的工作树改动，未随本归档提交。
+> 说明：这里的 `.rs` 是当时真机验证过的**快照**；可直接编译的活源码位于仓库工作树 `firmware/src/diag_*.rs` 与 `firmware/src/main.rs`。本次归档提交已纳入诊断源码、`firmware/Cargo.toml` 的 bin 条目、`release_diag` profile、`diag_no_iwdg` feature 及配套链接配置。
 
 ## 1. 硬件与通路基线（已真机确认）
 
@@ -106,9 +106,17 @@ py scripts\serial_probe.py COM3 115200 N 15
 - `diag/assets/pacer_boot_timing.png`：启动/烧录/初始化时序与证据分级图。
 - `diag/LXB743ZI-P1串口烧录操作记录.md`：按键时序、接线、常见误判记录。
 
-## 8. 本次归档未纳入提交的工作树改动（原样保留，勿夹带）
+## 8. 本次归档提交边界
 
-- `crates/pacer-core/src/gps.rs`（PR#18 未提交改动）：当前与 HEAD 无 diff，保持不动。
-- `firmware/src/main.rs`：诊断探针/阶段标记/ADC 时钟修复等工作树改动未提交。
-- `.cargo/config.toml`、`Cargo.toml`、`Cargo.lock`、`firmware/Cargo.toml`：构建配置（profile、feature、bin 条目、链接参数）工作树改动未提交。
+### 已纳入本次提交
+
+- 诊断探针源码：`firmware/src/diag_chain.rs`、`diag_panic.rs`、`diag_raw.rs`、`swd_log_test.rs`。
+- `firmware/src/main.rs` 中本次诊断相关改动：早期 USART1 panic / HardFault 诊断、init 阶段标记、ADC 内核时钟切 PER(HSI) 修复、`diag_no_iwdg` 跳过 IWDG 对照逻辑。
+- 构建配置：`firmware/Cargo.toml`（诊断 bin 条目 / feature）、`Cargo.toml`（`release_diag` / `release_logtest` profile）、`.cargo/config.toml`（链接脚本只由 build.rs 声明）、`Cargo.lock`（移除 `panic-halt`）。
+- 归档资料：本目录 `diag/`（README、源码快照 `diag/src/`、烧录日志 `diag/logs/`、时序图 `diag/assets/`、基线镜像 `diag/firmware/`、操作记录）。
+
+### 明确排除、未纳入本次提交（原样保留）
+
+- `crates/pacer-core/src/gps.rs`：PR#18 原有的三处 panic 加固，独立于本次归档；当前与 HEAD 无 diff，未 stage、未触碰。
+- `src/main.rs`（宿主 CLI）：与 HEAD 无 diff，未触碰。
 - `firmware/build/` 下的 `.bin/.hex` 为可复现构建产物，未入库；受保护的 `pacer.bin`、`flash_pacer.log` 原样保留。

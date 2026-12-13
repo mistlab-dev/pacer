@@ -18,7 +18,19 @@ codegen-units = 1
 debug = true
 panic = "abort"
 
-# 与 release 等价的 profile
+# 独立日志测试：关闭LTO、增加并行代码生成，降低编译内存峰值
+[profile.release_logtest]
+inherits = "release"
+lto = false
+codegen-units = 16
+
+# 诊断镜像专用：关闭 LTO，避免 init 阶段标记 / panic 字符串被链接期回收；
+# 仅用于定位静默点，不影响正式 release 配置。
+[profile.release_diag]
+inherits = "release"
+lto = false
+codegen-units = 16
+
 [profile.prod]
 inherits = "release"
 

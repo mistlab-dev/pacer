@@ -1,4 +1,6 @@
+# 注意：链接脚本 `-Tlink.x` 只由 firmware/build.rs 通过 `cargo:rustc-link-arg=-Tlink.x`
+# 声明一次。这里不要再加 link-arg：本地构建时 target.rustflags 会与 build script 的
+# link-arg 同时生效，导致 link.x（及其 INCLUDE 的 memory.x）被处理两遍，
+# rust-lld 报 `region 'FLASH' already defined`。
+# build script 的 link-arg 不受外部 RUSTFLAGS 整体覆盖影响，CI 下也能保留链接脚本。
 [target.thumbv7em-none-eabihf]
-rustflags = [
-    "-C", "link-arg=-Tlink.x",
-]

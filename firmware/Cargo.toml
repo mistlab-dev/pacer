@@ -4,6 +4,42 @@ version.workspace = true
 edition.workspace = true
 description = "PACER flight control firmware for STM32H743 (Rust + embedded-hal)"
 
+[features]
+# 临时诊断：跳过 IWDG 启动，用于区分早期停机是否看门狗复位循环。默认关闭，正式 release 仍启动 IWDG。
+diag_no_iwdg = []
+
+[[bin]]
+name = "swd_log_test"
+path = "src/swd_log_test.rs"
+test = false
+bench = false
+
+[profile.release_logtest]
+inherits = "release"
+debug = false
+lto = false
+codegen-units = 16
+panic = "abort"
+overflow-checks = false
+
+[[bin]]
+name = "diag_panic"
+path = "src/diag_panic.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "diag_raw"
+path = "src/diag_raw.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "diag_chain"
+path = "src/diag_chain.rs"
+test = false
+bench = false
+
 [[bin]]
 name = "pacer"
 path = "src/main.rs"
@@ -17,7 +53,6 @@ cortex-m-rt = "0.7"
 stm32h7xx-hal = { version = "0.16", features = ["stm32h743v", "rt"] }
 embedded-hal = "0.2"
 libm = "0.2"
-panic-halt = "0.2"
 heapless = "0.8"
 nb = "1.1"
 rtic = { version = "2.4.0", features = ["thumbv7-backend"] }
