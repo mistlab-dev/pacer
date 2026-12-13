@@ -25,7 +25,7 @@ use pacer_core::cli::{self, BiasSensor, CalibSensor, CliBuf, CliCmd};
 #[allow(unused_imports)]
 use pacer_core::control::{ControlLoop, TickInput};
 #[allow(unused_imports)]
-use pacer_core::flight::{ArmRejectReason, ArmResult, FlightState};
+use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState};
 #[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
@@ -1140,15 +1140,11 @@ mod app {
         uart_write_str(&mut *cli_tx, s.as_str());
     }
 
-    /* --- LED: IMU OK 慢闪 (1s), NO IMU 快闪 --- */
+    /* --- LED (#11): 三档节奏 — IMU 失效 5Hz 快闪 > 电池 WARN/CRIT
+     * 2.5Hz 双闪 > 正常 0.5Hz 慢闪。节奏实现在 pacer-core
+     * status_led_on（core 有单测）。 */
     let phase = (tick / LED_TICK) % 20;
-    if imu_ok {
-        if phase < 10 {
-            led.set_high();
-        } else {
-            led.set_low();
-        }
-    } else if phase % 2 == 0 {
+    if status_led_on(imu_ok, voltage_to_status(ctrl.battery_v), phase) {
         led.set_high();
     } else {
         led.set_low();

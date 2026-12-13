@@ -15,6 +15,24 @@
 use crate::config::*;
 use crate::math_util::sqrtf;
 
+/// 状态 LED 节奏 (#11)：飞手可分辨的三档，用频率区分不混淆。
+/// phase = (tick / LED_TICK) % 20，LED_TICK 为 10Hz。
+///   - IMU 失效: 5Hz 快闪 (0.1s 交替，最急)
+///   - 电池 WARN/CRIT: 2.5Hz 双闪 (0.2s 亮 0.2s 灭，比慢闪急、比快闪慢；
+///     CRIT 同时有自动降落动作，LED 强化"电池问题"这一语义)
+///   - 正常: 0.5Hz 慢闪 (1s 亮 1s 灭)
+/// 优先级: IMU 失效 > 电池异常 > 正常。
+pub fn status_led_on(imu_ok: bool, battery: crate::battery::BatteryStatus, phase: u32) -> bool {
+    if !imu_ok {
+        return phase % 2 == 0;
+    }
+    let batt_bad = battery != crate::battery::BatteryStatus::Ok;
+    if batt_bad {
+        return phase % 4 < 2;
+    }
+    phase < 10
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlightState {
     /// 未解锁
@@ -436,6 +454,36 @@ mod tests {
     /// #13：串口 motor arm 必须走与摇杆解锁同一套安全条件，
     /// 不满足时拒绝并保持 Disarmed。
     #[test]
+    /// #11：状态 LED 三档节奏互不混淆，电池低压对飞手可见。
+    #[test]
+    fn status_led_rhythms_distinguishable() {
+        // 正常: 1s 亮 1s 灭（phase 0-9 亮）
+        assert!(status_led_on(true, BatteryStatus::Ok, 0));
+        assert!(status_led_on(true, BatteryStatus::Ok, 9));
+        assert!(!status_led_on(true, BatteryStatus::Ok, 10));
+        assert!(!status_led_on(true, BatteryStatus::Ok, 19));
+
+        // 电池 WARNING: 2.5Hz 双闪（0.2s 亮 0.2s 灭），不再等于正常慢闪
+        assert!(status_led_on(true, BatteryStatus::Warning, 0));
+        assert!(!status_led_on(true, BatteryStatus::Warning, 2));
+        assert!(status_led_on(true, BatteryStatus::Warning, 4));
+        assert!(!status_led_on(true, BatteryStatus::Warning, 18));
+        // CRIT 同节奏（另有自动降落动作），属"电池问题"同一语义
+        assert!(status_led_on(true, BatteryStatus::Critical, 0));
+        assert!(!status_led_on(true, BatteryStatus::Critical, 2));
+
+        // IMU 失效: 5Hz 快闪（0.1s 交替），优先级最高
+        assert!(status_led_on(false, BatteryStatus::Ok, 0));
+        assert!(!status_led_on(false, BatteryStatus::Ok, 1));
+        assert!(status_led_on(false, BatteryStatus::Warning, 2));
+        assert!(!status_led_on(false, BatteryStatus::Warning, 3));
+
+        // 三档在 phase 1 上互不相同：快闪灭 / 双闪亮 / 慢闪亮
+        assert!(!status_led_on(false, BatteryStatus::Ok, 1));
+        assert!(status_led_on(true, BatteryStatus::Warning, 1));
+        assert!(status_led_on(true, BatteryStatus::Ok, 1));
+    }
+
     fn try_arm_enforces_same_conditions_as_stick_arm() {
         let mut f = FlightManager::new();
         f.imu_ok = true;
