@@ -1,0 +1,52 @@
+      -------------------------------------------------------------------
+                       STM32CubeProgrammer v2.22.0                  
+      -------------------------------------------------------------------
+
+Warning: Wrong connect parameter: P=EVEN
+Serial Port COM3 is successfully opened.
+Port configuration: parity = even, baudrate = 115200, data-bit = 8,                     stop-bit = 1.0, flow-control = off
+Activating device: OK
+Board       : --
+Chip ID: 0x450 
+BootLoader protocol version: 3.1
+Device name : STM32H7xx
+NVM size  : 2 MBytes (default)
+Device type : MCU
+Revision ID : --  
+Device CPU  : Cortex-M7
+
+
+Opening and parsing file: diag_raw.bin
+
+
+Memory Programming ...
+  File          : diag_raw.bin
+  Size          : 15.54 KB 
+  Address       : 0x08000000
+
+
+Erasing memory corresponding to segment 0:
+Erasing internal memory sector 0
+Download in Progress:
+�������������������������������������������������� 0%
+�  3%�  4%�  6%�  9%� 11%� 12%� 14%� 17%� 19%� 20%� 22%� 25%� 26%� 28%� 30%� 33%� 34%� 36%� 38%� 41%� 42%� 44%� 46%� 49%� 50%� 52%� 55%� 57%� 58%� 60%� 63%� 65%� 66%� 68%� 71%� 73%� 74%� 76%� 79%� 80%� 82%� 84%� 87%� 88%� 90%� 92%� 95%� 96%� 98%� 100%
+
+File download complete
+Time elapsed during download operation: 00:00:06.658
+
+
+
+Verifying...
+
+
+File size < 32KB legacy verify will be used
+Read progress:
+�������������������������������������������������� 50%
+�  3%�  4%�  6%�  8%� 11%� 12%� 14%� 16%� 19%� 20%� 22%� 24%� 27%� 28%� 30%� 32%� 35%� 36%� 38%� 40%� 43%� 44%� 46%� 48%� 51%� 53%� 54%� 56%� 59%� 61%� 62%� 64%� 67%� 69%� 70%� 72%� 75%� 77%� 78%� 80%� 83%� 85%� 86%� 88%� 91%� 93%� 94%� 96%� 99%� 100%
+
+Time elapsed during verifying operation: 00:00:01.794
+
+
+Download verified successfully
+
+

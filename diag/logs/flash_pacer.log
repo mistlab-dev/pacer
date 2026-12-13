@@ -1,0 +1,50 @@
+      -------------------------------------------------------------------
+                       STM32CubeProgrammer v2.22.0                  
+      -------------------------------------------------------------------
+
+Serial Port COM3 is successfully opened.
+Port configuration: parity = even, baudrate = 115200, data-bit = 8,                     stop-bit = 1.0, flow-control = off
+Activating device: OK
+Board       : --
+Chip ID: 0x450 
+BootLoader protocol version: 3.1
+Device name : STM32H7xx
+NVM size  : 2 MBytes (default)
+Device type : MCU
+Revision ID : --  
+Device CPU  : Cortex-M7
+
+
+Opening and parsing file: pacer.bin
+
+
+Memory Programming ...
+  File          : pacer.bin
+  Size          : 115.79 KB 
+  Address       : 0x08000000
+
+
+Erasing memory corresponding to segment 0:
+Erasing internal memory sector 0
+Download in Progress:
+�������������������������������������������������� 0%
+�  2%�  4%�  6%�  8%� 10%� 12%� 14%� 16%� 18%� 20%� 22%� 24%� 26%� 28%� 30%� 32%� 34%� 36%� 38%� 40%� 42%� 44%� 46%� 48%� 50%� 52%� 54%� 56%� 58%� 60%� 62%� 64%� 66%� 68%� 70%� 72%� 74%� 76%� 78%� 80%� 82%� 84%� 86%� 88%� 90%� 92%� 94%� 96%� 98%� 100%
+
+File download complete
+Time elapsed during download operation: 00:00:18.386
+
+
+
+Verifying...
+
+
+Read progress:
+�������������������������������������������������� 50%
+�  2%�  4%�  6%�  8%� 10%� 12%� 14%� 16%� 18%� 20%� 22%� 24%� 26%� 28%� 30%� 32%� 34%� 36%� 38%� 40%� 42%� 44%� 46%� 48%� 50%� 52%� 54%� 56%� 58%� 60%� 62%� 64%� 66%� 68%� 70%� 72%� 74%� 76%� 78%� 80%� 82%� 84%� 86%� 88%� 90%� 92%� 94%� 96%� 98%� 100%
+
+Time elapsed during verifying operation: 00:00:13.354
+
+
+Download verified successfully
+
+
