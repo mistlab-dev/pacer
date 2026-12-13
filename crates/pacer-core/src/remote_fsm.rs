@@ -207,8 +207,9 @@ impl RemoteFsm {
     }
 
     /// issue #8：在时刻 t_ms 判定新鲜度（转发到内部 RemoteFreshness，
-    /// 观测用；u32 环绕安全，判定语义与 fresh() 一致）
-    pub fn fresh_at(&self, t_ms: u32) -> bool {
+    /// 观测用；u32 环绕安全）。调用会把内部当前时刻同步到 t_ms，
+    /// 之后无参的 stats().fresh / fresh() 与这次判定同源。
+    pub fn fresh_at(&mut self, t_ms: u32) -> bool {
         self.freshness.fresh_at(t_ms)
     }
 }
@@ -253,11 +254,10 @@ impl RemoteFreshness {
 
     /// 推进时间到 t_ms 并返回最新判定（可每拍调用，供 stats().fresh 观测）
     pub fn on_tick(&mut self, t_ms: u32) -> bool {
-        self.now_ms = t_ms;
         self.fresh_at(t_ms)
     }
 
-    /// 无参查询：基于最近一次 on_tick / note_legal_frame 的时刻判定。
+    /// 无参查询：基于最近一次 fresh_at / on_tick / note_legal_frame 的时刻判定。
     /// 供 RemoteStats::fresh 等无时间上下文的观测口使用。
     pub fn fresh(&self) -> bool {
         if !self.seen_legal {
@@ -266,10 +266,13 @@ impl RemoteFreshness {
         self.now_ms.wrapping_sub(self.last_legal_ms) <= CFG_REMOTE_FRESHNESS_WINDOW_MS
     }
 
-    /// 在时刻 t_ms 判定遥控是否新鲜：
+    /// 在时刻 t_ms 判定遥控是否新鲜，并把内部"当前时刻"同步到 t_ms：
+    /// 从这里之后，无参的 fresh()（stats().fresh 走这条）读到的就是 t_ms，
+    /// 不会停留在上一次 note_legal_frame 的时刻。
     /// 从未收到合法帧 → 不新鲜；距最后一帧合法帧超过新鲜窗口 → 不新鲜。
     /// u32 环绕安全：用差值比较，不用绝对大小比较。
-    pub fn fresh_at(&self, t_ms: u32) -> bool {
+    pub fn fresh_at(&mut self, t_ms: u32) -> bool {
+        self.now_ms = t_ms;
         if !self.seen_legal {
             return false;
         }
@@ -475,6 +478,21 @@ mod tests {
     }
 
     #[test]
+    fn fresh_follows_last_query_time() {
+        // 回归（PR #19）：fresh() 只能有一个时钟。原先 now_ms 只由
+        // on_tick / note_legal_frame 推进，单独调 fresh_at 之后
+        // stats().fresh 会停在旧时刻，报出"帧已停但依然新鲜"。
+        let mut f = RemoteFreshness::new();
+        f.note_legal_frame(1000);
+        assert!(f.fresh());
+        let stale_t = 1000 + CFG_REMOTE_FRESHNESS_WINDOW_MS + 1;
+        assert!(!f.fresh_at(stale_t));
+        assert!(!f.fresh(), "fresh_at 之后 fresh() 必须读到同一个时刻");
+        assert!(f.fresh_at(1000 + CFG_REMOTE_FRESHNESS_WINDOW_MS));
+        assert!(f.fresh(), "回到窗口内也要跟着同步回来");
+    }
+
+    #[test]
     fn shared_judgment_one_implementation() {
         // 仿真与固件必须用同一个 RemoteFreshness 判定——直接构造两条
         // 调用路径：固件（tick→ms）与仿真（Rig.t→ms），断言同一输入
@@ -508,9 +526,9 @@ mod tests {
         let mut fsm = RemoteFreshness::new();
         // 时间回绕（固件 tick.wrapping_add 场景）：最后一帧在 u32 顶部附近
         fsm.note_legal_frame(u32::MAX - 100);
-        // 回绕后 50ms：差值 wrapping 应为 150ms，仍在窗口内
+        // 回绕到 0 需要 101ms（MAX-100 → MAX → 0），再加 50ms，差值 151ms，仍在窗口内
         assert!(fsm.fresh_at(50));
-        assert_eq!(fsm.ms_since_legal(50), Some(150));
+        assert_eq!(fsm.ms_since_legal(50), Some(151));
         // 回绕后远超窗口
         assert!(!fsm.fresh_at(CFG_REMOTE_FRESHNESS_WINDOW_MS + 200));
     }
