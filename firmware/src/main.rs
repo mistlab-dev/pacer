@@ -29,6 +29,7 @@ use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState}
 #[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
+use pacer_core::params::Params;
 #[allow(unused_imports)]
 use pacer_core::icm20948::{DelayUs, I2cDev, Icm20948};
 #[allow(unused_imports)]
@@ -676,12 +677,11 @@ mod app {
                             }
                         }
                         Some(CliCmd::ResetPid) => {
-                            ctrl.att_ctrl.set_rate_gains(
-                                (config::CFG_QUAD_ROLL_RATE_KP, config::CFG_QUAD_ROLL_RATE_KI, config::CFG_QUAD_ROLL_RATE_KD),
-                                (config::CFG_QUAD_PITCH_RATE_KP, config::CFG_QUAD_PITCH_RATE_KI, config::CFG_QUAD_PITCH_RATE_KD),
-                                (config::CFG_QUAD_YAW_RATE_KP, config::CFG_QUAD_YAW_RATE_KI, config::CFG_QUAD_YAW_RATE_KD),
-                            );
-                            uart_write_str(&mut *cli_tx, "\r\n[OK] PID gains reset (rate loops)\r\n> ");
+                            // 默认值统一从参数表取（rate + angle 两环都复位），
+                            // config::CFG_* 只在 params.rs 里作为默认值出现一次
+                            let p = Params::defaults();
+                            p.apply_to_attitude(&mut ctrl.att_ctrl);
+                            uart_write_str(&mut *cli_tx, "\r\n[OK] PID gains reset (rate + angle)\r\n> ");
                         }
                         Some(CliCmd::Mode { rate }) => match rate {
                             None => uart_write_str(
