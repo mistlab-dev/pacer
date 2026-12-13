@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host:
+    name: 宿主测试 / 仿真场景
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: 单元测试与集成测试（不含固件）
+        run: cargo test --workspace --exclude pacer-firmware
+      - name: 仿真全场景（任一场景不达标即失败）
+        run: cargo run -p pacer-sim --release
+
+  firmware:
+    name: 固件 release 构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: 构建 thumbv7em-none-eabihf
+        run: cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
+      - name: 产物大小
+        run: ls -lh target/thumbv7em-none-eabihf/release/pacer
