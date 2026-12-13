@@ -25,7 +25,7 @@ use pacer_core::cli::{self, BiasSensor, CalibSensor, CliBuf, CliCmd};
 #[allow(unused_imports)]
 use pacer_core::control::{ControlLoop, TickInput};
 #[allow(unused_imports)]
-use pacer_core::flight::FlightState;
+use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState};
 #[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
@@ -734,11 +734,30 @@ mod app {
                             uart_write_str(&mut *cli_tx, "\r\n[OK] motors stopped\r\n> ");
                         }
                         Some(CliCmd::MotorArm) => {
-                            if ctrl.flight.state == FlightState::Disarmed {
-                                ctrl.flight.state = FlightState::Armed;
-                                uart_write_str(&mut *cli_tx, "\r\n[OK] armed\r\n> ");
-                            } else {
-                                uart_write_str(&mut *cli_tx, "\r\n[ERR] not disarmed\r\n> ");
+                            /* #13：串口解锁不得绕过摇杆解锁的安全条件
+                             * （IMU 正常、遥控已连接、电池非 Critical、
+                             * 机体水平），拒绝时给出能看懂的原因。 */
+                            let att = ctrl.filter.attitude();
+                            let tilt = ctrl.flight.tilt(att.roll, att.pitch);
+                            match ctrl
+                                .flight
+                                .try_arm(tilt, ctrl.battery_status)
+                            {
+                                ArmResult::Armed => {
+                                    uart_write_str(&mut *cli_tx, "\r\n[OK] armed\r\n> ");
+                                }
+                                ArmResult::Rejected(reason) => {
+                                    let why = match reason {
+                                        ArmRejectReason::NotDisarmed => "not disarmed",
+                                        ArmRejectReason::ImuFault => "imu fault",
+                                        ArmRejectReason::RemoteLost => "remote not connected",
+                                        ArmRejectReason::BatteryCritical => "battery critical",
+                                        ArmRejectReason::Tilted => "airframe not level",
+                                    };
+                                    let mut s = String::<64>::new();
+                                    let _ = write!(s, "\r\n[ERR] arm rejected: {}\r\n> ", why);
+                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                }
                             }
                         }
                         Some(CliCmd::MotorDisarm) => {
@@ -768,11 +787,11 @@ mod app {
                             let mut s = String::<256>::new();
                             let _ = write!(
                                 s,
-                                "\r\n--- dump ---\r\n  state={} R={} P={} Y={}\r\n  imu={} bat={:.2}V\r\n  rc frames={} drops={}\r\n  telem={}/{}Hz\r\n> ",
+                                "\r\n--- dump ---\r\n  state={} R={} P={} Y={}\r\n  imu={} bat={:.2}V\r\n  rc frames={} drops={} fresh={}\r\n  telem={}/{}Hz\r\n> ",
                                 ctrl.flight.state as u8,
                                 a.roll as i32, a.pitch as i32, a.yaw as i32,
                                 imu_ok as u8, ctrl.battery_v,
-                                stats.frame_count, stats.drop_count,
+                                stats.frame_count, stats.drop_count, stats.fresh as u8,
                                 telem_enabled as u8, telem_hz
                             );
                             uart_write_str(&mut *cli_tx, s.as_str());
@@ -963,6 +982,18 @@ mod app {
     while let Ok(b) = remote_rx.read() {
         if fsm.push_byte(b) {
             // 遥控帧完成 — 命令已在 fsm.cmd
+            // issue #8：合法帧（帧头+XOR 通过才算完成帧头节奏；坏帧
+            // push_byte 也返回 completed，用 stats 差值识别——更直接的
+            // 办法是看本帧是否被 parse 接受：接受时 new_data 置位）
+            if fsm.poll().is_some() {
+                // 帧被 parse 接受（帧头 + XOR 校验通过）→ 记录合法帧时间。
+                // 时间源：tick 计数 400Hz → 每拍 2.5ms，用 pacer-core
+                // config::ticks_to_ms（先乘后除；旧写法 wrapping_mul(2500/1000)
+                // 会把每拍截成 2ms，500ms 窗口实际拉长到 625ms）。
+                // 只刷新新鲜度观测时间戳，不影响 remote_valid / 丢控行为。
+                let t_ms = config::ticks_to_ms(tick);
+                fsm.freshness().note_legal_frame(t_ms);
+            }
         }
         if cmd_parser.push_byte(b).is_some() {
             uart_write_str(&mut *cli_tx, "[RC] cmd frame received\r\n> ");
@@ -1107,7 +1138,7 @@ mod app {
         let mut s = String::<160>::new();
         let _ = write!(
             s,
-            "[STATUS] t={} R={} P={} Y={} imu={} bat={:.2}V {} rc={} drops={}\r\n",
+            "[STATUS] t={} R={} P={} Y={} imu={} bat={:.2}V {} rc={} drops={} fresh={}\r\n",
             tick / STATUS_EVERY,
             att.roll as i32,
             att.pitch as i32,
@@ -1116,20 +1147,17 @@ mod app {
             ctrl.battery_v,
             st_str,
             stats.frame_count,
-            stats.drop_count
+            stats.drop_count,
+            stats.fresh as u8
         );
         uart_write_str(&mut *cli_tx, s.as_str());
     }
 
-    /* --- LED: IMU OK 慢闪 (1s), NO IMU 快闪 --- */
+    /* --- LED (#11): 三档节奏 — IMU 失效 5Hz 快闪 > 电池 WARN/CRIT
+     * 2.5Hz 双闪 > 正常 0.5Hz 慢闪。节奏实现在 pacer-core
+     * status_led_on（core 有单测）。 */
     let phase = (tick / LED_TICK) % 20;
-    if imu_ok {
-        if phase < 10 {
-            led.set_high();
-        } else {
-            led.set_low();
-        }
-    } else if phase % 2 == 0 {
+    if status_led_on(imu_ok, voltage_to_status(ctrl.battery_v), phase) {
         led.set_high();
     } else {
         led.set_low();
@@ -1137,6 +1165,11 @@ mod app {
 
     /* --- 控制闭环：一拍完整逻辑在 pacer-core::control::step --- */
     {
+        // issue #8：推进共享新鲜度观测时刻（400Hz tick → 毫秒，
+        // 用 pacer-core config::ticks_to_ms，与仿真同换算语义）。
+        // 只更新 fresh 观测位，不进入 remote_valid，不影响丢控行为。
+        let t_ms = config::ticks_to_ms(tick);
+        let _ = fsm.freshness().on_tick(t_ms);
         let rc = fsm.cmd();
         let out = ctrl.step(
             TickInput {
@@ -1151,6 +1184,9 @@ mod app {
                 battery_raw: bat_raw,
                 // 还没装 ToF：定高逻辑已就绪，传感器接上后把这里换成实测值即可
                 tof_mm: None,
+                // 还没有 GPS/光流：位置环逻辑已就绪（#17），定位源接上后
+                // 把这里换成实测 PosVel 即可
+                pos: None,
             },
             CONTROL_DT,
         );

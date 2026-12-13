@@ -15,6 +15,24 @@
 use crate::config::*;
 use crate::math_util::sqrtf;
 
+/// 状态 LED 节奏 (#11)：飞手可分辨的三档，用频率区分不混淆。
+/// phase = (tick / LED_TICK) % 20，LED_TICK 为 10Hz。
+///   - IMU 失效: 5Hz 快闪 (0.1s 交替，最急)
+///   - 电池 WARN/CRIT: 2.5Hz 双闪 (0.2s 亮 0.2s 灭，比慢闪急、比快闪慢；
+///     CRIT 同时有自动降落动作，LED 强化"电池问题"这一语义)
+///   - 正常: 0.5Hz 慢闪 (1s 亮 1s 灭)
+/// 优先级: IMU 失效 > 电池异常 > 正常。
+pub fn status_led_on(imu_ok: bool, battery: crate::battery::BatteryStatus, phase: u32) -> bool {
+    if !imu_ok {
+        return phase % 2 == 0;
+    }
+    let batt_bad = battery != crate::battery::BatteryStatus::Ok;
+    if batt_bad {
+        return phase % 4 < 2;
+    }
+    phase < 10
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlightState {
     /// 未解锁
@@ -85,6 +103,7 @@ impl FlightManager {
     /// 刹车偏置不在此处应用——切入时尚不知道走闭环还是降级，由
     /// landing_step 首拍按需应用（land_brake_applied）。
     pub fn begin_landing(&mut self, current_throttle: f32) {
+        self.land_timer = 0.0;
         self.land_throttle = crate::math_util::clampf(
             current_throttle,
             crate::config::CFG_LAND_START_THROTTLE_MIN,
@@ -120,6 +139,14 @@ impl FlightManager {
             self.state = FlightState::Landing;
             self.begin_landing(current_throttle);
             return Some(SafetyEvent::SignalLostLand);
+        }
+        /* 4. IMU 失效 (#12)：飞行中姿态反馈不可信时继续盲飞是
+         * 无保护状态。降落的闭环/降级路径同样依赖姿态反馈，
+         * IMU 没了"降落"不成立 → 进 Emergency（电机停、姿态
+         * 控制禁用），与倾斜保护同级，需紧急恢复姿势解除。 */
+        if !self.imu_ok && self.state == FlightState::Flying {
+            self.state = FlightState::Emergency;
+            return Some(SafetyEvent::ImuFaultEmergency);
         }
         None
     }
@@ -169,6 +196,34 @@ impl FlightManager {
             }
         }
         user_throttle.max(self.takeoff_throttle)
+    }
+
+    /// 统一解锁入口（#13）：串口 motor arm 与摇杆解锁共用同一套
+    /// 安全条件——IMU 正常、遥控已连接、电池非 Critical、机体水平。
+    /// 状态不是 Disarmed 也拒绝（NotDisarmed），不做隐式状态跳转。
+    pub fn try_arm(
+        &mut self,
+        tilt_deg: f32,
+        battery: crate::battery::BatteryStatus,
+    ) -> ArmResult {
+        if self.state != FlightState::Disarmed {
+            return ArmResult::Rejected(ArmRejectReason::NotDisarmed);
+        }
+        if !self.imu_ok {
+            return ArmResult::Rejected(ArmRejectReason::ImuFault);
+        }
+        if !self.remote_connected {
+            return ArmResult::Rejected(ArmRejectReason::RemoteLost);
+        }
+        if battery == crate::battery::BatteryStatus::Critical {
+            return ArmResult::Rejected(ArmRejectReason::BatteryCritical);
+        }
+        if tilt_deg > CFG_PREFLIGHT_LEVEL_DEG {
+            return ArmResult::Rejected(ArmRejectReason::Tilted);
+        }
+        self.state = FlightState::Armed;
+        self.takeoff_throttle = 0.0;
+        ArmResult::Armed
     }
 
     /// 摇杆解锁/上锁/起飞/降落逻辑 (对应 C rx_task, 200Hz 调用)
@@ -245,6 +300,10 @@ pub enum SafetyEvent {
     TiltEmergency,
     BatteryCriticalLand,
     SignalLostLand,
+    /// #12：飞行中 IMU 连续失效（姿态反馈不可信，继续盲飞）。
+    /// 进入 Emergency（电机停、姿态控制禁用），不走降落——
+    /// 闭环/慢降路径同样依赖姿态反馈，IMU 没了降不了。
+    ImuFaultEmergency,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +313,23 @@ pub enum FlightEvent {
     Takeoff,
     Landing,
     ArmRejectedTilt,
+}
+
+/// 串口/摇杆共用的解锁拒绝原因（#13：串口 motor arm 不得绕过
+/// 摇杆解锁的安全条件，拒绝时要给出能看懂的原因）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmRejectReason {
+    NotDisarmed,
+    ImuFault,
+    RemoteLost,
+    BatteryCritical,
+    Tilted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmResult {
+    Armed,
+    Rejected(ArmRejectReason),
 }
 
 #[cfg(test)]
@@ -276,6 +352,25 @@ mod tests {
         let ev = f.check_safety(55.0, 35.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
         assert_eq!(ev, Some(SafetyEvent::TiltEmergency));
         assert_eq!(f.state, FlightState::Emergency);
+    }
+
+    /// 回归：第二次降落不得继承上一次的 land_timer
+    /// （不清零的话第一次累计 25s，二次切入 5s 就触发 30s 超时空中停桨）
+    #[test]
+    fn second_landing_resets_timer() {
+        let mut f = flying();
+        f.state = FlightState::Landing;
+        f.land_timer = 25.0;
+        // 第二次切入（真实流程：上一次降落结束→重新起飞→再切入）：
+        // begin_landing 必须把计时清零
+        f.begin_landing(0.5);
+        assert_eq!(f.land_timer, 0.0);
+        // 切入后跑满远小于 30s 的窗口不得触发超时
+        let dt = CFG_CONTROL_DT;
+        for _ in 0..((10.0 / dt) as usize) {
+            let _ = f.landing_step(dt);
+            assert_eq!(f.state, FlightState::Landing, "10s 内不得超时停桨");
+        }
     }
 
     #[test]
@@ -355,7 +450,90 @@ mod tests {
         assert!((eff - CFG_TAKEOFF_THROTTLE).abs() < 1e-4);
     }
 
+    /// #11：状态 LED 三档节奏互不混淆，电池低压对飞手可见。
     #[test]
+    fn status_led_rhythms_distinguishable() {
+        // 正常: 1s 亮 1s 灭（phase 0-9 亮）
+        assert!(status_led_on(true, BatteryStatus::Ok, 0));
+        assert!(status_led_on(true, BatteryStatus::Ok, 9));
+        assert!(!status_led_on(true, BatteryStatus::Ok, 10));
+        assert!(!status_led_on(true, BatteryStatus::Ok, 19));
+
+        // 电池 WARNING: 2.5Hz 双闪（0.2s 亮 0.2s 灭），不再等于正常慢闪
+        assert!(status_led_on(true, BatteryStatus::Warning, 0));
+        assert!(!status_led_on(true, BatteryStatus::Warning, 2));
+        assert!(status_led_on(true, BatteryStatus::Warning, 4));
+        assert!(!status_led_on(true, BatteryStatus::Warning, 18));
+        // CRIT 同节奏（另有自动降落动作），属"电池问题"同一语义
+        assert!(status_led_on(true, BatteryStatus::Critical, 0));
+        assert!(!status_led_on(true, BatteryStatus::Critical, 2));
+
+        // IMU 失效: 5Hz 快闪（0.1s 交替），优先级最高
+        assert!(status_led_on(false, BatteryStatus::Ok, 0));
+        assert!(!status_led_on(false, BatteryStatus::Ok, 1));
+        assert!(status_led_on(false, BatteryStatus::Warning, 2));
+        assert!(!status_led_on(false, BatteryStatus::Warning, 3));
+
+        // 三档在 phase 1 上互不相同：快闪灭 / 双闪亮 / 慢闪亮
+        assert!(!status_led_on(false, BatteryStatus::Ok, 1));
+        assert!(status_led_on(true, BatteryStatus::Warning, 1));
+        assert!(status_led_on(true, BatteryStatus::Ok, 1));
+    }
+
+    /// #13：串口 motor arm 必须走与摇杆解锁同一套安全条件，
+    /// 不满足时拒绝并保持 Disarmed。
+    #[test]
+    fn try_arm_enforces_same_conditions_as_stick_arm() {
+        let mut f = FlightManager::new();
+        f.imu_ok = true;
+        f.remote_connected = true;
+        let dt = CFG_CONTROL_DT;
+        let _ = dt;
+
+        // IMU 故障 → 拒绝
+        f.imu_ok = false;
+        assert_eq!(
+            f.try_arm(0.0, BatteryStatus::Ok),
+            ArmResult::Rejected(ArmRejectReason::ImuFault)
+        );
+        assert_eq!(f.state, FlightState::Disarmed);
+        f.imu_ok = true;
+
+        // 遥控未连接 → 拒绝
+        f.remote_connected = false;
+        assert_eq!(
+            f.try_arm(0.0, BatteryStatus::Ok),
+            ArmResult::Rejected(ArmRejectReason::RemoteLost)
+        );
+        assert_eq!(f.state, FlightState::Disarmed);
+        f.remote_connected = true;
+
+        // 电池 Critical → 拒绝
+        assert_eq!(
+            f.try_arm(0.0, BatteryStatus::Critical),
+            ArmResult::Rejected(ArmRejectReason::BatteryCritical)
+        );
+        assert_eq!(f.state, FlightState::Disarmed);
+
+        // 机体不水平 → 拒绝（10° 门槛）
+        assert_eq!(
+            f.try_arm(CFG_PREFLIGHT_LEVEL_DEG + 1.0, BatteryStatus::Ok),
+            ArmResult::Rejected(ArmRejectReason::Tilted)
+        );
+        assert_eq!(f.state, FlightState::Disarmed);
+
+        // 全部满足 → 解锁
+        assert_eq!(f.try_arm(2.0, BatteryStatus::Ok), ArmResult::Armed);
+        assert_eq!(f.state, FlightState::Armed);
+
+        // 已 Armed 再 arm → 拒绝（不做隐式状态跳转）
+        assert_eq!(
+            f.try_arm(0.0, BatteryStatus::Ok),
+            ArmResult::Rejected(ArmRejectReason::NotDisarmed)
+        );
+        assert_eq!(f.state, FlightState::Armed);
+    }
+
     fn arm_takeoff_land_sequence() {
         let mut f = FlightManager::new();
         f.imu_ok = true;

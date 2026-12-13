@@ -13,6 +13,7 @@ use crate::filter::{Filter, FilterConfig};
 use crate::flight::{FlightEvent, FlightManager, FlightState, RemoteCmd, SafetyEvent};
 use crate::altitude::{AltitudeEstimator, AltitudeHold, LAND_TOUCHDOWN_M};
 use crate::imu_types::{Attitude, ImuSample};
+use crate::position::{PosHoldCtrl, PosVel};
 use crate::quad_mixer::QuadMixer;
 
 /// 连续丢帧超过该数量即判定 IMU 失效（禁止解锁）
@@ -31,6 +32,8 @@ pub struct TickInput {
     pub battery_raw: Option<u16>,
     /// 本拍 ToF 测距（mm），None 表示没装或没读到
     pub tof_mm: Option<u16>,
+    /// 本拍水平位置/速度反馈（GPS/光流），None 表示没有定位源
+    pub pos: Option<PosVel>,
 }
 
 /// 单拍输出
@@ -50,6 +53,8 @@ pub struct TickOutput {
     pub altitude: f32,
     /// 本拍定高是否真的在接管油门
     pub alt_hold_active: bool,
+    /// 本拍水平位置环是否真的在接管姿态
+    pub pos_hold_active: bool,
 }
 
 /// 飞控闭环状态
@@ -64,6 +69,10 @@ pub struct ControlLoop {
     pub battery_status: BatteryStatus,
     pub alt_est: AltitudeEstimator,
     pub alt_hold: AltitudeHold,
+    /// 水平位置环 (#17)：锁定目标后接管 roll/pitch 姿态目标。
+    /// 反馈由 TickInput.pos 提供（GPS/光流由上层接），无定位源时
+    /// 不接管；遥控 roll/pitch 杆量超死区自动交回手动。
+    pub pos_hold: PosHoldCtrl,
     /// 紧急倾斜阈值（度），CLI 可调
     pub tilt_max: f32,
     /// 滤波器是否已用首帧加速度初始化
@@ -101,6 +110,7 @@ impl ControlLoop {
             battery_status: BatteryStatus::Ok,
             alt_est: AltitudeEstimator::new(),
             alt_hold: AltitudeHold::new(),
+            pos_hold: PosHoldCtrl::new(),
             tilt_max: CFG_QUAD_MAX_TILT_EMERGENCY,
             att_ready: false,
             imu_frames: 0,
@@ -116,6 +126,17 @@ impl ControlLoop {
     /// IMU 挂载状态（与硬件探测结果一致，上电时设置一次）
     pub fn set_imu_ok(&mut self, ok: bool) {
         self.flight.imu_ok = ok;
+    }
+
+    /// 锁定水平目标位置（进入定点/朝该点飞）。目标坐标由上层给
+    /// （通常是按下按钮那一刻定位系统上报的位置）。
+    pub fn engage_pos_hold(&mut self, x: f32, y: f32) {
+        self.pos_hold.engage(x, y);
+    }
+
+    /// 退出水平位置环，交回遥控
+    pub fn disengage_pos_hold(&mut self) {
+        self.pos_hold.disengage();
     }
 
     pub fn state(&self) -> FlightState {
@@ -198,9 +219,24 @@ impl ControlLoop {
         /* 5. 姿态控制 + 混控 → 电机推力 */
         let mut motors = [0.0f32; 4];
         let mut alt_hold_active = false;
+        let mut pos_hold_active = false;
         // 定高开着但 ToF 失效 → 立刻交回手动，不允许拿旧高度硬撑
         if self.alt_hold.enabled && !self.alt_est.valid && self.flight.state == FlightState::Flying {
             self.alt_hold.disengage();
+        }
+        // 位置环开着但定位失效 / 飞手推杆 → 交回手动（同定高语义）。
+        // 另外姿态环被切到 Rate（acro）模式也视为飞手接管——位置环
+        // 输出目标角，在 Rate 模式下无意义。
+        const POS_STICK_DEADZONE: f32 = 0.20;
+        let pilot_takes_over = self.pos_hold.target.is_some()
+            && (rc.roll.abs() > POS_STICK_DEADZONE
+                || rc.pitch.abs() > POS_STICK_DEADZONE
+                || self.att_ctrl.mode() == crate::attitude::AttMode::Rate);
+        if self.pos_hold.target.is_some()
+            && (input.pos.is_none() || pilot_takes_over)
+            && self.flight.state == FlightState::Flying
+        {
+            self.pos_hold.disengage();
         }
         match self.flight.state {
             FlightState::Flying => {
@@ -210,7 +246,23 @@ impl ControlLoop {
                 } else {
                     self.flight.takeoff_ramp(rc.throttle, dt)
                 };
-                self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
+                /* #17：位置环接管姿态——目标角来自 PosHoldCtrl，
+                 * 油门与 yaw 仍归遥控（油门可被 alt_hold 接管，
+                 * 两层正交组合：alt_hold 管 vz、pos_hold 管 xy） */
+                if self.pos_hold.target.is_some() && input.pos.is_some() {
+                    pos_hold_active = true;
+                    let pv = input.pos.unwrap();
+                    let (tp, tr) = self.pos_hold.update(pv, att.yaw, self.tilt_max);
+                    // 目标角（度）→ 折算成 Angle 模式杆量
+                    self.att_ctrl.set_input(
+                        eff_thr,
+                        tr / CFG_QUAD_MAX_ANGLE,
+                        tp / CFG_QUAD_MAX_ANGLE,
+                        rc.yaw,
+                    );
+                } else {
+                    self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
+                }
                 let out = self.att_ctrl.update(&att, &self.last_sample, dt);
                 let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
                 motors = m.motor;
@@ -224,19 +276,30 @@ impl ControlLoop {
                     if !self.alt_hold.enabled || !self.alt_hold.landing {
                         self.alt_hold.start_landing(self.alt_est.z);
                     }
-                    alt_hold_active = true;
-                    let thr = self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt);
-                    if self.alt_est.z < LAND_TOUCHDOWN_M && self.alt_est.vz <= 0.05 {
-                        /* 触地：ToF 高度贴地且不再下降 → 停机 */
+                    /* 超时兜底与降级路径同一把尺：闭环不走 landing_step，
+                     * 不加这条的话 ToF 卡在量程内某高度（如恒 2.5m）时
+                     * 会永远悬置在 Landing 状态。 */
+                    self.flight.land_timer += dt;
+                    if self.flight.land_timer > crate::config::CFG_LAND_TIMEOUT_SEC {
                         self.flight.state = FlightState::Disarmed;
                         self.alt_hold.disengage();
                         self.att_ctrl.set_enabled(false);
                         self.mixer.disarm();
                     } else {
-                        self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
-                        let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                        let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
-                        motors = m.motor;
+                        alt_hold_active = true;
+                        let thr = self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt);
+                        if self.alt_est.z < LAND_TOUCHDOWN_M && self.alt_est.vz <= 0.05 {
+                            /* 触地：ToF 高度贴地且不再下降 → 停机 */
+                            self.flight.state = FlightState::Disarmed;
+                            self.alt_hold.disengage();
+                            self.att_ctrl.set_enabled(false);
+                            self.mixer.disarm();
+                        } else {
+                            self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
+                            let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                            let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                            motors = m.motor;
+                        }
                     }
                 } else {
                     /* ToF 失效降级：开环慢降（油门从悬停递减，参考 PX4
@@ -271,6 +334,7 @@ impl ControlLoop {
             battery_voltage: self.battery_v,
             altitude: self.alt_est.z,
             alt_hold_active,
+            pos_hold_active,
         }
     }
 
@@ -341,6 +405,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -352,6 +417,7 @@ mod tests {
                     remote_valid: true,
                     battery_raw: Some(bat_ok()),
                     tof_mm: None,
+                    pos: None,
                 },
                 DT,
             );
@@ -366,6 +432,60 @@ mod tests {
         assert_eq!(ctrl.state(), FlightState::Armed);
         run(ctrl, fly_pose(), 0.5);
         assert_eq!(ctrl.state(), FlightState::Flying);
+    }
+
+    /// #12：飞行中 IMU 连续丢帧超限 → 进 Emergency（电机停），
+    /// 不是继续盲飞，也不是走降落（降落同样依赖姿态反馈）。
+    #[test]
+    fn imu_loss_in_flight_goes_emergency() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+
+        // 飞行中不给采样，连续超过 IMU_MISS_LIMIT(10) 帧
+        let mut fired_ev = None;
+        let mut last = None;
+        for _ in 0..400 {
+            last = Some(c.step(
+                TickInput { rc: fly_pose(), remote_valid: true, ..Default::default() },
+                DT,
+            ));
+            if last.as_ref().unwrap().safety_ev.is_some() {
+                fired_ev = last.as_ref().unwrap().safety_ev;
+            }
+        }
+        let last = last.unwrap();
+        assert!(!c.flight.imu_ok, "丢帧超限应判 IMU 失效");
+        assert_eq!(c.state(), FlightState::Emergency, "飞行中 IMU 失效应进 Emergency");
+        assert_eq!(
+            fired_ev,
+            Some(SafetyEvent::ImuFaultEmergency),
+            "应上报 ImuFaultEmergency 事件"
+        );
+        assert!(
+            last.motors.iter().all(|&m| m <= 0.0),
+            "Emergency 状态电机应停转/怠速"
+        );
+    }
+
+    /// #12：IMU 失效 Emergency 可用紧急恢复姿势回到 Disarmed，
+    /// 保护不是锁死状态。
+    #[test]
+    fn imu_emergency_recoverable_via_emergency_clear() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        // 触发 IMU 失效保护
+        for _ in 0..400 {
+            c.step(
+                TickInput { rc: fly_pose(), remote_valid: true, ..Default::default() },
+                DT,
+            );
+        }
+        assert_eq!(c.state(), FlightState::Emergency);
+
+        // 紧急恢复姿势（油门低 + yaw 左 + pitch 前推）保持 2s
+        let clear_pose = RemoteCmd { throttle: 0.0, roll: 0.0, pitch: 1.0, yaw: -1.0 };
+        run(&mut c, clear_pose, 2.2);
+        assert_eq!(c.state(), FlightState::Disarmed, "紧急恢复姿势保持应回到 Disarmed");
     }
 
     #[test]
@@ -429,6 +549,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -445,6 +566,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -478,6 +600,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(low),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -490,6 +613,7 @@ mod tests {
                     remote_valid: true,
                     battery_raw: Some(low),
                     tof_mm: None,
+                    pos: None,
                 },
                 DT,
             );
@@ -513,6 +637,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -536,6 +661,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                pos: None,
             },
             DT,
         );
@@ -548,6 +674,7 @@ mod tests {
                     remote_valid: true,
                     battery_raw: Some(bat_ok()),
                     tof_mm: None,
+                    pos: None,
                 },
                 DT,
             );
@@ -590,5 +717,97 @@ mod tests {
         assert_eq!(c.state(), FlightState::Emergency, "不足 2s 不该恢复");
         run(&mut c, clear_pose, 0.3);
         assert_eq!(c.state(), FlightState::Disarmed);
+    }
+
+    /// 闭环降落（ToF 有效）卡在量程内某高度（恒 2.5m）时触地判据永不
+    /// 满足，超过 CFG_LAND_TIMEOUT_SEC 必须强制停桨——闭环不走
+    /// landing_step，超时兜底要单独立在闭环分支。
+    #[test]
+    fn closed_loop_landing_timeout_forces_disarm() {
+        let mut c = ControlLoop::new();
+        c.set_imu_ok(true);
+        run(&mut c, arm_pose(), 3.1);
+        run(&mut c, fly_pose(), 0.5);
+        assert_eq!(c.state(), FlightState::Flying);
+
+        // ToF 恒 2.5m：估计器有效，但触地判据永远不满足
+        let tof_stuck = TickInput {
+            sample: Some(level_sample()),
+            rc: RemoteCmd::default(),
+            remote_valid: true,
+            battery_raw: Some(bat_ok()),
+            tof_mm: Some(2500),
+            pos: None,
+        };
+        // 先让估计器初始化并判有效，同时收油门切入降落
+        let mut saw_valid = false;
+        let mut saw_landing = false;
+        for _ in 0..400 {
+            let out = c.step(tof_stuck, DT);
+            saw_valid |= c.alt_est.valid;
+            saw_landing |= out.state == FlightState::Landing;
+        }
+        assert!(saw_valid, "ToF 应判有效");
+        assert!(saw_landing, "应切入降落");
+        assert_eq!(c.state(), FlightState::Landing);
+
+        // 跑满超时窗口：必须 disarm 且电机全停（与降级路径同一把尺）
+        let total = crate::config::CFG_LAND_TIMEOUT_SEC + 2.0;
+        let n = ((total / DT).ceil()) as u32;
+        let mut disarmed_at: Option<f32> = None;
+        let mut t = 400.0 * DT;
+        for _ in 0..n {
+            t += DT;
+            let out = c.step(tof_stuck, DT);
+            if disarmed_at.is_none() && out.state == FlightState::Disarmed {
+                disarmed_at = Some(t);
+                assert!(
+                    out.motors.iter().all(|m| *m == 0.0),
+                    "超时停桨后电机必须全停"
+                );
+            }
+        }
+        let t_dis = disarmed_at.expect("闭环降落超时必须强制 disarm");
+        assert!(
+            t_dis > crate::config::CFG_LAND_TIMEOUT_SEC - 1.5
+                && t_dis < crate::config::CFG_LAND_TIMEOUT_SEC + 1.5,
+            "停桨时刻 {} 应在 30s 附近（切入时刻起算）",
+            t_dis
+        );
+    }
+
+    /// 回归：第二次切入降落不继承上一次的 land_timer
+    /// （否则第一次累计 25s，二次切入 5s 即触发超时空中停桨）
+    /// 流程：降落→超时 disarm→重新解锁→起飞→二次降落。
+    #[test]
+    fn second_landing_does_not_inherit_timer() {
+        let mut c = ControlLoop::new();
+        c.set_imu_ok(true);
+        run(&mut c, arm_pose(), 3.1);
+        run(&mut c, fly_pose(), 0.5);
+        assert_eq!(c.state(), FlightState::Flying);
+
+        // 第一次切入降落，累计一段时间计时器
+        run(&mut c, RemoteCmd::default(), 5.0);
+        assert_eq!(c.state(), FlightState::Landing);
+        assert!(c.flight.land_timer > 4.0, "计时器应已累计");
+        // 超时兜底 → disarm（模拟第一次降落结束的唯一自动路径）
+        run(&mut c, RemoteCmd::default(), 30.0);
+        assert_eq!(c.state(), FlightState::Disarmed);
+
+        // 重新解锁 + 起飞
+        run(&mut c, arm_pose(), 3.1);
+        run(&mut c, fly_pose(), 0.5);
+        assert_eq!(c.state(), FlightState::Flying);
+
+        // 第二次切入：计时必须从零起算，短时间内不得超时停桨
+        run(&mut c, RemoteCmd::default(), 5.0);
+        assert_eq!(c.state(), FlightState::Landing, "第二次应正常切入降落");
+        assert!(
+            c.flight.land_timer < 6.0,
+            "land_timer 未清零，第二次切入继承了旧计时 {}",
+            c.flight.land_timer
+        );
+        assert_eq!(c.state(), FlightState::Landing, "5s 内不得超时停桨");
     }
 }
