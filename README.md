@@ -1,5 +1,7 @@
 # PACER — STM32H743 四旋翼飞控
 
+[![CI](https://github.com/mistlab-dev/pacer/actions/workflows/ci.yml/badge.svg)](https://github.com/mistlab-dev/pacer/actions/workflows/ci.yml)
+
 Rust 编写的四旋翼飞控固件：算法层抽成 no_std 纯逻辑库 `pacer-core`（宿主机可单测），
 固件层基于 `stm32h7xx-hal`。协议对外稳定，地面站与 ESP32 遥控桥直连。
 

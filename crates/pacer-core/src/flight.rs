@@ -450,10 +450,6 @@ mod tests {
         assert!((eff - CFG_TAKEOFF_THROTTLE).abs() < 1e-4);
     }
 
-    #[test]
-    /// #13：串口 motor arm 必须走与摇杆解锁同一套安全条件，
-    /// 不满足时拒绝并保持 Disarmed。
-    #[test]
     /// #11：状态 LED 三档节奏互不混淆，电池低压对飞手可见。
     #[test]
     fn status_led_rhythms_distinguishable() {
@@ -484,6 +480,9 @@ mod tests {
         assert!(status_led_on(true, BatteryStatus::Ok, 1));
     }
 
+    /// #13：串口 motor arm 必须走与摇杆解锁同一套安全条件，
+    /// 不满足时拒绝并保持 Disarmed。
+    #[test]
     fn try_arm_enforces_same_conditions_as_stick_arm() {
         let mut f = FlightManager::new();
         f.imu_ok = true;

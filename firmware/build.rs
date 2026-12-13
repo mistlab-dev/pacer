@@ -11,5 +11,9 @@ fn main() {
         .write_all(include_bytes!("memory.x"))
         .unwrap();
     println!("cargo:rustc-link-search={}", out.display());
+    // 这里再声明一次 -Tlink.x：RUSTFLAGS 一旦被外部设置（CI 的 -D warnings、各种工具），
+    // 会整体盖掉 .cargo/config.toml 里的 target.rustflags；链接脚本丢失后 rust-lld 仍会
+    // "成功"产出一个没有入口点的镜像。build script 的 link-arg 不受 RUSTFLAGS 影响。
+    println!("cargo:rustc-link-arg=-Tlink.x");
     println!("cargo:rerun-if-changed=memory.x");
 }
