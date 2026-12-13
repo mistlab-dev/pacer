@@ -1,0 +1,191 @@
+//! 水平位置控制 (#17) — 返航的地基
+//!
+//! 架构参照 ArduPilot/PX4 的简化两级链：
+//!   位置误差 P → 速度设定点（限幅） → 速度误差 P → 目标倾角（限幅）
+//!
+//! 只做软件层：输入是"当前位置/速度反馈"，来源（GPS/光流）由上层接，
+//! 本模块不猜传感器、不接硬件。没有定位反馈时上层不启用（tof 失效
+//! 交回手动的同一思路）。
+//!
+//! 坐标约定与 sim plant 一致：世界系 x/y 平面（NED 平面），yaw 为
+//! 机体系 → 世界系的旋转角（度）。输出目标 roll/pitch（度，与
+//! AttitudeCtrl Angle 模式同一符号约定），由调用方折算成杆量。
+
+use crate::math_util::{clampf, cosf, deg2rad, sinf, sqrtf};
+
+/// 位置误差 → 速度设定点 的 P 增益（1/s）：误差 1m 想要 1m/s
+pub const CFG_POS_P_TO_VEL: f32 = 1.0;
+/// 水平速度设定点限幅（m/s）
+pub const CFG_POS_VEL_MAX_MPS: f32 = 2.0;
+/// 速度误差 → 目标倾角 的 P 增益（deg / (m/s)）：误差 1m/s 倾 10°
+pub const CFG_POS_P_TO_TILT: f32 = 10.0;
+/// 位置环目标倾角限幅（度），覆盖时不得超过机体安全 tilt_max
+pub const CFG_POS_TILT_MAX_DEG: f32 = 20.0;
+/// 速度死区（m/s）：小于该值不输出倾角，防悬停极限环抖动
+pub const CFG_POS_VEL_DEADBAND: f32 = 0.08;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PosVel {
+    /// 世界系水平位置（m）
+    pub x: f32,
+    pub y: f32,
+    /// 世界系水平速度（m/s）
+    pub vx: f32,
+    pub vy: f32,
+}
+
+/// 水平位置保持/朝目标飞行的两级控制器
+///
+/// 输出直接是目标 roll/pitch 角（度），调用方喂给 AttitudeCtrl
+/// （折算杆量 = 角度 / CFG_QUAD_MAX_ANGLE）。
+#[derive(Debug, Clone)]
+pub struct PosHoldCtrl {
+    /// 锁定的目标位置（世界系，m）；None = 未锁定
+    pub target: Option<(f32, f32)>,
+}
+
+impl PosHoldCtrl {
+    pub fn new() -> Self {
+        PosHoldCtrl { target: None }
+    }
+
+    /// 锁定当前位置为目标（进入定点）
+    pub fn engage(&mut self, x: f32, y: f32) {
+        self.target = Some((x, y));
+    }
+
+    pub fn disengage(&mut self) {
+        self.target = None;
+    }
+
+    /// 目标倾角（度）。位置/速度反馈与 yaw 由调用方给。
+    /// 返回 (target_pitch, target_roll)——与 AttitudeCtrl 同约定：
+    /// pitch 正 = 机头上仰对应机体 -x 方向加速（见 sim plant 投影
+    /// accel.x = −G·sin p，即 pitch 正产生世界系 x 负向加速，yaw=0）。
+    pub fn update(&self, pv: PosVel, yaw_deg: f32, tilt_max: f32) -> (f32, f32) {
+        let (tx, ty) = match self.target {
+            Some(t) => t,
+            None => return (0.0, 0.0),
+        };
+
+        /* 1. 位置误差 → 速度设定点（限幅） */
+        let ex = tx - pv.x;
+        let ey = ty - pv.y;
+        let mut vsp_x = CFG_POS_P_TO_VEL * ex;
+        let mut vsp_y = CFG_POS_P_TO_VEL * ey;
+        // 统一按速度向量限幅（不是逐轴，防斜向合成超速）
+        let vsp_norm = sqrtf(vsp_x * vsp_x + vsp_y * vsp_y);
+        if vsp_norm > CFG_POS_VEL_MAX_MPS {
+            let k = CFG_POS_VEL_MAX_MPS / vsp_norm;
+            vsp_x *= k;
+            vsp_y *= k;
+        }
+
+        /* 2. 速度误差 → 目标加速度方向（世界系） */
+        let dvx = vsp_x - pv.vx;
+        let dvy = vsp_y - pv.vy;
+        let dv_norm = sqrtf(dvx * dvx + dvy * dvy);
+
+        /* 速度死区：到位即零输出，防极限环抖动 */
+        if dv_norm < CFG_POS_VEL_DEADBAND {
+            return (0.0, 0.0);
+        }
+
+        /* 3. 加速度需求 → 世界系目标倾角（小角近似 a ≈ G·tanθ），
+         *    限幅后按 yaw 旋转到机体系输出 */
+        let tilt_w = clampf(dv_norm * CFG_POS_P_TO_TILT, 0.0, tilt_max.min(CFG_POS_TILT_MAX_DEG));
+        // 世界系水平加速方向（单位向量）
+        let ax_w = dvx / dv_norm;
+        let ay_w = dvy / dv_norm;
+        // 世界 → 机体（逆 yaw 旋转）
+        let (s, c) = (sinf(deg2rad(yaw_deg)), cosf(deg2rad(yaw_deg)));
+        let ax_b = ax_w * c + ay_w * s;
+        let ay_b = -ax_w * s + ay_w * c;
+        // tilt_x = −sin p ≈ −p_rad → pitch 负角对应机体 +x 方向加速
+        let pitch_deg = -tilt_w * ax_b;
+        let roll_deg = tilt_w * ay_b;
+        (pitch_deg, roll_deg)
+    }
+}
+
+impl Default for PosHoldCtrl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disengaged_outputs_zero() {
+        let c = PosHoldCtrl::new();
+        let (p, r) = c.update(PosVel { x: 100.0, y: 100.0, vx: 5.0, vy: 5.0 }, 0.0, 30.0);
+        assert_eq!((p, r), (0.0, 0.0));
+    }
+
+    #[test]
+    fn yaw_zero_pitch_drives_toward_target() {
+        let mut c = PosHoldCtrl::new();
+        // 目标在 +x 方向 1m 处，静止悬停
+        c.engage(1.0, 0.0);
+        let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
+        let (pitch, roll) = c.update(pv, 0.0, 30.0);
+        // yaw=0 时世界 +x 加速 → 需要 pitch 负（机头下压朝前）
+        assert!(pitch < 0.0, "yaw=0 目标在 +x 应给负 pitch，got {}", pitch);
+        assert!(roll.abs() < 1e-4, "纯 x 方向误差不应给 roll，got {}", roll);
+        // 增益链核对：误差 1m → vsp 1m/s → dv 1m/s → tilt 10°
+        assert!((pitch.abs() - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn yaw_rotates_output_to_body_frame() {
+        let mut c = PosHoldCtrl::new();
+        // 机头朝世界 +y（yaw=90°），目标在世界 +x 方向——
+        // 机体右 = 世界 −x，+x 在机体左侧 → 左滚，roll 负
+        c.engage(1.0, 0.0);
+        let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
+        let (pitch, roll) = c.update(pv, 90.0, 30.0);
+        assert!(roll < 0.0, "yaw=90 目标在 +x（机体左侧）应给负 roll，got {}", roll);
+        assert!(pitch.abs() < 1e-4, "got {}", pitch);
+        // 反向验证：目标在机体正前方（世界 +y）→ pitch 负机头下压
+        c.engage(0.0, 1.0);
+        let (pitch, roll) = c.update(pv, 90.0, 30.0);
+        assert!(pitch < 0.0, "got {}", pitch);
+        assert!(roll.abs() < 1e-4, "got {}", roll);
+    }
+
+    #[test]
+    fn velocity_setpoint_limited_by_norm_not_axis() {
+        let mut c = PosHoldCtrl::new();
+        // 对角误差 (3,3)：按向量限幅到 CFG_POS_VEL_MAX_MPS，
+        // 逐轴限幅会得 (√2)·2.0 的合成速度（超 41%）
+        c.engage(3.0, 3.0);
+        let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
+        let (pitch, roll) = c.update(pv, 0.0, 30.0);
+        // vsp_norm = 2.0 → dv = 2.0 → tilt 20°，对角两轴各 20/√2
+        let expect = 20.0 / 2.0f32.sqrt();
+        assert!((pitch.abs() - expect).abs() < 1e-3, "got {}", pitch);
+        assert!((roll.abs() - expect).abs() < 1e-3, "got {}", roll);
+    }
+
+    #[test]
+    fn tilt_clamped_by_both_cfg_and_safety() {
+        let mut c = PosHoldCtrl::new();
+        // 巨大误差 + 安全限幅 5° → 输出不超过 5°（取两者较小）
+        c.engage(100.0, 0.0);
+        let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
+        let (pitch, _) = c.update(pv, 0.0, 5.0);
+        assert!((pitch.abs() - 5.0).abs() < 1e-4, "got {}", pitch);
+    }
+
+    #[test]
+    fn deadband_stops_limit_cycle() {
+        let mut c = PosHoldCtrl::new();
+        c.engage(0.0, 0.0);
+        // 已在目标点、速度为 0 → 零输出（不追历史误差抖动）
+        let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
+        assert_eq!(c.update(pv, 0.0, 30.0), (0.0, 0.0));
+    }
+}

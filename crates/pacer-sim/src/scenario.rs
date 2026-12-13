@@ -56,7 +56,7 @@ pub struct Rig {
     pub last: TickOutput,
     /// 是否接着 ToF（关掉用来验证传感器掉线时的降级）
     pub tof_on: bool,
-    /// issue #8：共享遥控帧新鲜度跟踪器（与固件同一实现）。
+/// issue #8：共享遥控帧新鲜度跟踪器（与固件同一实现）。
     /// 仿真通过 `rc_frame(t_ms)` 把"一帧合法帧在 t 到达"喂进去，
     /// 不写 remote_valid —— 丢控行为保持原样。
     pub rc_freshness: RemoteFreshness,
@@ -64,6 +64,8 @@ pub struct Rig {
     pub rc_frame_period: Option<f32>,
     /// 下帧到达时刻（秒）
     rc_next_frame_t: f32,
+    /// 是否有水平定位源（#17：模拟 GPS/光流，回灌 plant 真值）
+    pub pos_on: bool,
 }
 
 impl Rig {
@@ -80,9 +82,10 @@ impl Rig {
             seen: Vec::new(),
             last: first,
             tof_on: true,
-            rc_freshness: RemoteFreshness::new(),
+rc_freshness: RemoteFreshness::new(),
             rc_frame_period: Some(0.02),
             rc_next_frame_t: 0.0,
+            pos_on: true,
         }
     }
 
@@ -106,6 +109,17 @@ impl Rig {
         }
         let sample = synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise);
         let tof_mm = if self.tof_on { self.plant.tof_mm(&mut self.noise) } else { None };
+        // #17：定位源回灌 plant 真值位置/速度（模拟 GPS/光流），可开关
+        let pos = if self.pos_on {
+            Some(pacer_core::position::PosVel {
+                x: self.plant.pos_x,
+                y: self.plant.pos_y,
+                vx: self.plant.vx,
+                vy: self.plant.vy,
+            })
+        } else {
+            None
+        };
         let out = self.ctrl.step(
             TickInput {
                 sample: Some(sample),
@@ -113,6 +127,7 @@ impl Rig {
                 remote_valid,
                 battery_raw: Some(volts_to_raw(battery_v)),
                 tof_mm,
+                pos,
             },
             DT,
         );
@@ -573,6 +588,61 @@ pub fn land_without_tof() -> Report {
     }
 }
 
+/// 水平位置控制 (#17)：锁定定点后加水平风推，飞机应被位置环
+/// 拉回并保持在目标附近（定点的抗扰能力）；随后给目标位移，
+/// 飞机应朝新目标飞。定位丢失则交回手动（位置环退出）。
+pub fn pos_hold_wind_reject() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    // 位置环输出目标角，姿态环必须切 Angle 模式（Rate/acro 下
+    // ControlLoop 自动视为飞手接管）
+    r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+    // 先稳定后锁定当前位置为定点目标
+    r.run(1.5, fly_pose(), true, bat_ok());
+    let lock_x = r.plant.pos_x;
+    let lock_y = r.plant.pos_y;
+    r.ctrl.engage_pos_hold(lock_x, lock_y);
+    // 位置环应接管姿态（杆量回中不产生姿态指令）；跑一拍让接管生效
+    r.run(0.1, fly_pose(), true, bat_ok());
+    let engaged = r.last.pos_hold_active;
+
+    // 阶跃风推 +x 方向（加速度计能看到），位置环应把飞机拉回来
+    r.plant.dist_ax = 1.5;
+    r.run(2.0, fly_pose(), true, bat_ok());
+    let blown = r.plant.pos_x - lock_x;
+    r.plant.dist_ax = 0.0;
+    // 风停后给 4s 收敛
+    r.run(4.0, fly_pose(), true, bat_ok());
+    let settled_err = ((r.plant.pos_x - lock_x).powi(2) + (r.plant.pos_y - lock_y).powi(2)).sqrt();
+
+    // 改目标：朝 +x 平移 2m，应飞过去
+    r.ctrl.engage_pos_hold(lock_x + 2.0, lock_y);
+    r.run(8.0, fly_pose(), true, bat_ok());
+    let moved_to_target =
+        ((r.plant.pos_x - (lock_x + 2.0)).powi(2) + (r.plant.pos_y - lock_y).powi(2)).sqrt();
+
+    // 定位丢失 → 位置环立即退出，姿态交回遥控
+    let was_active = r.last.pos_hold_active;
+    r.pos_on = false;
+    let out = r.tick(fly_pose(), true, bat_ok());
+    let fell_back = !out.pos_hold_active && was_active;
+
+    let ok = engaged
+        && blown > 0.3               // 风把飞机吹开了（扰动确实生效）
+        && settled_err < 0.6         // 风停后被拉回目标附近
+        && moved_to_target < 0.6     // 成功飞到新目标
+        && fell_back;                // 定位丢失自动交回手动
+    Report {
+        name: "pos_hold_wind",
+        ok,
+        detail: format!(
+            "锁定={}, 风推偏移 {:.2}m → 收敛后 {:.2}m, 迁移 2m 目标残差 {:.2}m, 定位丢失退出={}",
+            engaged, blown, settled_err, moved_to_target, fell_back
+        ),
+        frames: r.frames,
+    }
+}
+
 /// 降级降落中途 ToF 恢复：开环慢降途中估计器重新有效，
 /// 必须自动接回闭环（不许一条道开环降到底），且接回瞬间
 /// 油门/高度无跳变（不许凭空注入能量），最终落地 disarm。
@@ -679,6 +749,7 @@ pub fn all() -> Vec<fn() -> Report> {
         land_with_climb_speed,
         land_without_tof,
         land_tof_recover,
+pos_hold_wind_reject,
         remote_freshness,
     ]
 }

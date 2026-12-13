@@ -18,6 +18,11 @@ pub const ANGULAR_DAMPING: f32 = 3.0;
 pub const HOVER_THRUST: f32 = 0.5;
 /// 悬停时每 1.0 油门偏差对应的竖直加速度（m/s²）
 pub const THRUST_ACCEL: f32 = 2.0 * 9.81;
+/// 水平平移气动阻尼（1/s）：倾斜产生水平加速度，空气阻力使
+/// 水平稳态速度有限。四旋翼平移阻尼时间常数典型 1~2s 量级，
+/// 取 0.5/s → 时间常数 2s。【保真度说明】系数未经真机标定，
+/// 仅供仿真对照，勿据此调真机参数。
+pub const LINEAR_DAMPING: f32 = 0.5;
 /// 螺旋桨推力一阶滞后时间常数（s）：电调 + 电机转速建立的延迟
 pub const MOTOR_TAU: f32 = 0.04;
 /// 重力
@@ -45,6 +50,17 @@ pub struct Plant {
     pub dist_az: f32,
     /// 上一拍竖直方向线加速度（m/s²，向上为正），用来给加速度计回灌
     pub az_lin: f32,
+    /// 水平位置（m，世界系 NED 平面）与水平速度（m/s）——#17
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    /// 外部水平扰动力（m/s²，世界系）—— 风，靠加速度计能看见
+    pub dist_ax: f32,
+    pub dist_ay: f32,
+    /// 上一拍世界系水平线加速度（m/s²），给加速度计回灌
+    pub a_horiz_x: f32,
+    pub a_horiz_y: f32,
 }
 
 impl Plant {
@@ -101,6 +117,27 @@ impl Plant {
             }
             self.az_lin = 0.0;
         }
+
+        /* 水平动力学 (#17)：总推力沿机体"上"方向，倾斜时水平分量
+         * 驱动平移。投影形式与 synth_sample 的重力投影同构：
+         *   机体上方向的世界系水平分量 = (−sin p, sin r·cos p)
+         * 再按 yaw 旋转到世界 x/y。水平气动阻尼使稳态速度有限
+         * （稳态 ≈ G·tan(tilt) / LINEAR_DAMPING）。 */
+        use pacer_core::math_util::deg2rad;
+        let total_a = acc + G; // 机体上方向总推力加速度（悬停=1g）
+        let (r, p) = (deg2rad(self.roll), deg2rad(self.pitch));
+        let tilt_x = -p.sin();
+        let tilt_y = r.sin() * p.cos();
+        let (s_ps, c_ps) = (self.yaw.sin(), self.yaw.cos());
+        let ax_w = total_a * (tilt_x * c_ps - tilt_y * s_ps) + self.dist_ax;
+        let ay_w = total_a * (tilt_x * s_ps + tilt_y * c_ps) + self.dist_ay;
+        let damp = (1.0 - LINEAR_DAMPING * dt).max(0.0);
+        self.vx = (self.vx + ax_w * dt) * damp;
+        self.vy = (self.vy + ay_w * dt) * damp;
+        self.a_horiz_x = ax_w;
+        self.a_horiz_y = ay_w;
+        self.pos_x += self.vx * dt;
+        self.pos_y += self.vy * dt;
     }
 
     /// 模拟 ToF 测距：盲区 / 超量程返回 `None`，其余带 ±5mm 噪声
@@ -151,6 +188,13 @@ pub fn synth_sample(plant: &Plant, t_us: u64, noise: &mut Noise) -> pacer_core::
     accel.x += plant.az_lin * -p.sin();
     accel.y += plant.az_lin * r.sin() * p.cos();
     accel.z += plant.az_lin * r.cos() * p.cos();
+    // 水平线加速度也会被读到（#17）：世界系 → 逆 yaw 转回机体系，
+    // 与竖直分量回灌同一思路
+    let (c_s, s_s) = (plant.yaw.cos(), plant.yaw.sin());
+    let ah_x_b = plant.a_horiz_x * c_s + plant.a_horiz_y * s_s;
+    let ah_y_b = -plant.a_horiz_x * s_s + plant.a_horiz_y * c_s;
+    accel.x += ah_x_b;
+    accel.y += ah_y_b;
     let gyro = pacer_core::Vec3::new(
         plant.roll_rate + 0.1 * noise.next_f32(),
         plant.pitch_rate + 0.1 * noise.next_f32(),
