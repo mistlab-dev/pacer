@@ -345,6 +345,45 @@ pub fn nmea_checksum(body: &str) -> u8 {
     x
 }
 
+/* ---- #27：经纬度 → 相对家点的局部平面坐标（米） ----
+ * 返航需要把"当前位置"和"回家点"放进同一个局部平面（x=北向 m，
+ * y=东向 m，与 position.rs PosVel 的世界系约定一致）。用等距圆柱
+ * 近似（equirectangular）：小范围（室内外近场，几公里内）误差远小于
+ * GPS 本身的定位精度，无需引入完整椭球模型。纯软件，无硬件依赖。 */
+
+/// WGS84 平均地球半径（m）
+const EARTH_RADIUS_M: f64 = 6_371_000.0;
+
+/// 相对家点的局部平面位置（米）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalPos {
+    /// 北向偏移（m，家点以北为正）
+    pub x: f32,
+    /// 东向偏移（m，家点以东为正）
+    pub y: f32,
+}
+
+/// 把一个定位点换算成相对家点的局部平面坐标（米）。
+/// 定位无效或没有家点时返回 None——**无效 fix 不得产生可用位置**
+/// （#27）。调用方拿到 None 必须当作"没有可用位置"，不得拿去返航。
+pub fn local_pos_from_fix(
+    fix: &GpsFix,
+    home: &HomePoint,
+) -> Option<LocalPos> {
+    if !fix.valid {
+        return None;
+    }
+    let lat0 = home.lat_deg.to_radians();
+    let dlat = (fix.lat_deg - home.lat_deg).to_radians();
+    let dlon = (fix.lon_deg - home.lon_deg).to_radians();
+    let x = dlat * EARTH_RADIUS_M;
+    let y = dlon * lat0.cos() * EARTH_RADIUS_M;
+    Some(LocalPos {
+        x: x as f32,
+        y: y as f32,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,5 +650,44 @@ mod tests {
         );
         assert!(!g.fix().valid);
         assert!(g.home().is_none());
+    }
+
+    /* ---- #27：经纬度 → 相对家点的局部平面坐标 ---- */
+
+    /// 家点：慕尼黑附近（与 NMEA 测试样本同点）
+    fn local_home() -> (GpsFix, HomePoint) {
+        let fix = GpsFix { lat_deg: 48.11730, lon_deg: 11.516667, valid: true };
+        let home = HomePoint { lat_deg: fix.lat_deg, lon_deg: fix.lon_deg };
+        (fix, home)
+    }
+
+    #[test]
+    fn local_pos_invalid_fix_rejected() {
+        let (mut fix, home) = local_home();
+        fix.valid = false;
+        assert!(local_pos_from_fix(&fix, &home).is_none());
+    }
+
+    #[test]
+    fn local_pos_at_home_is_zero() {
+        let (fix, home) = local_home();
+        let p = local_pos_from_fix(&fix, &home).unwrap();
+        assert!(p.x.abs() < 1e-4);
+        assert!(p.y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn local_pos_known_offsets() {
+        let (fix, home) = local_home();
+        // 往北 0.01° ≈ 1.11km，往东 0.01°（经度按 cos(lat) 收缩）
+        let north = GpsFix { lat_deg: fix.lat_deg + 0.01, lon_deg: fix.lon_deg, valid: true };
+        let east = GpsFix { lat_deg: fix.lat_deg, lon_deg: fix.lon_deg + 0.01, valid: true };
+        let pn = local_pos_from_fix(&north, &home).unwrap();
+        let pe = local_pos_from_fix(&east, &home).unwrap();
+        assert!((pn.x - 1113.2).abs() < 20.0, "北向 {}", pn.x);
+        assert!(pn.y.abs() < 1e-3);
+        let expect_y = (0.01f64.to_radians() * 6_371_000.0 * 48.117_f64.to_radians().cos()) as f32;
+        assert!((pe.y - expect_y).abs() < 20.0, "东向 {}", pe.y);
+        assert!(pe.x.abs() < 1e-3);
     }
 }

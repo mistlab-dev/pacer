@@ -1,10 +1,10 @@
 //! 控制闭环 — 400Hz 单拍逻辑
 //!
 //! 固件与宿主机仿真共用这一份实现：`ControlLoop::step()` 吃进一帧 IMU / 遥控 / 电池，
-//! 吐出四路电机归一化推力与飞行状态。固件只负责采样与写 PWM，不再自己拼装控制链。
+//! 吐出电机归一化推力（#35：通道数由分配层决定，四旋翼 4 路）与飞行状态。固件只负责采样与写 PWM，不再自己拼装控制链。
 //!
 //! 单拍顺序与硬件时序一致：
-//!   IMU → 姿态滤波 → 电池判压 → 摇杆计时 → 状态机 → 安全链 → 姿态控制 → 混控
+//!   IMU → 姿态滤波 → 电池判压 → 摇杆计时 → 状态机 → 安全链 → 姿态控制 → 分配层
 
 use crate::attitude::AttitudeCtrl;
 use crate::battery::{voltage_to_status, BatteryFilter, BatteryStatus};
@@ -14,6 +14,7 @@ use crate::flight::{FlightEvent, FlightManager, FlightState, RemoteCmd, SafetyEv
 use crate::altitude::{AltitudeEstimator, AltitudeHold, LAND_TOUCHDOWN_M};
 use crate::imu_types::{Attitude, ImuSample};
 use crate::position::{PosHoldCtrl, PosVel};
+use crate::mixer::{Mixer, MOTOR_CH_MAX};
 use crate::quad_mixer::QuadMixer;
 
 /// 连续丢帧超过该数量即判定 IMU 失效（禁止解锁）
@@ -30,22 +31,30 @@ pub struct TickInput {
     pub remote_valid: bool,
     /// 本拍是否带电池 ADC 采样（固件按 10Hz 给出）
     pub battery_raw: Option<u16>,
-    /// 本拍 ToF 测距（mm），None 表示没装或没读到
+    /// 本拍 ToF 测距（mm）。
+    /// None 的语义（#37）：固件当前恒传 None = **没有接入传感器**；
+    /// 接入后 None 应只表示"这拍没有新读数"。数据不健康时上层传
+    /// None 并自行计数，等效于无新数据（降级路径同一处置）。
     pub tof_mm: Option<u16>,
-    /// 本拍水平位置/速度反馈（GPS/光流），None 表示没有定位源
+    /// 本拍水平位置/速度反馈（GPS/光流）。None = 没有定位源或本拍
+    /// 无新定位（#37；无有效定位时不产生可用位置，行为同现在）。
     pub pos: Option<PosVel>,
 }
 
 /// 单拍输出
 #[derive(Debug, Clone, Copy)]
 pub struct TickOutput {
-    /// 四路电机归一化推力 0.0~1.0，顺序 FL / FR / RL / RR
-    pub motors: [f32; 4],
+    /// 电机归一化推力 0.0~1.0。#35：通道数不再写死为 4，数组按
+    /// 上限 6 定长，实际有效通道数见 num_motors（当前四旋翼 = 4，
+    /// 5/6 号通道恒为 0）。
+    pub motors: [f32; MOTOR_CH_MAX],
+    /// 实际有效电机通道数（来自分配层）
+    pub num_motors: usize,
     pub state: FlightState,
     pub attitude: Attitude,
     /// 本拍产生的状态机事件（解锁/起飞/降落/上锁）
     pub flight_ev: Option<FlightEvent>,
-    /// 本拍触发的安全事件（倾斜/低压/丢信号）
+    /// 本拍触发的安全事件（倾斜/低压/失联观测）
     pub safety_ev: Option<SafetyEvent>,
     pub battery_status: BatteryStatus,
     pub battery_voltage: f32,
@@ -58,11 +67,14 @@ pub struct TickOutput {
 }
 
 /// 飞控闭环状态
-#[derive(Debug, Clone)]
+/// 飞控闭环状态（#35：持有 Box<dyn Mixer>，不再派生 Clone——
+/// trait 对象不可克隆；需要新闭环时用 ControlLoop::new() 重建）
 pub struct ControlLoop {
     pub filter: Filter,
     pub att_ctrl: AttitudeCtrl,
-    pub mixer: QuadMixer,
+    /// #35：分配层按机型无关的 Mixer trait 持有，控制律不依赖四旋翼
+    /// 类型。默认 X 型四旋翼实现（行为与之前一致）。
+    pub mixer: Box<dyn Mixer>,
     pub flight: FlightManager,
     pub battery_filter: BatteryFilter,
     pub battery_v: f32,
@@ -103,7 +115,7 @@ impl ControlLoop {
         ControlLoop {
             filter: Filter::new(FilterConfig::default()),
             att_ctrl: AttitudeCtrl::new(),
-            mixer: QuadMixer::default(),
+            mixer: Box::new(QuadMixer::default()),
             flight: FlightManager::new(),
             battery_filter: BatteryFilter::new(),
             battery_v: 0.0,
@@ -216,8 +228,10 @@ impl ControlLoop {
             self.emg_us = 0;
         }
 
-        /* 5. 姿态控制 + 混控 → 电机推力 */
-        let mut motors = [0.0f32; 4];
+        /* 5. 姿态控制 + 分配 → 电机推力（#35：控制输出机体指令，
+         * 分配层负责电机化） */
+        let mut motors = [0.0f32; MOTOR_CH_MAX];
+        let mut num_motors = self.mixer.num_channels();
         let mut alt_hold_active = false;
         let mut pos_hold_active = false;
         // 定高开着但 ToF 失效 → 立刻交回手动，不允许拿旧高度硬撑
@@ -264,7 +278,7 @@ impl ControlLoop {
                     self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
                 }
                 let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
                 motors = m.motor;
             }
             FlightState::Landing => {
@@ -297,7 +311,7 @@ impl ControlLoop {
                         } else {
                             self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                             let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                            let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                            let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
                             motors = m.motor;
                         }
                     }
@@ -310,7 +324,7 @@ impl ControlLoop {
                     let thr = self.flight.landing_step(dt);
                     self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                     let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                    let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                    let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
                     motors = m.motor;
                 }
             }
@@ -319,13 +333,19 @@ impl ControlLoop {
                 self.att_ctrl.set_enabled(true);
             }
             FlightState::Disarmed | FlightState::Emergency => {
-                self.mixer.disarm();
+                /* #38：故障动作由机型策略决定。当前四旋翼 = 全停桨
+                 * （StopAllMotors），行为不变；六旋翼等机型可给出
+                 * 不同动作，控制层不再假定全停是唯一结果。 */
+                match self.mixer.fault_action() {
+                    crate::mixer::FaultAction::StopAllMotors => self.mixer.disarm(),
+                }
                 self.att_ctrl.set_enabled(false);
             }
         }
 
         TickOutput {
             motors,
+            num_motors,
             state: self.flight.state,
             attitude: att,
             flight_ev,
@@ -555,7 +575,7 @@ mod tests {
         );
         assert_eq!(out.state, FlightState::Flying);
         assert_eq!(out.flight_ev, Some(FlightEvent::Takeoff));
-        let thrust = out.motors.iter().sum::<f32>() / 4.0;
+        let thrust = out.motors[..out.num_motors.min(4)].iter().sum::<f32>() / 4.0;
         assert!((thrust - 0.6).abs() < 0.05, "起飞油门 {}", thrust);
 
         // 油门收回空闲位 → 自动降落
@@ -627,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn signal_loss_forces_landing() {
+    fn remote_loss_does_not_land_and_reports_hold() {
         let mut c = ControlLoop::new();
         fly(&mut c);
         let out = c.step(
@@ -641,8 +661,23 @@ mod tests {
             },
             DT,
         );
-        assert_eq!(out.state, FlightState::Landing);
-        assert_eq!(out.safety_ev, Some(SafetyEvent::SignalLostLand));
+        // #7：失联不得立刻降落
+        assert_eq!(out.state, FlightState::Flying);
+        assert_eq!(out.safety_ev, Some(SafetyEvent::RemoteLostHold));
+        // 失联持续：只报一次（断开沿）
+        let out2 = c.step(
+            TickInput {
+                sample: Some(level_sample()),
+                rc: fly_pose(),
+                remote_valid: false,
+                battery_raw: Some(bat_ok()),
+                tof_mm: None,
+                pos: None,
+            },
+            DT,
+        );
+        assert_eq!(out2.state, FlightState::Flying);
+        assert_eq!(out2.safety_ev, None);
     }
 
     #[test]

@@ -30,8 +30,9 @@ pub struct RemoteStats {
     pub connected: bool,
     pub last_rx_ms: u32,
     /// 遥控帧新鲜度（issue #8）：最后一帧合法帧距今是否在新鲜窗口内。
-    /// 仅用于观测帧是否停止，不接入 remote_valid / remote_connected，
-    /// 不改变任何丢控行为（issue #7 的立即降落逻辑不受影响）。
+    /// 遥控帧新鲜度（issue #8/#23）：最后一帧合法帧距今是否在新鲜窗口内。
+    /// #23 起该判定在控制闭环处决定 remote_valid（仿真/固件同源）；
+    /// #7 后失联不降落（进入等待阶段），不再有"立即降落"被此字段触发。
     pub fresh: bool,
 }
 
@@ -227,8 +228,8 @@ pub const CFG_REMOTE_FRESHNESS_WINDOW_MS: u32 = 500;
 /// 本结构不依赖任何硬件定时器。
 /// 只记录"最后一帧合法帧"（帧头 + XOR 校验通过）的时间；
 /// 丢帧 / 坏校验帧不得刷新时间。
-/// 结果只作观测暴露，不接入 remote_valid / remote_connected
-/// （否则会新触发 issue #7 的立即降落）。
+/// 结果经 fresh()/fresh_at() 暴露；#23 起由调用方接入 remote_valid
+/// 判定（仿真/固件同一套）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RemoteFreshness {
     /// 最后一帧合法帧的时刻（单位由调用方约定，推荐毫秒）

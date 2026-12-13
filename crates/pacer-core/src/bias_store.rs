@@ -86,8 +86,9 @@ impl BiasRecord {
 }
 
 /// CRC-32（IEEE 802.3，多项式 0xEDB88320，逐位实现，无查表）
-/// params 记录的 CRC 也复用本实现，保证两种持久化记录的校验口径一致。
-pub(crate) fn crc32(data: &[u8]) -> u32 {
+/// params / reset-reason 记录的 CRC 也复用本实现，保证各种持久化
+/// 记录的校验口径一致。
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in data {
         crc ^= b as u32;

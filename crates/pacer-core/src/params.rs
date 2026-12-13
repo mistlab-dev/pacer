@@ -206,6 +206,36 @@ impl Params {
         }
     }
 
+    /// #25：(轴, 是否速率环, kp/ki/kd) → 参数表索引。
+    /// yaw 没有角度环 → None。
+    pub fn gain_index(
+        axis: crate::cli::Axis,
+        rate_mode: bool,
+        param: crate::cli::PidParam,
+    ) -> Option<usize> {
+        GAIN_MAP
+            .iter()
+            .find(|(_, a, rm, p)| *a == axis && *rm == rate_mode && *p == param)
+            .map(|(idx, _, _, _)| *idx)
+    }
+
+    /// #25：从当前控制器增益读回一份 Params（其余项取默认值），
+    /// 使 `set pid` 走参数表时不会把别的轴意外改回默认。
+    pub fn from_attitude(ac: &crate::attitude::AttitudeCtrl) -> Self {
+        let mut p = Self::defaults();
+        for (idx, axis, rate_mode, param) in GAIN_MAP {
+            if let Some((kp, ki, kd)) = ac.rate_gains(axis, rate_mode) {
+                let v = match param {
+                    crate::cli::PidParam::Kp => kp,
+                    crate::cli::PidParam::Ki => ki,
+                    crate::cli::PidParam::Kd => kd,
+                };
+                let _ = p.set(idx, v); // 控制器现值必然在区间内
+            }
+        }
+        p
+    }
+
     /// 序列化：magic(4) + version(1) + count(1) + reserved(2) + 24×f32(96) + crc32(4)
     /// 全部小端。CRC 覆盖前 104 字节（CRC 自身除外）。
     pub fn encode(&self) -> [u8; PARAM_RECORD_SIZE] {

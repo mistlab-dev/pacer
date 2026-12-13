@@ -39,7 +39,7 @@ fn low_battery_lands_automatically() {
 }
 
 #[test]
-fn remote_loss_lands_automatically() {
+fn remote_loss_does_not_land() {
     let r = signal_lost();
     assert!(r.ok, "{}", r.detail);
 }

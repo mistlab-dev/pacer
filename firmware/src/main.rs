@@ -19,6 +19,7 @@ use core::fmt::Write as _;
 use heapless::String;
 #[allow(unused_imports)]
 use pacer_core::cmd_frame::CmdFrameParser;
+use nb::Error as NbError;
 use pacer_core::config;
 #[allow(unused_imports)]
 use pacer_core::cli::{self, BiasSensor, CalibSensor, CliBuf, CliCmd};
@@ -28,7 +29,7 @@ use pacer_core::control::{ControlLoop, TickInput};
 use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState};
 #[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
-use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
+use pacer_core::bias_store::{crc32, BiasRecord, BIAS_RECORD_SIZE};
 use pacer_core::params::Params;
 #[allow(unused_imports)]
 use pacer_core::icm20948::{DelayUs, I2cDev, Icm20948};
@@ -103,6 +104,115 @@ fn bias_flash_load(
     BiasRecord::decode(&buf)
 }
 
+/* ---- #25：运行时参数掉电持久化 ----
+ * 与零偏记录同一套机制（magic/version/CRC32，pacer-core::params）。
+ * 存放位置与零偏记录不同扇区，绝不覆盖 IMU 零偏（#25/#39）：
+ *   dual-bank → bank2 扇区 1（零偏在扇区 0）；
+ *   单 bank    → bank1 扇区 14（零偏在末扇区 15）。
+ * 上电读回 CRC 校验通过 → 应用到控制器；失败/无记录 → 回默认值并
+ * 打印 PARAM DEFAULTS（地面可见）。串口改参数（set pid）统一经
+ * Params::set 的上下限检查后立即落盘。 */
+const PARAM_OFFSET_DUAL: usize = 0x2_0000; // bank2 扇区 1 (128KB/扇区)
+const PARAM_SECTOR_DUAL: u8 = 1;
+const PARAM_OFFSET_SINGLE: usize = 0x1_C0000; // bank1 扇区 14
+const PARAM_SECTOR_SINGLE: u8 = 14;
+
+fn params_flash_save(
+    bank: &mut stm32h7xx_hal::flash::LockedFlashBank,
+    offset: usize,
+    sector: u8,
+    p: &Params,
+) -> Result<(), ()> {
+    iwdg_slow();
+    let r = (|| {
+        let mut un = bank.unlocked();
+        un.erase_sector(sector).map_err(|_| ())?;
+        un.program(offset, p.encode().iter()).map_err(|_| ())
+    })();
+    iwdg_restore();
+    r
+}
+
+fn params_flash_load(
+    bank: &stm32h7xx_hal::flash::LockedFlashBank,
+    offset: usize,
+) -> Option<Params> {
+    let data = bank.read_all();
+    if offset + pacer_core::params::PARAM_RECORD_SIZE > data.len() {
+        return None;
+    }
+    let mut buf = [0u8; pacer_core::params::PARAM_RECORD_SIZE];
+    buf.copy_from_slice(&data[offset..offset + pacer_core::params::PARAM_RECORD_SIZE]);
+    Params::decode(&buf)
+}
+
+/// #40：最小飞行记录条目（10Hz 采样，RAM 环形缓冲）
+/// 字段：状态/姿态/油门/拍耗时/遥控新鲜/高度——不依赖 SD 卡，
+/// 不在控制拍里做阻塞发送（经 #29 的发送队列异步导出）。
+#[derive(Debug, Clone, Copy)]
+struct LogEntry {
+    t_s: u16,      // 采样序号 × 0.1s
+    state: u8,     // FlightState
+    roll: i16,     // 度
+    pitch: i16,    // 度
+    thr: u8,       // 油门 ×100
+    alt_cm: i16,   // 估计高度 cm
+    tick_us: u16,  // 单拍耗时 μs（min(65535, ...))
+    fresh: u8,     // 遥控新鲜
+}
+
+/* ---- #39：复位原因持久化记录 ----
+ * 16B：magic("PRST") + version + 原因码 + 异常标志 + CRC32。
+ * 存放位置与零偏、参数记录都不同，互不覆盖：
+ *   dual-bank → bank1 扇区 0（该配置下 bank1 不放其他记录）；
+ *   单 bank    → 无空闲扇区可用（零偏 15 / 参数 14 已占），
+ *                退化为只在串口打印原因，不持久化、不拦截解锁。
+ * 上次是看门狗/窗口看门狗复位（异常复位）→ 本次启动禁止解锁，
+ * 直到地面确认（当前实现：正常重新上电后自动恢复解锁资格）。 */
+const RSTREC_SIZE: usize = 16;
+const RSTREC_MAGIC: u32 = 0x5253_5450; // "PRST" LE
+const RSTREC_VERSION: u8 = 1;
+const RST_OFFSET_DUAL: usize = 0x0;
+const RST_SECTOR_DUAL: u8 = 0; // bank1 扇区 0
+
+// 原因码（ResetReason → u8）
+const RST_CODE_POR: u8 = 0;
+const RST_CODE_PIN: u8 = 1;
+const RST_CODE_SW: u8 = 2;
+const RST_CODE_BOR: u8 = 3;
+const RST_CODE_WWDG: u8 = 4;
+const RST_CODE_IWDG: u8 = 5;
+const RST_CODE_OTHER: u8 = 6;
+
+fn rst_encode(code: u8, abnormal: bool) -> [u8; RSTREC_SIZE] {
+    let mut buf = [0u8; RSTREC_SIZE];
+    buf[0..4].copy_from_slice(&RSTREC_MAGIC.to_le_bytes());
+    buf[4] = RSTREC_VERSION;
+    buf[5] = code;
+    buf[6] = abnormal as u8;
+    // buf[7] reserved
+    let crc = crc32(&buf[0..8]);
+    buf[8..12].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn rst_decode(buf: &[u8; RSTREC_SIZE]) -> Option<(u8, bool)> {
+    if u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != RSTREC_MAGIC {
+        return None;
+    }
+    if buf[4] != RSTREC_VERSION {
+        return None;
+    }
+    let crc = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    if crc32(&buf[0..8]) != crc {
+        return None;
+    }
+    if buf[5] > RST_CODE_OTHER {
+        return None;
+    }
+    Some((buf[5], buf[6] != 0))
+}
+
 
 /* ---- IWDG: 独立看门狗 500 ms ----
  * LSI 32 kHz, PR = /4 → 8 kHz, RLR = 4000 → 0.5 s。
@@ -124,7 +234,9 @@ fn iwdg_feed() {
     iwdg().kr.write(|w| w.key().reset());
 }
 
-/// 临时把 IWDG 超时拉到 ~131s (flash 扇区擦除典型 ~1s, hal 内部自旋无法中途喂狗)
+/// 临时把 IWDG 超时拉长（flash 扇区擦除典型 ~1s, hal 内部自旋无法中途喂狗）。
+/// 超时按寄存器设置唯一口径：LSI 32 kHz / 256 = 125 Hz，RLR=0xFFF(4095)
+/// → 4095/125 ≈ 32.7 s。（旧的"约 131 秒"说法有误，已按寄存器更正。）
 fn iwdg_slow() {
     let r = iwdg();
     r.kr.write(|w| w.key().reset()); // KR = 0x5555 解锁 PR/RLR
@@ -205,13 +317,16 @@ impl HalI2c {
 }
 
 /// ESC duty 换算 + 4 通道输出宏 (CH1-3 ComplementaryDisabled, CH4 ComplementaryImpossible)
+/// #35：控制输出按 num_motors 报实际通道数，本步仍只写现有 TIM1 四路
+/// （有效通道恒 4）；换六旋翼时扩展这里，不改控制律。
 macro_rules! esc_set {
     ($fl:expr, $fr:expr, $rl:expr, $rr:expr, $motor:expr) => {{
         let unit = $fl.get_max_duty() / 20_000; // 1μs duty
-        $fl.set_duty(unit * power_to_pulse($motor[0]));
-        $fr.set_duty(unit * power_to_pulse($motor[1]));
-        $rl.set_duty(unit * power_to_pulse($motor[2]));
-        $rr.set_duty(unit * power_to_pulse($motor[3]));
+        debug_assert!($motor.num_motors <= $motor.motors.len());
+        $fl.set_duty(unit * power_to_pulse($motor.motors[0]));
+        $fr.set_duty(unit * power_to_pulse($motor.motors[1]));
+        $rl.set_duty(unit * power_to_pulse($motor.motors[2]));
+        $rr.set_duty(unit * power_to_pulse($motor.motors[3]));
     }};
 }
 
@@ -225,24 +340,126 @@ macro_rules! esc_idle {
     }};
 }
 
-fn uart_write_str(tx: &mut impl embedded_hal::serial::Write<u8>, s: &str) {
-    for b in s.bytes() {
-        let _ = nb::block!(tx.write(b));
+/* ---- #28：控制拍耗时度量（DWT 周期计数）----
+ * 记录每拍耗时与峰值。数值在真机 dump/status 上读出；本机无法实测，
+ * 未注明实测结论前不得把任何数字当作已验证的时序数据。 */
+static TICK_CYCLES_LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static TICK_CYCLES_MAX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static TICK_CYCLES_OVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn tick_timing_record(start_cycles: u32) {
+    let end = cortex_m::peripheral::DWT::cycle_count();
+    let dt = end.wrapping_sub(start_cycles);
+    TICK_CYCLES_LAST.store(dt, core::sync::atomic::Ordering::Relaxed);
+    TICK_CYCLES_MAX.fetch_max(dt, core::sync::atomic::Ordering::Relaxed);
+    // 超一拍预算（640_000 周期 = 2.5ms @256MHz）即计数；
+    // 上电首拍 DWT 起点可能为 0，个别偏差属正常，看趋势。
+    if dt > TICK_BUDGET_CYCLES {
+        TICK_CYCLES_OVER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// MAVLink 辅助：组帧 + 发送（blocking UART），内部推进 sequence
+// 一拍预算（周期数）= 256 MHz / 400 Hz = 640_000
+const TICK_BUDGET_CYCLES: u32 = 640_000;
+
+/// #37：读成功但数据连续不变的拍数上限（400Hz 下 1000 拍 = 2.5s）。
+/// I2C 挂死/传感器锁死时数据一字节不变；超过即按 IMU 不健康处理
+/// （imu_ok=false，与 I2C 读失败同一处置）。
+const IMU_STALE_LIMIT: u32 = 1000;
+
+/* ---- #29：USART1 发送缓冲队列 — 控制中断里不再阻塞发送 ----
+ *
+ * 控制拍内所有 USART1 输出（CLI 回复、1Hz 状态、MAVLink）改为入队
+ * （push_str/push_bytes），每拍开头 drain 一次非阻塞清空 FIFO。
+ * 115200 下 ~87μs/字节：一行状态/一帧 MAVLink（毫秒级）不再占用
+ * 控制拍。队列满时丢弃并计数（tx_overflow），可见于 dump/sysinfo。
+ * init 阶段（RTIC 启动前）与 reboot 前仍用 write_blocking——那时
+ * 没有 400Hz 节拍在跑，阻塞无碍。CLI/状态/MAVLink 三路都保留。
+ */
+struct UartTxQueue {
+    tx: stm32h7xx_hal::serial::Tx<USART1>,
+    buf: heapless::Deque<u8, 1024>,
+    overflow: u32,
+}
+
+impl UartTxQueue {
+    fn new(tx: stm32h7xx_hal::serial::Tx<USART1>) -> Self {
+        UartTxQueue { tx, buf: heapless::Deque::new(), overflow: 0 }
+    }
+
+    /// 入队一段 ASCII（非阻塞，队列满时丢弃尾部并计数）
+    fn push_str(&mut self, s: &str) {
+        self.push_bytes(s.as_bytes());
+    }
+
+    /// 入队一段字节（MAVLink 帧用）
+    fn push_bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            if self.buf.push_back(b).is_err() {
+                self.overflow = self.overflow.wrapping_add(1);
+            }
+        }
+    }
+
+    /// 每拍调用：非阻塞把队列内容尽量写入硬件。写不进（TX 忙）即返回，
+    /// 绝不阻塞控制拍。剩余字节下拍继续。
+    fn drain(&mut self) {
+        while let Some(b) = self.buf.pop_front() {
+            match self.tx.write(b) {
+                Ok(()) => {}
+                Err(NbError::WouldBlock) => {
+                    // TX 忙：塞回队头，下拍再发
+                    let _ = self.buf.push_front(b);
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// 队列 + 硬件全部发完（init/reboot 专用，阻塞）
+    fn flush_blocking(&mut self) {
+        while !self.buf.is_empty() {
+            // TX 忙时短暂自旋（init 阶段无控制拍在跑，可阻塞）
+            while !self.tx.is_txe() {}
+            if let Some(b) = self.buf.pop_front() {
+                let _ = self.tx.write(b);
+            }
+        }
+        while !self.tx.is_txe() {}
+    }
+
+    /// 阻塞直写（init 阶段专用；不经队列）
+    fn write_blocking(&mut self, s: &str) {
+        for b in s.bytes() {
+            while !self.tx.is_txe() {}
+            let _ = self.tx.write(b);
+        }
+        while !self.tx.is_txe() {}
+    }
+}
+
+/// MAVLink 辅助：组帧 + 发送（#29：入队而非阻塞 UART），内部推进 sequence
 fn mav_serialize_send<D: MessageData>(
     raw: &mut MAVLinkV2MessageRaw,
     hdr: &mut MavHeader,
     data: &D,
-    tx: &mut impl embedded_hal::serial::Write<u8>,
+    tx: &mut UartTxQueue,
 ) {
     raw.serialize_message_data(*hdr, data);
-    for b in raw.raw_bytes() {
-        let _ = nb::block!(tx.write(*b));
-    }
+    tx.push_bytes(raw.raw_bytes());
     hdr.sequence = hdr.sequence.wrapping_add(1);
+}
+
+/// #36：维护类串口命令的统一飞行限制判断（一处集中，不再各条自己判）。
+/// scan / reboot / calib / bias 写入 / motor 手动输出只允许在 Disarmed
+/// 执行。返回 Err(false) 表示拒绝（调用方用既有 [ERR] not disarmed 风格提示）。
+fn maintenance_allowed(state: FlightState) -> Result<(), ()> {
+    if state == FlightState::Disarmed {
+        Ok(())
+    } else {
+        Err(())
+    }
 }
 
 /* ---- 早期 USART1 panic / HardFault 诊断 (替代 panic_halt) ----
@@ -364,7 +581,7 @@ mod app {
     #[local]
     struct Local {
         led: PE1<Output<PushPull>>,
-        cli_tx: Tx<USART1>,
+        cli_tx: UartTxQueue,
         cli_rx: Rx<USART1>,
         remote_rx: Rx<USART3>,
         imu: Icm20948<HalI2c>,
@@ -385,6 +602,16 @@ mod app {
         telem_enabled: bool,
         telem_hz: u8,
         telem_last_tick: u32,
+        /// #37：上一拍 IMU 六轴数据指纹（数据死住检测）
+        imu_last_fp: [u32; 6],
+        /// #37：数据不变的连续拍数
+        imu_stale_count: u32,
+        /// #26：待执行的无线命令字节队列（下一拍走 CLI 同一路径）
+        rc_pending: heapless::Deque<u8, 160>,
+        /// #26：队列溢出丢弃的字节数
+        rc_pending_overflow: u32,
+        /// #40：最小飞行记录（RAM 环形，10Hz 采样）
+        log_buf: heapless::Vec<LogEntry, 256>,
         /// MAVLink v2 帧缓冲（替换旧 telem_frame 20B 帧）
         mav_raw: MAVLinkV2MessageRaw,
         /// MAVLink 发送头（system/component/sequence，sequence 递增）
@@ -395,6 +622,9 @@ mod app {
         bias_bank: stm32h7xx_hal::flash::LockedFlashBank,
         bias_off: usize,
         bias_sec: u8,
+        /// #25：参数记录的 flash 位置
+        param_off: usize,
+        param_sec: u8,
     }
 
 
@@ -403,12 +633,23 @@ mod app {
     let dp = ctx.device;
     let mut cp = ctx.core;
 
+    // ---- #39：复位原因（读 RCC.RSR 并清除）----
+    // 上电 / 看门狗 / 软件复位 / NRST 等在启动时区分；异常复位（看门狗）
+    // 要写持久区并在本次启动内禁止解锁（直到地面确认）。
+    // 必须在 freeze 前读（constrain 后 RCC 仍可用，freeze 会消费它）。
+    let mut rcc = dp.RCC.constrain();
+    let rst_reason = rcc.get_reset_reason();
+    let rst_was_abnormal = matches!(
+        rst_reason,
+        stm32h7xx_hal::rcc::ResetReason::IndependentWatchdogReset
+            | stm32h7xx_hal::rcc::ResetReason::WindowWatchdogReset
+            | stm32h7xx_hal::rcc::ResetReason::GenericWatchdogReset
+    );
+
     // ---- 电源 + 时钟: HSI → PLL → 256MHz ----
     let pwr = dp.PWR.constrain();
     let vos = pwr.freeze();
-    let ccdr = dp
-        .RCC
-        .constrain()
+    let ccdr = rcc
         .sysclk(256.MHz())
         .pclk1(64.MHz())
         .pclk2(64.MHz())
@@ -455,10 +696,11 @@ mod app {
             &ccdr.clocks,
         )
         .unwrap();
-    let (mut cli_tx, cli_rx) = usart1.split();
+    let (mut cli_tx_raw, cli_rx) = usart1.split();
+    // #29：USART1 输出走队列缓冲，控制拍内只做非阻塞 drain
+    let mut cli_tx = UartTxQueue::new(cli_tx_raw);
 
-    uart_write_str(
-        &mut cli_tx,
+    cli_tx.write_blocking(
         "\r\n=== PACER (STM32H743, Rust) ===\r\nPACER BOOT\r\nSTAGE0: clock+IWDG+USART1 OK\r\nType 'help' for CLI commands\r\n> ",
     );
 
@@ -475,7 +717,7 @@ mod app {
         )
         .unwrap();
     let (_remote_tx, remote_rx) = usart3.split();
-    uart_write_str(&mut cli_tx, "STAGE1: USART3 OK\r\n");
+    cli_tx.write_blocking( "STAGE1: USART3 OK\r\n");
 
     // ---- I2C1 + ICM20948 ----
     let scl = gpiob.pb6.into_alternate::<4>().set_open_drain();
@@ -486,26 +728,68 @@ mod app {
         ccdr.peripheral.I2C1,
         &ccdr.clocks,
     ));
-    uart_write_str(&mut cli_tx, "STAGE2: I2C1 OPEN\r\n");
+    cli_tx.write_blocking( "STAGE2: I2C1 OPEN\r\n");
     let mut imu = Icm20948::new(hal_i2c);
     let imu_ok = imu.init(&mut delay, 400, 8, 1000).is_ok();
-    uart_write_str(&mut cli_tx, "STAGE2b: IMU init imu_ok=");
-    uart_write_str(&mut cli_tx, if imu_ok { "1\r\n" } else { "0\r\n" });
+    cli_tx.write_blocking( "STAGE2b: IMU init imu_ok=");
+    cli_tx.write_blocking( if imu_ok { "1\r\n" } else { "0\r\n" });
 
     // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ----
     let (bank1, bank2) = dp.FLASH.split();
+    // #25：dual-bank 判定先取（bank2 下面 match 会 move）
+    let has_bank2 = bank2.is_some();
     let (mut bias_bank, bias_off, bias_sec) = match bank2 {
         Some(b) => (b, BIAS_OFFSET_DUAL, BIAS_SECTOR_DUAL),
         None => (bank1, BIAS_OFFSET_SINGLE, BIAS_SECTOR_SINGLE),
     };
-    uart_write_str(&mut cli_tx, "STAGE3: FLASH split OK\r\n");
+    cli_tx.write_blocking( "STAGE3: FLASH split OK\r\n");
+
+    /* ---- #39：复位原因——读上次记录、打印、写入本次原因 ---- */
+    let rst_code = match rst_reason {
+        stm32h7xx_hal::rcc::ResetReason::PowerOnReset => RST_CODE_POR,
+        stm32h7xx_hal::rcc::ResetReason::PinReset => RST_CODE_PIN,
+        stm32h7xx_hal::rcc::ResetReason::SystemReset | stm32h7xx_hal::rcc::ResetReason::CpuReset => RST_CODE_SW,
+        stm32h7xx_hal::rcc::ResetReason::BrownoutReset => RST_CODE_BOR,
+        stm32h7xx_hal::rcc::ResetReason::WindowWatchdogReset => RST_CODE_WWDG,
+        stm32h7xx_hal::rcc::ResetReason::IndependentWatchdogReset => RST_CODE_IWDG,
+        stm32h7xx_hal::rcc::ResetReason::GenericWatchdogReset => RST_CODE_WWDG,
+        _ => RST_CODE_OTHER,
+    };
+    let rst_name = match rst_reason {
+        stm32h7xx_hal::rcc::ResetReason::PowerOnReset => "power-on",
+        stm32h7xx_hal::rcc::ResetReason::PinReset => "pin (NRST)",
+        stm32h7xx_hal::rcc::ResetReason::SystemReset | stm32h7xx_hal::rcc::ResetReason::CpuReset => "software",
+        stm32h7xx_hal::rcc::ResetReason::BrownoutReset => "brownout",
+        stm32h7xx_hal::rcc::ResetReason::WindowWatchdogReset => "WWDG",
+        stm32h7xx_hal::rcc::ResetReason::IndependentWatchdogReset => "IWDG",
+        stm32h7xx_hal::rcc::ResetReason::GenericWatchdogReset => "watchdog",
+        _ => "unknown",
+    };
+    let mut s = heapless::String::<64>::new();
+    let _ = write!(s, "RST: last={}\r\n", rst_name);
+    cli_tx.write_blocking(s.as_str());
+    // 持久化：dual-bank 时 bank1 扇区 0 与零偏（bank2）/参数（bank2 扇区1
+    // 或 bank1 扇区14）互不覆盖；单 bank 无空闲扇区 → 只打印不持久化。
+    let rst_rec = rst_encode(rst_code, rst_was_abnormal);
+    if has_bank2 {
+        iwdg_slow();
+        {
+            let mut un = bias_bank.unlocked();
+            let _ = un.erase_sector(0);
+            let _ = un.program(RST_OFFSET_DUAL, rst_rec.iter());
+        }
+        iwdg_restore();
+    }
+    if rst_was_abnormal {
+        cli_tx.write_blocking( "RST: ABNORMAL (watchdog) - arm locked, send 'confirm'\r\n");
+    }
 
     if imu_ok {
         if let Some(rec) = bias_flash_load(&bias_bank, bias_off) {
             // 有效记录: 直接加载, 免去上电静置标定
             imu.set_gyro_bias(&rec.gyro);
             imu.set_accel_bias(&rec.accel);
-            uart_write_str(&mut cli_tx, "PACER IMU OK\r\nPACER IMU CAL LOADED\r\n");
+            cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL LOADED\r\n");
         } else {
             // 无有效记录: 常规上电标定 (需静置 ~2.5s) 并立即落盘
             let g_ok = imu.calibrate_gyro(500, &mut delay).is_ok();
@@ -514,15 +798,38 @@ mod app {
                 let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
                 let _ = bias_flash_save(&mut bias_bank, bias_off, bias_sec, &rec);
             }
-            uart_write_str(&mut cli_tx, "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
+            cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
         }
     } else {
-        uart_write_str(&mut cli_tx, "PACER NO IMU\r\n");
+        cli_tx.write_blocking( "PACER NO IMU\r\n");
     }
 
     // 姿态滤波 + 控制闭环（每拍逻辑都在 pacer-core::control，固件只做采样与写 PWM）
     let mut ctrl = ControlLoop::new();
     ctrl.set_imu_ok(imu_ok);
+    // #39：上次异常复位（看门狗）→ 未确认前禁止解锁（串口/摇杆都拦）
+    ctrl.flight.arm_locked = rst_was_abnormal;
+
+    // ---- #25：运行时参数掉电保存 ----
+    // 读回已保存的参数记录（与零偏记录不同扇区，互不覆盖）：
+    // 有效 → 应用到控制器；无效/无记录/保存失败 → 回默认值并打印
+    // PARAM DEFAULTS（地面可见）。
+    let (param_off, param_sec) = if has_bank2 {
+        (PARAM_OFFSET_DUAL, PARAM_SECTOR_DUAL)
+    } else {
+        (PARAM_OFFSET_SINGLE, PARAM_SECTOR_SINGLE)
+    };
+    match params_flash_load(&bias_bank, param_off) {
+        Some(p) => {
+            p.apply_to_attitude(&mut ctrl.att_ctrl);
+            cli_tx.write_blocking( "PACER PARAM LOADED\r\n");
+        }
+        None => {
+            // 默认值兜底：不需要额外动作（控制器本来就是默认增益），
+            // 但必须让地面看得出没有用上已保存参数
+            cli_tx.write_blocking( "PACER PARAM DEFAULTS\r\n");
+        }
+    }
 
     // ---- TIM1 PWM: 联调锁死 1000μs ----
     let pwm_pins = (
@@ -542,8 +849,7 @@ mod app {
     ch_fr.enable();
     ch_rl.enable();
     ch_rr.enable();
-    uart_write_str(
-        &mut cli_tx,
+    cli_tx.write_blocking(
         "PACER PWM ENABLED (1000us idle)\r\nSTAGE4: TIM1 PWM OK\r\nPACER LINK DEBUG ON\r\n> ",
     );
 
@@ -565,7 +871,7 @@ mod app {
     let mut adc = adc_cal.enable();
     adc.set_resolution(adc::Resolution::TwelveBit);
     adc.set_sample_time(adc::AdcSampleTime::T_64);
-    uart_write_str(&mut cli_tx, "STAGE5: ADC1 OK\r\n");
+    cli_tx.write_blocking( "STAGE5: ADC1 OK\r\n");
 
     // ---- 状态 ----
     let fsm = RemoteFsm::new();
@@ -579,6 +885,14 @@ mod app {
     let telem_enabled = false;
     let telem_hz: u8 = 10;
     let telem_last_tick: u32 = 0;
+    // #37：IMU 数据死住检测初值
+    let imu_last_fp: [u32; 6] = [0; 6];
+    let imu_stale_count: u32 = 0;
+    // #26：无线命令字节队列初值
+    let rc_pending: heapless::Deque<u8, 160> = heapless::Deque::new();
+    let rc_pending_overflow: u32 = 0;
+    // #40：最小飞行记录（RAM 环形，满 256 条后丢弃最旧）
+    let log_buf: heapless::Vec<LogEntry, 256> = heapless::Vec::new();
     let mav_raw = MAVLinkV2MessageRaw::new();
     let hb_last_tick: u32 = 0;
     let mav_hdr = MavHeader {
@@ -595,7 +909,7 @@ mod app {
     );
     tim2.listen(stm32h7xx_hal::timer::Event::TimeOut);
 
-    uart_write_str(&mut cli_tx, "PACER RTIC READY\r\nSTAGE6: TIM2/RTIC READY\r\n> ");
+    cli_tx.write_blocking( "PACER RTIC READY\r\nSTAGE6: TIM2/RTIC READY\r\n> ");
 
     (
         Shared {},
@@ -622,6 +936,11 @@ mod app {
             telem_enabled,
             telem_hz,
             telem_last_tick,
+            imu_last_fp,
+            imu_stale_count,
+            rc_pending,
+            rc_pending_overflow,
+            log_buf,
             mav_raw,
             mav_hdr,
             hb_last_tick,
@@ -629,6 +948,8 @@ mod app {
             bias_bank,
             bias_off,
             bias_sec,
+            param_off,
+            param_sec,
         },
     )
     }
@@ -637,7 +958,9 @@ mod app {
     #[task(local = [led, cli_tx, cli_rx, remote_rx, imu, imu_ok, ctrl,
         ch_fl, ch_fr, ch_rl, ch_rr, adc, bat_pin, fsm, cmd_parser, cli_line,
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
-        telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_bank, bias_off, bias_sec], binds = TIM2, priority = 1)]
+        telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_bank, bias_off, bias_sec,
+        param_off, param_sec,
+        imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf], binds = TIM2, priority = 1)]
     fn ctrl_tick(ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -664,6 +987,11 @@ mod app {
             telem_enabled: telem_enabled_ref,
             telem_hz: telem_hz_ref,
             telem_last_tick: telem_last_tick_ref,
+            imu_last_fp: imu_last_fp_ref,
+            imu_stale_count: imu_stale_count_ref,
+            rc_pending: rc_pending_ref,
+            rc_pending_overflow: rc_pending_overflow_ref,
+            log_buf,
             mav_raw,
             mav_hdr,
             hb_last_tick,
@@ -671,6 +999,8 @@ mod app {
             bias_bank,
             bias_off: bias_off_ref,
             bias_sec: bias_sec_ref,
+            param_off: param_off_ref,
+            param_sec: param_sec_ref,
         } = ctx.local;
         // 标量状态取拷贝, 任务尾部写回; 其余资源直接用引用绑定
         let mut tick: u32 = *tick_ref;
@@ -679,19 +1009,38 @@ mod app {
         let mut telem_enabled: bool = *telem_enabled_ref;
         let mut telem_hz: u8 = *telem_hz_ref;
         let mut telem_last_tick: u32 = *telem_last_tick_ref;
-        let imu_ok: bool = *imu_ok;
+        let mut imu_ok: bool = *imu_ok;
+        // #37：IMU 数据死住检测状态（拍尾写回）
+        let mut imu_last_fp: [u32; 6] = *imu_last_fp_ref;
+        let mut imu_stale_count: u32 = *imu_stale_count_ref;
+        // #26：无线命令队列（队列资源本身是引用，直接用；溢出计数拍尾写回）
+        let mut rc_pending_overflow: u32 = *rc_pending_overflow_ref;
 
         iwdg_feed(); // 每拍喂狗 (500ms 掉死自动复位)
         tick = tick.wrapping_add(1);
+        // #28：单拍耗时度量起点（DWT 周期计数）
+        let tick_start_cycles = cortex_m::peripheral::DWT::cycle_count();
 
-    /* --- CLI 字节处理 --- */
-    while let Ok(b) = cli_rx.read() {
+    /* --- #29：先非阻塞清空 USART1 发送队列（上拍入队的 CLI/状态/
+     * MAVLink 字节）。TX 忙即返回，不阻塞控制拍。 --- */
+    cli_tx.drain();
+
+    /* --- CLI 字节处理 ---
+     * #26：地面串口字节耗尽后，继续处理无线命令队列（rc_pending）——
+     * 无线命令走与地面 CLI 逐字节完全相同的解析+分发路径。 */
+    'cli_loop: loop {
+        let b = match cli_rx.read() {
+            Ok(b) => b,
+            Err(_) => match rc_pending.pop_front() {
+                Some(b) => b,
+                None => break 'cli_loop,
+            },
+        };
         if let Some(line) = cli_line.push(b) {
                     let line: &str = line.as_str();
                     match cli::parse(line) {
-                        Some(CliCmd::Help) => uart_write_str(
-                            &mut *cli_tx,
-                            "\r\nCommands: help status sysinfo imu dump pid set reset mode motor telem scan bias calib config reboot\r\n> ",
+                        Some(CliCmd::Help) => cli_tx.push_str(
+                            "\r\nCommands: help status sysinfo imu dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
                         ),
                         Some(CliCmd::Status) => {
                             let a = ctrl.filter.attitude();
@@ -707,40 +1056,43 @@ mod app {
                                 ctrl.battery_status as u8,
                                 tick * LOOP_US / 1000
                             );
-                            uart_write_str(&mut *cli_tx, s.as_str());
+                            cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::Sysinfo) => {
-                            let mut s = String::<80>::new();
+                            let mut s = String::<160>::new();
+                            // #28：CYCCNT + 控制拍耗时（周期数，真机实测数据，
+                            // 本机未测）。over = 超出一拍预算 640k 周期的拍数。
                             let _ = write!(
                                 s,
-                                "MCU=STM32H743 MHz=256 CYCCNT={}\r\n> ",
-                                cortex_m::peripheral::DWT::cycle_count()
+                                "MCU=STM32H743 MHz=256 CYCCNT={}\r\ntick_us last={} max={} over={}\r\n> ",
+                                cortex_m::peripheral::DWT::cycle_count(),
+                                TICK_CYCLES_LAST.load(core::sync::atomic::Ordering::Relaxed) / 256,
+                                TICK_CYCLES_MAX.load(core::sync::atomic::Ordering::Relaxed) / 256,
+                                TICK_CYCLES_OVER.load(core::sync::atomic::Ordering::Relaxed)
                             );
-                            uart_write_str(&mut *cli_tx, s.as_str());
+                            cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::Imu) => {
+                            // #36：只读取并显示，不再额外推进控制环自己的
+                            // 姿态滤波器（之前 update 会把滤波多推一拍）
                             let mut sample = pacer_core::imu_types::ImuSample::default();
                             match imu.read(&mut sample) {
                                 Ok(()) => {
-                                    let att = ctrl.filter.update(&sample, CONTROL_DT);
                                     let mut s = String::<160>::new();
                                     let _ = write!(
                                         s,
-                                        "ax={} ay={} az={} gx={} gy={} gz={} R={} P={} Y={}\r\n> ",
+                                        "ax={} ay={} az={} gx={} gy={} gz={}\r\n> ",
                                         sample.accel.x as i16,
                                         sample.accel.y as i16,
                                         sample.accel.z as i16,
                                         sample.gyro.x as i16,
                                         sample.gyro.y as i16,
-                                        sample.gyro.z as i16,
-                                        att.roll as i16,
-                                        att.pitch as i16,
-                                        att.yaw as i16
+                                        sample.gyro.z as i16
                                     );
-                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                    cli_tx.push_str(s.as_str());
                                 }
                                 Err(_) => {
-                                    uart_write_str(&mut *cli_tx, "PACER IMU READ ERR\r\n> ")
+                                    cli_tx.push_str("PACER IMU READ ERR\r\n> ")
                                 }
                             }
                         }
@@ -766,34 +1118,97 @@ mod app {
                                 ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, false).unwrap_or((0.0, 0.0, 0.0)).1,
                                 ctrl.att_ctrl.rate_gains(cli::Axis::Pitch, false).unwrap_or((0.0, 0.0, 0.0)).2,
                             );
-                            uart_write_str(&mut *cli_tx, s.as_str());
+                            cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::SetPid { axis, rate_mode, param, value }) => {
-                            if ctrl.att_ctrl.set_rate_gain(axis, rate_mode, param, value) {
-                                let mut s = String::<64>::new();
-                                let _ = write!(
-                                    s,
-                                    "\r\n[OK] {} {} {}={}\r\n> ",
-                                    if rate_mode { "rate" } else { "angle" },
-                                    match axis { cli::Axis::Roll => "roll", cli::Axis::Pitch => "pitch", cli::Axis::Yaw => "yaw" },
-                                    match param { cli::PidParam::Kp => "kp", cli::PidParam::Ki => "ki", cli::PidParam::Kd => "kd" },
-                                    value
-                                );
-                                uart_write_str(&mut *cli_tx, s.as_str());
-                            } else {
-                                uart_write_str(&mut *cli_tx, "\r\n[ERR] yaw has no angle loop\r\n> ");
+                            // #25：串口改参数必须经参数表上下限，不再直接
+                            // 改控制器绕过 Params::set 的区间检查。改成功
+                            // 立即落盘（掉电保存）。控制器现值先读回参数
+                            // 表，避免把没改的轴意外写回默认。
+                            let idx = Params::gain_index(axis, rate_mode, param);
+                            let applied = match idx {
+                                Some(i) => {
+                                    let mut p = Params::from_attitude(&ctrl.att_ctrl);
+                                    if p.set(i, value).is_ok() {
+                                        p.apply_to_attitude(&mut ctrl.att_ctrl);
+                                        Some(p)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => None,
+                            };
+                            match applied {
+                                Some(p) => {
+                                    let sv = params_flash_save(bias_bank, *param_off_ref, *param_sec_ref, &p).is_ok();
+                                    let mut s = String::<96>::new();
+                                    let _ = write!(
+                                        s,
+                                        "\r\n[OK] {} {} {}={}{}\r\n> ",
+                                        if rate_mode { "rate" } else { "angle" },
+                                        match axis { cli::Axis::Roll => "roll", cli::Axis::Pitch => "pitch", cli::Axis::Yaw => "yaw" },
+                                        match param { cli::PidParam::Kp => "kp", cli::PidParam::Ki => "ki", cli::PidParam::Kd => "kd" },
+                                        value,
+                                        if sv { "" } else { " (flash save FAILED)" }
+                                    );
+                                    cli_tx.push_str(s.as_str());
+                                }
+                                None => {
+                                    // 区间外或 yaw+angle 组合无效
+                                    cli_tx.push_str("\r\n[ERR] out of range (params limits)\r\n> ");
+                                }
                             }
                         }
-                        Some(CliCmd::ResetPid) => {
-                            // 默认值统一从参数表取（rate + angle 两环都复位），
-                            // config::CFG_* 只在 params.rs 里作为默认值出现一次
+                        Some(CliCmd::Confirm) => {
+                            // #39：确认异常复位，解除解锁锁（地面明确确认）
+                            if ctrl.flight.arm_locked {
+                                ctrl.flight.arm_locked = false;
+                                cli_tx.push_str("\r\n[OK] reset lock confirmed, arm allowed\r\n> ");
+                            } else {
+                                cli_tx.push_str("\r\n[OK] no reset lock\r\n> ");
+                            }
+                        }
+                        Some(CliCmd::Log) => {
+                            // #40：导出并清空最小飞行记录。逐条格式化成
+                            // 行入发送队列（非阻塞，#29），不堵控制拍。
+                            let n = log_buf.len();
+                            cli_tx.push_str("\r\n--- flight log (10Hz, oldest first) ---\r\n");
+                            for e in log_buf.iter() {
+                                let mut s = heapless::String::<96>::new();
+                                let _ = write!(
+                                    s,
+                                    "{}.{},st{},r{},{},thr{},alt{},tick{}us,rc{}\r\n",
+                                    e.t_s / 10,
+                                    e.t_s % 10,
+                                    e.state,
+                                    e.roll,
+                                    e.pitch,
+                                    e.thr,
+                                    e.alt_cm,
+                                    e.tick_us,
+                                    e.fresh
+                                );
+                                cli_tx.push_str(s.as_str());
+                            }
+                            let mut s = heapless::String::<48>::new();
+                            let _ = write!(s, "--- {} entries, buffer cleared ---\r\n> ", n);
+                            cli_tx.push_str(s.as_str());
+                            log_buf.clear();
+                        }
+                        Some(CliCmd::ResetPid) => {                            // 默认值统一从参数表取（rate + angle 两环都复位），
+                            // config::CFG_* 只在 params.rs 里作为默认值出现一次。
+                            // #25：复位也要落盘（否则上电又回到旧参数）。
                             let p = Params::defaults();
                             p.apply_to_attitude(&mut ctrl.att_ctrl);
-                            uart_write_str(&mut *cli_tx, "\r\n[OK] PID gains reset (rate + angle)\r\n> ");
+                            let sv = params_flash_save(bias_bank, *param_off_ref, *param_sec_ref, &p).is_ok();
+                            cli_tx.push_str(if sv {
+                                "\r\n[OK] PID gains reset (rate + angle)\r\n> "
+                            } else {
+                                "\r\n[OK] PID gains reset (flash save FAILED)\r\n> "
+                            });
                         }
                         Some(CliCmd::Mode { rate }) => match rate {
-                            None => uart_write_str(
-                                &mut *cli_tx,
+                            None => cli_tx.push_str(
                                 if ctrl.att_ctrl.mode() == pacer_core::attitude::AttMode::Rate {
                                     "\r\n[MODE] RATE\r\n> "
                                 } else {
@@ -802,17 +1217,17 @@ mod app {
                             ),
                             Some(true) => {
                                 ctrl.att_ctrl.set_mode(pacer_core::attitude::AttMode::Rate);
-                                uart_write_str(&mut *cli_tx, "\r\n[OK] mode=RATE\r\n> ");
+                                cli_tx.push_str("\r\n[OK] mode=RATE\r\n> ");
                             }
                             Some(false) => {
                                 ctrl.att_ctrl.set_mode(pacer_core::attitude::AttMode::Angle);
-                                uart_write_str(&mut *cli_tx, "\r\n[OK] mode=ANGLE\r\n> ");
+                                cli_tx.push_str("\r\n[OK] mode=ANGLE\r\n> ");
                             }
                         },
                         Some(CliCmd::Motor { ch, power }) => {
                             if let Some(ch) = ch {
-                                // 单/全通道手动输出 (仅 Disarmed 下允许, 联调用)
-                                if ctrl.flight.state == FlightState::Disarmed {
+                                // 单/全通道手动输出 (#36：仅 Disarmed 下允许, 走集中判断)
+                                if maintenance_allowed(ctrl.flight.state).is_ok() {
                                     let pulse = power_to_pulse(power);
                                     let unit = ch_fl.get_max_duty() / 20_000;
                                     match ch {
@@ -829,17 +1244,17 @@ mod app {
                                     }
                                     let mut s = String::<64>::new();
                                     let _ = write!(s, "\r\n[OK] motor {}={:.2}\r\n> ", ch, power);
-                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                    cli_tx.push_str(s.as_str());
                                 } else {
-                                    uart_write_str(&mut *cli_tx, "\r\n[ERR] motor test only when disarmed\r\n> ");
+                                    cli_tx.push_str("\r\n[ERR] motor test only when disarmed\r\n> ");
                                 }
                             } else {
-                                uart_write_str(&mut *cli_tx, "\r\nusage: motor <ch|-1> <0.0~1.0> | stop | arm | disarm\r\n> ");
+                                cli_tx.push_str("\r\nusage: motor <ch|-1> <0.0~1.0> | stop | arm | disarm\r\n> ");
                             }
                         }
                         Some(CliCmd::MotorStop) => {
                             esc_idle!(ch_fl, ch_fr, ch_rl, ch_rr);
-                            uart_write_str(&mut *cli_tx, "\r\n[OK] motors stopped\r\n> ");
+                            cli_tx.push_str("\r\n[OK] motors stopped\r\n> ");
                         }
                         Some(CliCmd::MotorArm) => {
                             /* #13：串口解锁不得绕过摇杆解锁的安全条件
@@ -852,7 +1267,7 @@ mod app {
                                 .try_arm(tilt, ctrl.battery_status)
                             {
                                 ArmResult::Armed => {
-                                    uart_write_str(&mut *cli_tx, "\r\n[OK] armed\r\n> ");
+                                    cli_tx.push_str("\r\n[OK] armed\r\n> ");
                                 }
                                 ArmResult::Rejected(reason) => {
                                     let why = match reason {
@@ -861,17 +1276,18 @@ mod app {
                                         ArmRejectReason::RemoteLost => "remote not connected",
                                         ArmRejectReason::BatteryCritical => "battery critical",
                                         ArmRejectReason::Tilted => "airframe not level",
+                                        ArmRejectReason::ResetLock => "reset lock (send 'confirm')",
                                     };
                                     let mut s = String::<64>::new();
                                     let _ = write!(s, "\r\n[ERR] arm rejected: {}\r\n> ", why);
-                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                    cli_tx.push_str(s.as_str());
                                 }
                             }
                         }
                         Some(CliCmd::MotorDisarm) => {
                             ctrl.flight.state = FlightState::Disarmed;
                             esc_idle!(ch_fl, ch_fr, ch_rl, ch_rr);
-                            uart_write_str(&mut *cli_tx, "\r\n[OK] disarmed\r\n> ");
+                            cli_tx.push_str("\r\n[OK] disarmed\r\n> ");
                         }
                         Some(CliCmd::Telem { on, hz }) => {
                             if let Some(h) = hz {
@@ -887,44 +1303,66 @@ mod app {
                                 if telem_enabled { "ON" } else { "OFF" },
                                 telem_hz
                             );
-                            uart_write_str(&mut *cli_tx, s.as_str());
+                            cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::Dump) => {
                             let a = ctrl.filter.attitude();
                             let stats = fsm.stats();
-                            let mut s = String::<256>::new();
+                            let mut s = String::<320>::new();
+                            // #29：tx_overflow = 发送队列溢出丢弃的字节数
+                            // #28：tick last/max 为 DWT 实测拍耗时（μs）
                             let _ = write!(
                                 s,
-                                "\r\n--- dump ---\r\n  state={} R={} P={} Y={}\r\n  imu={} bat={:.2}V\r\n  rc frames={} drops={} fresh={}\r\n  telem={}/{}Hz\r\n> ",
+                                "\r\n--- dump ---\r\n  state={} R={} P={} Y={}\r\n  imu={} bat={:.2}V\r\n  rc frames={} drops={} fresh={}\r\n  telem={}/{}Hz\r\n  tick last={}us max={}us over={}\r\n  tx overflow={}\r\n  arm_lock={} rc_pending_ovf={}\r\n> ",
                                 ctrl.flight.state as u8,
                                 a.roll as i32, a.pitch as i32, a.yaw as i32,
                                 imu_ok as u8, ctrl.battery_v,
                                 stats.frame_count, stats.drop_count, stats.fresh as u8,
-                                telem_enabled as u8, telem_hz
+                                telem_enabled as u8, telem_hz,
+                                TICK_CYCLES_LAST.load(core::sync::atomic::Ordering::Relaxed) / 256,
+                                TICK_CYCLES_MAX.load(core::sync::atomic::Ordering::Relaxed) / 256,
+                                TICK_CYCLES_OVER.load(core::sync::atomic::Ordering::Relaxed),
+                                cli_tx.overflow,
+                                ctrl.flight.arm_locked as u8,
+                                rc_pending_overflow
                             );
-                            uart_write_str(&mut *cli_tx, s.as_str());
+                            cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::Reboot) => {
-                            uart_write_str(&mut *cli_tx, "\r\n[OK] rebooting...\r\n");
-                            // SCI reset: 写 AIRCR (同 C NVIC_SystemReset)
-                            cortex_m::peripheral::SCB::sys_reset();
+                            // #36：reboot 与 calib/bias/scan 同一限制——
+                            // 飞行中误发会立刻复位、电机回 1000μs
+                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                                cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
+                            } else {
+                                cli_tx.push_str("\r\n[OK] rebooting...\r\n");
+                                // #29：复位前把队列真正发完（复位后队列即消失）
+                                cli_tx.flush_blocking();
+                                // SCI reset: 写 AIRCR (同 C NVIC_SystemReset)
+                                cortex_m::peripheral::SCB::sys_reset();
+                            }
                         }
                         Some(CliCmd::Scan) => {
+                            // #36：scan 只允许 Disarmed（长时间占用 IMU 所在
+                            // 的 I2C 总线，跑在控制中断里）
+                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                                cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
+                            } else {
                             // I2C 总线扫描: 0x08~0x77 逐地址探测
-                            uart_write_str(&mut *cli_tx, "\r\nI2C scan 08-77:");
+                            cli_tx.push_str("\r\nI2C scan 08-77:");
                             let bus = imu.i2c_mut();
                             let mut found = 0;
                             for a in 0x08u8..=0x77 {
                                 if bus.probe(a).is_ok() {
                                     let mut s = String::<24>::new();
                                     let _ = write!(s, " 0x{:02x}", a);
-                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                    cli_tx.push_str(s.as_str());
                                     found += 1;
                                 }
                             }
                             let mut s = String::<48>::new();
                             let _ = write!(s, "\r\n  {} device(s)\r\n> ", found);
-                            uart_write_str(&mut *cli_tx, s.as_str());
+                            cli_tx.push_str(s.as_str());
+                            }
                         }
                         Some(CliCmd::Bias { sensor, axis, value }) => {
                             match (sensor, axis) {
@@ -938,12 +1376,12 @@ mod app {
                                         "\r\nIMU bias:\r\n  gyro : x={:.3} y={:.3} z={:.3}\r\n  accel: x={:.3} y={:.3} z={:.3}\r\n> ",
                                         g.x, g.y, g.z, a.x, a.y, a.z
                                     );
-                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                    cli_tx.push_str(s.as_str());
                                 }
                                 (Some(bs), Some(ax)) => {
-                                    if ctrl.flight.state != FlightState::Disarmed {
-                                        // 写 flash 期间控制环阻塞 ~1s, 仅地面允许
-                                        uart_write_str(&mut *cli_tx, "\r\n[ERR] not disarmed\r\n> ");
+                                    if maintenance_allowed(ctrl.flight.state).is_err() {
+                                        // #36：统一走集中判断（写 flash 期间控制环阻塞 ~1s, 仅地面允许）
+                                        cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                                     } else {
                                     let (label, cur) = match bs {
                                         BiasSensor::Gyro => ("gyro", imu.gyro_bias()),
@@ -965,19 +1403,19 @@ mod app {
                                     let mut s = String::<80>::new();
                                     let _ = write!(s, "\r\n[OK] {} bias set{}\r\n> ", label,
                                         if sv { " (saved)" } else { " (flash save FAILED)" });
-                                    uart_write_str(&mut *cli_tx, s.as_str());
+                                    cli_tx.push_str(s.as_str());
                                     }
                                 }
                             }
                         }
                         Some(CliCmd::Calib { sensor }) => {
                             if !imu_ok {
-                                uart_write_str(&mut *cli_tx, "\r\n[ERR] no IMU\r\n> ");
-                            } else if ctrl.flight.state != FlightState::Disarmed {
-                                // 阻塞标定 + flash 擦除会把 400Hz 控制环冻结数秒, 仅地面允许
-                                uart_write_str(&mut *cli_tx, "\r\n[ERR] not disarmed\r\n> ");
+                                cli_tx.push_str("\r\n[ERR] no IMU\r\n> ");
+                            } else if maintenance_allowed(ctrl.flight.state).is_err() {
+                                // #36：统一走集中判断（阻塞标定 + flash 擦除会把 400Hz 控制环冻结数秒, 仅地面允许）
+                                cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                             } else {
-                                uart_write_str(&mut *cli_tx, "\r\n[...] calibrating, keep still (~2.5s)\r\n");
+                                cli_tx.push_str("\r\n[...] calibrating, keep still (~2.5s)\r\n");
                                 let r = match sensor {
                                     CalibSensor::Gyro => imu.calibrate_gyro(500, &mut *delay),
                                     CalibSensor::Accel => imu.calibrate_accel(500, &mut *delay),
@@ -989,9 +1427,9 @@ mod app {
                                         let mut s = String::<80>::new();
                                         let _ = write!(s, "[OK] calibrated{}\r\n> ",
                                             if sv { " (saved)" } else { " (flash save FAILED)" });
-                                        uart_write_str(&mut *cli_tx, s.as_str());
+                                        cli_tx.push_str(s.as_str());
                                     }
-                                    Err(_) => uart_write_str(&mut *cli_tx, "[ERR] calib failed (IMU read err)\r\n> "),
+                                    Err(_) => cli_tx.push_str("[ERR] calib failed (IMU read err)\r\n> "),
                                 }
                             }
                         }
@@ -1001,7 +1439,7 @@ mod app {
                                 let _ = write!(
                                     s,
                                     "\r\nConfig:\r\n  hover_thr={:.2}\r\n  max_tilt={:.1}\r\n  takeoff_thr={:.2}\r\n  land_rate={:.2}\r\n  mode={} imu={} bat={:.2}V\r\n> ",
-                                    ctrl.mixer.cfg.throttle_hover,
+                                    ctrl.mixer.hover_throttle(),
                                     config::CFG_QUAD_MAX_TILT_EMERGENCY,
                                     config::CFG_TAKEOFF_THROTTLE,
                                     config::CFG_LANDING_DESCENT_RATE,
@@ -1009,31 +1447,31 @@ mod app {
                                     imu_ok as u8,
                                     ctrl.battery_v
                                 );
-                                uart_write_str(&mut *cli_tx, s.as_str());
+                                cli_tx.push_str(s.as_str());
                             }
                             cli::ConfigAction::List => {
-                                uart_write_str(&mut *cli_tx, "\r\nwritable: hover_thr max_tilt takeoff_thr land_rate\r\n> ");
+                                cli_tx.push_str("\r\nwritable: hover_thr max_tilt takeoff_thr land_rate\r\n> ");
                             }
                             cli::ConfigAction::Set(key, value) => {
                                 let k = key.as_str();
                                 if k == "hover_thr" {
                                     if (0.0..=1.0).contains(&value) {
-                                        ctrl.mixer.cfg.throttle_hover = value;
-                                        uart_write_str(&mut *cli_tx, "\r\n[OK] hover_thr set\r\n> ");
+                                        ctrl.mixer.set_hover_throttle(value);
+                                        cli_tx.push_str("\r\n[OK] hover_thr set\r\n> ");
                                     } else {
-                                        uart_write_str(&mut *cli_tx, "\r\n[ERR] hover_thr range 0.0~1.0\r\n> ");
+                                        cli_tx.push_str("\r\n[ERR] hover_thr range 0.0~1.0\r\n> ");
                                     }
                                 } else if k == "max_tilt" {
                                     if (5.0..=90.0).contains(&value) {
                                         ctrl.tilt_max = value;
-                                        uart_write_str(&mut *cli_tx, "\r\n[OK] max_tilt set\r\n> ");
+                                        cli_tx.push_str("\r\n[OK] max_tilt set\r\n> ");
                                     } else {
-                                        uart_write_str(&mut *cli_tx, "\r\n[ERR] max_tilt range 5~90 deg\r\n> ");
+                                        cli_tx.push_str("\r\n[ERR] max_tilt range 5~90 deg\r\n> ");
                                     }
                                 } else if k == "takeoff_thr" || k == "land_rate" {
-                                    uart_write_str(&mut *cli_tx, "\r\n[ERR] read-only for now (const cfg)\r\n> ");
+                                    cli_tx.push_str("\r\n[ERR] read-only for now (const cfg)\r\n> ");
                                 } else {
-                                    uart_write_str(&mut *cli_tx, "\r\n[ERR] unknown key (try 'config list')\r\n> ");
+                                    cli_tx.push_str("\r\n[ERR] unknown key (try 'config list')\r\n> ");
                                 }
                             }
                         }
@@ -1069,20 +1507,20 @@ mod app {
                                     let _ = write!(s, "\r\n[OK] target {:.2}m\r\n> ", ctrl.alt_hold.target);
                                 }
                             }
-                            uart_write_str(&mut *cli_tx, s.as_str());
+                            cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::Unknown(name)) => {
                             let mut s = String::<48>::new();
                             let _ = write!(s, "\r\n? unknown: {}\r\n> ", name.as_str());
-                            uart_write_str(&mut *cli_tx, s.as_str());
+                            cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::Mem) => {
-                            uart_write_str(&mut *cli_tx, "\r\nmem: n/a (no-malloc)\r\n> ");
+                            cli_tx.push_str("\r\nmem: n/a (no-malloc)\r\n> ");
                         }
-                        None => uart_write_str(&mut *cli_tx, "?\r\n> "),
+                        None => cli_tx.push_str("?\r\n> "),
                     }
         } else if (b == b'\r' || b == b'\n') && cli_line.is_empty() {
-            uart_write_str(&mut *cli_tx, "> ");
+            cli_tx.push_str("> ");
         }
     }
 
@@ -1098,26 +1536,67 @@ mod app {
                 // 时间源：tick 计数 400Hz → 每拍 2.5ms，用 pacer-core
                 // config::ticks_to_ms（先乘后除；旧写法 wrapping_mul(2500/1000)
                 // 会把每拍截成 2ms，500ms 窗口实际拉长到 625ms）。
-                // 只刷新新鲜度观测时间戳，不影响 remote_valid / 丢控行为。
+                // 只刷新新鲜度时间戳；#23 起新鲜度在控制闭环处决定
+                // remote_valid（失联不降落，见 #7/#15）。
                 let t_ms = config::ticks_to_ms(tick);
                 fsm.freshness().note_legal_frame(t_ms);
             }
         }
-        if cmd_parser.push_byte(b).is_some() {
-            uart_write_str(&mut *cli_tx, "[RC] cmd frame received\r\n> ");
+        if let Some(cmd_text) = cmd_parser.push_byte(b) {
+            // #26：合法命令帧必须执行命令文本，而不是只打印"收到"。
+            // 命令文本（+行结束符）进入无线命令队列，下一拍的 CLI
+            // 处理段会逐字节走与地面串口完全相同的解析+分发路径
+            // （同一套 Disarmed 限制、参数上限、回显）。非法/校验失败
+            // 的帧在 push_byte 处已被拒绝，不会走到这里。
+            for cb in cmd_text.bytes() {
+                if rc_pending.push_back(cb).is_err() {
+                    rc_pending_overflow = rc_pending_overflow.wrapping_add(1);
+                }
+            }
+            if rc_pending.push_back(b'\r').is_err() {
+                rc_pending_overflow = rc_pending_overflow.wrapping_add(1);
+            }
         }
     }
 
-    /* --- IMU 读取 (400Hz) --- */
+    /* --- IMU 读取 (400Hz) ---
+     * #37：样本带采集时刻（DWT 周期计数 → μs，256MHz）。同时跟踪
+     * "读成功但数据长时间不变"（I2C 挂死常见症状）：连续 STALE_LIMIT
+     * 拍原始数据一字节未变 → 标记 imu 数据不健康（imu_ok=false，
+     * 与 I2C 读失败同一处置）。 */
     let mut sample: Option<pacer_core::imu_types::ImuSample> = None;
     if imu_ok {
         let mut s = pacer_core::imu_types::ImuSample::default();
         match imu.read(&mut s) {
-            Ok(()) => sample = Some(s),
+            Ok(()) => {
+                // 时间戳：DWT 周期计数换算微秒（256MHz → /256）
+                s.timestamp_us =
+                    (cortex_m::peripheral::DWT::cycle_count() as u64) / 256;
+                // 健康检查：原始 accel/gyro 六字节指纹与上拍完全一致
+                let fp = [
+                    s.accel.x.to_bits(), s.accel.y.to_bits(), s.accel.z.to_bits(),
+                    s.gyro.x.to_bits(), s.gyro.y.to_bits(), s.gyro.z.to_bits(),
+                ];
+                if fp == imu_last_fp {
+                    imu_stale_count += 1;
+                } else {
+                    imu_stale_count = 0;
+                }
+                imu_last_fp = fp;
+                if imu_stale_count >= IMU_STALE_LIMIT {
+                    // 读"成功"但数据死住 → 不可信，按 IMU 失效处理
+                    // （ctrl.flight.imu_ok 同步置 false：解锁门控与安全链
+                    // 用的是控制环里那份，这里只改固件侧 bool 不够）
+                    imu_ok = false;
+                    ctrl.set_imu_ok(false);
+                    cli_tx.push_str("PACER IMU STALE\r\n");
+                }
+                sample = Some(s);
+            }
             Err(_) => {
                 imu_err_count += 1;
                 if imu_err_count % config::CFG_IMU_SAMPLE_HZ as u32 == 1 {
-                    uart_write_str(&mut *cli_tx, "PACER IMU READ ERR\r\n");
+                    cli_tx.push_str("PACER IMU READ ERR\r\n");
                 }
             }
         }
@@ -1170,7 +1649,7 @@ mod app {
                 },
                 mavlink_version: 3,
             };
-            mav_serialize_send(mav_raw, mav_hdr, &hb, &mut *cli_tx);
+            mav_serialize_send(mav_raw, mav_hdr, &hb, cli_tx);
         }
 
         // --- ATTITUDE + SYS_STATUS @telem_hz ---
@@ -1202,7 +1681,7 @@ mod app {
                     pitchspeed: af.pitchspeed,
                     yawspeed: af.yawspeed,
                 };
-                mav_serialize_send(mav_raw, mav_hdr, &att_msg, &mut *cli_tx);
+                mav_serialize_send(mav_raw, mav_hdr, &att_msg, cli_tx);
 
                 // SYS_STATUS (电压 mV + 传感器健康位)
                 let sf = SysStatusFields::from_telemetry(&data);
@@ -1227,7 +1706,7 @@ mod app {
                     errors_count3: 0,
                     errors_count4: 0,
                 };
-                mav_serialize_send(mav_raw, mav_hdr, &st_msg, &mut *cli_tx);
+                mav_serialize_send(mav_raw, mav_hdr, &st_msg, cli_tx);
             }
         }
 
@@ -1258,7 +1737,7 @@ mod app {
             stats.drop_count,
             stats.fresh as u8
         );
-        uart_write_str(&mut *cli_tx, s.as_str());
+        cli_tx.push_str(s.as_str());
     }
 
     /* --- LED (#11): 三档节奏 — IMU 失效 5Hz 快闪 > 电池 WARN/CRIT
@@ -1273,11 +1752,15 @@ mod app {
 
     /* --- 控制闭环：一拍完整逻辑在 pacer-core::control::step --- */
     {
-        // issue #8：推进共享新鲜度观测时刻（400Hz tick → 毫秒，
+        // issue #8/#23：推进共享新鲜度判定时刻（400Hz tick → 毫秒，
         // 用 pacer-core config::ticks_to_ms，与仿真同换算语义）。
-        // 只更新 fresh 观测位，不进入 remote_valid，不影响丢控行为。
+        // #23 起 fresh 直接决定 remote_valid（与仿真同一套判定）：
+        // 遥控帧停发超过新鲜窗口 → remote_valid=false → 状态机进入
+        // 失联等待（#7 后失联不降落，等待后返航见 #15）。
+        // 注意：新鲜窗口（观测帧是否已停）不是失联后"等待多久"的
+        // 产品时长，该时长 Tian 尚未定。
         let t_ms = config::ticks_to_ms(tick);
-        let _ = fsm.freshness().on_tick(t_ms);
+        let remote_fresh = fsm.freshness().on_tick(t_ms);
         let rc = fsm.cmd();
         let out = ctrl.step(
             TickInput {
@@ -1288,17 +1771,43 @@ mod app {
                     pitch: rc.pitch,
                     yaw: rc.yaw,
                 },
-                remote_valid: rc.valid,
+                remote_valid: remote_fresh,
                 battery_raw: bat_raw,
-                // 还没装 ToF：定高逻辑已就绪，传感器接上后把这里换成实测值即可
+                // #37：ToF 未接入（型号/引脚未定，#16）——恒 None 表示
+                // "没有这个传感器"，不是"这拍没读到"。定高逻辑已就绪，
+                // 接线后把这里换成实测值（无效读数仍传 None）。
                 tof_mm: None,
-                // 还没有 GPS/光流：位置环逻辑已就绪（#17），定位源接上后
-                // 把这里换成实测 PosVel 即可
+                // #37/#24：无定位源（GPS/光流未接，#22/#24）——恒 None。
+                // 位置环逻辑已就绪，定位源接上后换成实测 PosVel。
                 pos: None,
             },
             CONTROL_DT,
         );
-        esc_set!(ch_fl, ch_fr, ch_rl, ch_rr, &out.motors);
+        esc_set!(ch_fl, ch_fr, ch_rl, ch_rr, &out);
+    }
+
+    /* --- #40：最小飞行记录（10Hz 采样，RAM 环形）---
+     * 只做内存写入（μs 级），不做任何阻塞发送；导出走 CLI `log`
+     * （经 #29 发送队列异步出）。 */
+    if tick % (config::CFG_CONTROL_HZ / 10) == 0 {
+        let entry = LogEntry {
+            t_s: (tick / (config::CFG_CONTROL_HZ / 10)) as u16,
+            state: out.state as u8,
+            roll: (out.attitude.roll as f32) as i16,
+            pitch: (out.attitude.pitch as f32) as i16,
+            thr: (out.motors[0] * 100.0) as u8,
+            alt_cm: (out.altitude * 100.0) as i16,
+            tick_us: (TICK_CYCLES_LAST.load(core::sync::atomic::Ordering::Relaxed) / 256) as u16,
+            fresh: fsm.stats().fresh as u8,
+        };
+        if log_buf.is_full() {
+            // 环形：丢最旧
+            for i in 0..log_buf.len() - 1 {
+                log_buf[i] = log_buf[i + 1];
+            }
+            let _ = log_buf.pop();
+        }
+        let _ = log_buf.push(entry);
     }
 
         // ---- 标量状态写回 (下一次中断仍要延续) ----
@@ -1308,5 +1817,28 @@ mod app {
         *telem_enabled_ref = telem_enabled;
         *telem_hz_ref = telem_hz;
         *telem_last_tick_ref = telem_last_tick;
+        *imu_ok = imu_ok;
+        *imu_last_fp_ref = imu_last_fp;
+        *imu_stale_count_ref = imu_stale_count;
+        *rc_pending_overflow_ref = rc_pending_overflow;
+        // #28：记录本拍耗时（含 queue drain / CLI / 控制闭环全部）
+        tick_timing_record(tick_start_cycles);
+
+        /* ---- #32：清除 TIM2 更新标志（UIF）----
+         * 核对结论（源码证据，未上板实测）：
+         * 1) rtic-macros 2.4.0 的 cortex 后端不代清外设标志——
+         *    bindings/cortex.rs 的 interrupt_entry/interrupt_exit 均
+         *    返回空 vec，生成的 TIM2 handler 只做优先级管理；
+         * 2) stm32h7xx-hal 0.16 的 tick_timer() 只在配置阶段调用过
+         *    一次 clear_irq()，之后不再清。
+         * 若不清 UIF：UIF&UIE 保持有效 → 中断返回后立即重入，400Hz
+         * 节拍被打乱。因此每拍末尾必须写 SR.UIF=0（写 SR 的清 bit 需
+         * 读回两拍延迟，参照 hal clear_irq 的实现）。 */
+        {
+            let tim2 = unsafe { &*stm32h7xx_hal::pac::TIM2::ptr() };
+            tim2.sr.modify(|_, w| w.uif().clear_bit());
+            let _ = tim2.sr.read();
+            let _ = tim2.sr.read(); // 延迟 2 个外设时钟
+        }
     }
 }

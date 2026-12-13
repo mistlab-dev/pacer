@@ -66,6 +66,13 @@ pub struct Rig {
     rc_next_frame_t: f32,
     /// 是否有水平定位源（#17：模拟 GPS/光流，回灌 plant 真值）
     pub pos_on: bool,
+    /// #41：可变步长开关。false=固定 DT；true=每拍 DT×[0.9,1.1]
+    /// 伪随机抖动，验证控制与时序输入在非理想节拍下的行为。
+    pub var_dt: bool,
+    /// #41：IMU 丢帧注入。true=每 10 拍丢 1 帧（sample=None），
+    /// 验证丢帧计数与 IMU 失效判定吃到这些输入。
+    pub drop_imu_frames: bool,
+    tick_count: u32,
 }
 
 impl Rig {
@@ -86,6 +93,9 @@ impl Rig {
             rc_frame_period: Some(0.02),
             rc_next_frame_t: 0.0,
             pos_on: true,
+            var_dt: false,
+            drop_imu_frames: false,
+            tick_count: 0,
         }
     }
 
@@ -98,16 +108,30 @@ impl Rig {
 
     /// 跑一拍：采样 → 控制 → 刚体积分
     pub fn tick(&mut self, rc: RemoteCmd, remote_valid: bool, battery_v: f32) -> TickOutput {
-        // issue #8：遥控帧流（默认 50Hz 到达）。rc_frame_period=None 表示
-        // 帧已停止。这里只喂共享新鲜度跟踪器，remote_valid 原样透传，
-        // 丢控行为不变。
-        if let Some(period) = self.rc_frame_period {
-            if self.t >= self.rc_next_frame_t {
-                self.rc_frame();
-                self.rc_next_frame_t = self.t + period;
+        // issue #8/#23/#41：遥控帧流（默认 50Hz 到达）。rc_frame_period=None
+        // 表示帧已停止。remote_valid 不再由场景直接给出——与固件同一套
+        // 新鲜度判定：本拍收到过合法帧 → fresh；否则看帧停是否超窗。
+        // `remote_valid` 形参保留兼容旧调用，但语义改为"帧流开关"：
+        // true=帧流正常（按周期发帧），false=帧流已停。判定在新鲜度。
+        if remote_valid {
+            if let Some(period) = self.rc_frame_period {
+                if self.t >= self.rc_next_frame_t {
+                    self.rc_frame();
+                    self.rc_next_frame_t = self.t + period;
+                }
             }
         }
-        let sample = synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise);
+        // #23：remote_valid = 共享 RemoteFreshness 判定（与固件同源）
+        let rc_fresh = self
+            .rc_freshness
+            .fresh_at((self.t * 1000.0) as u32);
+        // #41：IMU 丢帧注入（每 10 拍丢 1 帧）
+        self.tick_count = self.tick_count.wrapping_add(1);
+        let sample = if self.drop_imu_frames && self.tick_count % 10 == 0 {
+            None
+        } else {
+            Some(synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise))
+        };
         let tof_mm = if self.tof_on { self.plant.tof_mm(&mut self.noise) } else { None };
         // #17：定位源回灌 plant 真值位置/速度（模拟 GPS/光流），可开关
         let pos = if self.pos_on {
@@ -122,9 +146,9 @@ impl Rig {
         };
         let out = self.ctrl.step(
             TickInput {
-                sample: Some(sample),
+                sample,
                 rc,
-                remote_valid,
+                remote_valid: rc_fresh,
                 battery_raw: Some(volts_to_raw(battery_v)),
                 tof_mm,
                 pos,
@@ -135,11 +159,18 @@ impl Rig {
         self.plant.step(&out.motors, DT);
         // issue #8：推进共享新鲜度观测时刻（Rig.t → 毫秒），只作观测
         let _ = self.rc_freshness.on_tick((self.t * 1000.0) as u32);
-        self.t += DT;
+        // #41：可变步长——仿真时间推进带 ±10% 抖动
+        let dt_eff = if self.var_dt {
+            let j = 1.0 + 0.1 * ((self.tick_count % 7) as f32 - 3.0) / 3.0;
+            DT * j
+        } else {
+            DT
+        };
+        self.t += dt_eff;
         if !self.seen.contains(&out.state) {
             self.seen.push(out.state);
         }
-        let thrust = out.motors.iter().sum::<f32>() / 4.0;
+        let thrust = out.motors[..out.num_motors.min(4)].iter().sum::<f32>() / 4.0;
         if (self.ctrl.ticks % RECORD_EVERY) == 0 {
             let rc_fresh = self.rc_freshness.fresh_at((self.t * 1000.0) as u32);
             self.frames.push(Frame {
@@ -333,19 +364,34 @@ pub fn battery_low() -> Report {
     }
 }
 
-/// 信号丢失：遥控帧断了，必须自动降落
+/// 信号丢失：遥控帧停发（走新鲜度判定，#23/#41）。
+/// 失联后**不降落**（#7，Tian：「不能没遥控直接降落啊」）——保持
+/// Flying 等待（#15，等待时长未定），断开沿上报 RemoteLostHold。
 pub fn signal_lost() -> Report {
     let mut r = Rig::new();
     r.arm_and_takeoff();
     r.run(1.0, fly_pose(), true, bat_ok());
-    let out = r.tick(fly_pose(), false, bat_ok());
-    let ok = out.state == FlightState::Landing
-        && out.safety_ev == Some(SafetyEvent::SignalLostLand);
-    let _ = r.run(6.0, idle_pose(), false, bat_ok());
+    // #41：停发走新鲜度——不再由场景直接把 remote_valid 写 false，
+    // 与固件同一判定（帧停超窗 → fresh=false → remote_valid=false）
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    // 断开沿已被状态机观测到（等待阶段的入口标志）
+    let lost_observed = r.ctrl.flight.remote_lost;
+    let ok = r.last.state == FlightState::Flying && lost_observed;
     Report {
         name: "signal",
         ok,
-        detail: format!("丢帧后 {:?} → 最终 {:?}", FlightState::Landing, r.last.state),
+        detail: format!(
+            "失联不降落(保持 Flying)={}, 失联已观测={}(等待后返航见 #15), 最终 {:?}",
+            r.last.state == FlightState::Flying,
+            lost_observed,
+            r.last.state
+        ),
         frames: r.frames,
     }
 }
@@ -689,10 +735,9 @@ pub fn land_tof_recover() -> Report {
     }
 }
 
-/// issue #8：遥控帧新鲜度观测（共享 RemoteFreshness 判定，仿真/固件同源）。
+/// issue #8/#23：遥控帧新鲜度（共享 RemoteFreshness 判定，仿真/固件同源）。
 /// 帧流正常 → fresh=true；帧流停掉 → 超过新鲜窗口后 fresh=false。
-/// 关键边界：不喂 remote_valid=false，丢控行为（issue #7 的立即降落）
-/// 完全不变——飞机照常按原逻辑飞行。
+/// #23 起 fresh 直接决定 remote_valid（#7 后失联不降落：进入等待阶段）。
 pub fn remote_freshness() -> Report {
     let mut r = Rig::new();
     r.arm_and_takeoff();
@@ -700,13 +745,13 @@ pub fn remote_freshness() -> Report {
     let fresh_while_streaming = r.frames.iter().rev().take(5).all(|f| f.rc_fresh);
     let fresh_direct = r.rc_freshness.fresh_at((r.t * 1000.0) as u32);
 
-    // 帧流停止（不碰 remote_valid！）
+    // 帧流停止（不碰 remote_valid！判定走新鲜度）
     r.rc_frame_period = None;
     // 跑过新鲜窗口
     let window_ms = pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0;
     r.run(window_ms + 0.5, fly_pose(), true, bat_ok());
     let stale_after_stop = !r.rc_freshness.fresh_at((r.t * 1000.0) as u32);
-    // 丢控行为未被触碰：飞控没有收到 remote_valid=false，不应进 Landing
+    // #7：失联后不降落——状态保持 Flying（等待阶段，等待后返航见 #15）
     let still_flying = r.last.state == FlightState::Flying;
     // 观测字段也反映不新鲜
     let frame_stale = r.frames.last().map(|f| !f.rc_fresh).unwrap_or(false);
@@ -726,8 +771,55 @@ pub fn remote_freshness() -> Report {
         name: "rc_fresh",
         ok,
         detail: format!(
-            "帧流中 fresh={}, 停帧后 stale={}, 恢复后 fresh={}, 丢控行为未变(未进降落)={}, 观测字段同步={}",
+            "帧流中 fresh={}, 停帧后 stale={}, 恢复后 fresh={}, 失联不降落(保持 Flying)={}, 观测字段同步={}",
             fresh_direct, stale_after_stop, fresh_after_resume, still_flying, frame_stale
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #41：时序与输入链路压力——可变步长 + IMU 丢帧 + 遥控停发
+/// 一次注入，看控制与失联判定是否吃到这些输入。
+/// 仿真通过只说明对应逻辑正确，不代表真机时序合格。
+pub fn timing_input_stress() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+
+    // 1) 可变步长：±10% 抖动飞行 1s，必须保持闭环稳定
+    r.var_dt = true;
+    r.run(1.0, fly_pose(), true, bat_ok());
+    let stable_var_dt = r.last.state == FlightState::Flying
+        && r.last.attitude.roll.abs() < 30.0;
+
+    // 2) IMU 丢帧：每 10 拍丢 1 帧，丢帧计数必须增长（控制链吃到输入）
+    r.var_dt = false;
+    r.drop_imu_frames = true;
+    let frames_before = r.ctrl.imu_miss;
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let miss_grew = r.ctrl.imu_miss > frames_before;
+    let still_flying_drops = r.last.state == FlightState::Flying; // 每帧率 < MISS_LIMIT，不误判失效
+    r.drop_imu_frames = false;
+
+    // 3) 遥控停发：走新鲜度判定（帧停超窗 → 失联），失联不降落（#7）
+    r.rc_frame_period = None;
+    let window_ms = pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0;
+    r.run(window_ms + 0.2, fly_pose(), true, bat_ok());
+    let lost_detected = r.ctrl.flight.remote_lost && !r.rc_freshness.fresh();
+    let not_landed = r.last.state == FlightState::Flying;
+
+    // 恢复
+    r.rc_frame_period = Some(0.02);
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let recovered = r.rc_freshness.fresh();
+
+    let ok = stable_var_dt && miss_grew && still_flying_drops && lost_detected && not_landed && recovered;
+    Report {
+        name: "stress",
+        ok,
+        detail: format!(
+            "变步长稳定={}, 丢帧计数增长={}且未误判失效={}, 失联已检出={}且不降落={}, 恢复新鲜={}",
+            stable_var_dt, miss_grew, still_flying_drops, lost_detected, not_landed, recovered
         ),
         frames: r.frames,
     }
@@ -749,8 +841,9 @@ pub fn all() -> Vec<fn() -> Report> {
         land_with_climb_speed,
         land_without_tof,
         land_tof_recover,
-pos_hold_wind_reject,
+        pos_hold_wind_reject,
         remote_freshness,
+        timing_input_stress,
     ]
 }
 

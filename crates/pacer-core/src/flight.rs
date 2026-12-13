@@ -4,7 +4,9 @@
 //! 安全链 (ctrl/rx 双层):
 //!   1. 倾斜保护: tilt > max_tilt_emergency → EMERGENCY 停机
 //!   2. 电池低压: CRITICAL → 自动降落; WARNING → LED 快闪
-//!   3. 信号丢失: > no_signal_timeout → 自动降落
+//!   3. 信号丢失: 不再立刻降落（#7）。失联先保持等待（#15），等待
+//!      时长未定；联系不上的自动返航待 GPS 家点+坐标换算+位置控制
+//!      接通后实现。
 //!   4. 自动降落: 油门按 CFG_LANDING_DESCENT_RATE 递减 → 触地停机
 //!   5. 摇杆解锁: 油门低位+yaw左满 持续 CFG_ARM_STICK_TIMEOUT_SEC (含 IMU/水平检查)
 //!   6. 上锁: 油门低位+yaw右满
@@ -71,6 +73,11 @@ pub struct FlightManager {
     pub imu_ok: bool,
     /// 遥控是否已连接 (信号新鲜)
     pub remote_connected: bool,
+    /// #15/#23：失联已上报（断开沿用）。失联后保持当前状态等待，
+    /// 不降落；等待后的自动返航待 #14/#27/#24 接通后实现。
+    pub remote_lost: bool,
+    /// #39：异常复位后未确认，禁止解锁（串口/摇杆都拦）
+    pub arm_locked: bool,
 }
 
 impl Default for FlightManager {
@@ -90,6 +97,8 @@ impl FlightManager {
             rc: RemoteCmd::default(),
             imu_ok: false,
             remote_connected: false,
+            remote_lost: false,
+            arm_locked: false,
         }
     }
 
@@ -134,11 +143,20 @@ impl FlightManager {
             self.begin_landing(current_throttle);
             return Some(SafetyEvent::BatteryCriticalLand);
         }
-        /* 3. 信号丢失 */
+        /* 3. 信号丢失（#7/#15/#23 改造）：
+         * 旧的"遥控一断开立刻进 Landing"已按产品要求移除——Tian：
+         * 「不能没遥控直接降落啊」「没遥控多等会，实在联系不上应该
+         * 自动返航啊」。失联后不降落、不原地转动作：保持当前状态
+         * （等待阶段），只在断开沿上报事件供地面观测。等待多久
+         * 尚未定（不写死秒数）；等待后自动返航需要 #14 GPS 家点 +
+         * #27 坐标换算 + #24 位置控制接到固件后才能实现（见 #15）。 */
         if !self.remote_connected && self.state == FlightState::Flying {
-            self.state = FlightState::Landing;
-            self.begin_landing(current_throttle);
-            return Some(SafetyEvent::SignalLostLand);
+            if !self.remote_lost {
+                self.remote_lost = true;
+                return Some(SafetyEvent::RemoteLostHold);
+            }
+        } else if self.remote_connected {
+            self.remote_lost = false;
         }
         /* 4. IMU 失效 (#12)：飞行中姿态反馈不可信时继续盲飞是
          * 无保护状态。降落的闭环/降级路径同样依赖姿态反馈，
@@ -209,6 +227,9 @@ impl FlightManager {
         if self.state != FlightState::Disarmed {
             return ArmResult::Rejected(ArmRejectReason::NotDisarmed);
         }
+        if self.arm_locked {
+            return ArmResult::Rejected(ArmRejectReason::ResetLock);
+        }
         if !self.imu_ok {
             return ArmResult::Rejected(ArmRejectReason::ImuFault);
         }
@@ -236,12 +257,14 @@ impl FlightManager {
     ) -> Option<FlightEvent> {
         let rc = self.rc;
 
-        /* 解锁: 油门低位 + yaw 左满 + 持续 + IMU 正常 + 遥控已连接 */
+        /* 解锁: 油门低位 + yaw 左满 + 持续 + IMU 正常 + 遥控已连接
+         * + #39 异常复位锁未置位 */
         if self.state == FlightState::Disarmed
             && rc.throttle < CFG_STICK_THROTTLE_LOW
             && rc.yaw < CFG_STICK_YAW_LEFT
             && self.imu_ok
             && self.remote_connected
+            && !self.arm_locked
             && battery != crate::battery::BatteryStatus::Critical
             && stick_hold_ms >= (CFG_ARM_STICK_TIMEOUT_SEC * 1000.0) as u32
         {
@@ -299,7 +322,11 @@ impl FlightManager {
 pub enum SafetyEvent {
     TiltEmergency,
     BatteryCriticalLand,
-    SignalLostLand,
+    /// #7/#15/#23：遥控帧已停（失联）。不降落（Tian：不能没遥控直接
+    /// 降落），保持当前状态进入等待；等待时长未定，等待后的自动返航
+    /// 待 GPS 家点 + 坐标换算 + 位置控制接通后实现。事件只在断开沿
+    /// 出现一拍。
+    RemoteLostHold,
     /// #12：飞行中 IMU 连续失效（姿态反馈不可信，继续盲飞）。
     /// 进入 Emergency（电机停、姿态控制禁用），不走降落——
     /// 闭环/慢降路径同样依赖姿态反馈，IMU 没了降不了。
@@ -324,6 +351,8 @@ pub enum ArmRejectReason {
     RemoteLost,
     BatteryCritical,
     Tilted,
+    /// #39：上次异常复位（看门狗/HardFault）后未确认，禁止解锁
+    ResetLock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,13 +411,42 @@ mod tests {
         assert!((f.land_throttle - CFG_HOVER_THROTTLE).abs() < 1e-6);
     }
 
+    /// #7：失联不得立刻降落（Tian：「不能没遥控直接降落啊」）。
+    /// 断开沿只上报 RemoteLostHold 观测事件，状态保持 Flying 等待
+    /// （等待时长未定；等待后的返航见 #15）。
     #[test]
-    fn signal_lost_auto_land() {
+    fn remote_lost_does_not_land() {
         let mut f = flying();
         f.remote_connected = false;
         let ev = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
-        assert_eq!(ev, Some(SafetyEvent::SignalLostLand));
-        assert_eq!(f.state, FlightState::Landing);
+        assert_eq!(ev, Some(SafetyEvent::RemoteLostHold));
+        assert_eq!(f.state, FlightState::Flying, "失联不得立刻降落");
+        // 失联持续：不再重复上报，也不降
+        let ev2 = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
+        assert_eq!(ev2, None);
+        assert_eq!(f.state, FlightState::Flying);
+    }
+
+    /// #15：失联恢复（遥控重新连接）后 remote_lost 复位，再次失联
+    /// 能重新上报
+    #[test]
+    fn remote_lost_edge_rearms_after_reconnect() {
+        let mut f = flying();
+        f.remote_connected = false;
+        assert_eq!(
+            f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5),
+            Some(SafetyEvent::RemoteLostHold)
+        );
+        f.remote_connected = true;
+        assert_eq!(
+            f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5),
+            None
+        );
+        f.remote_connected = false;
+        assert_eq!(
+            f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5),
+            Some(SafetyEvent::RemoteLostHold)
+        );
     }
 
     #[test]
