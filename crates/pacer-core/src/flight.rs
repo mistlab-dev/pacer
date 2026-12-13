@@ -85,6 +85,7 @@ impl FlightManager {
     /// 刹车偏置不在此处应用——切入时尚不知道走闭环还是降级，由
     /// landing_step 首拍按需应用（land_brake_applied）。
     pub fn begin_landing(&mut self, current_throttle: f32) {
+        self.land_timer = 0.0;
         self.land_throttle = crate::math_util::clampf(
             current_throttle,
             crate::config::CFG_LAND_START_THROTTLE_MIN,
@@ -276,6 +277,25 @@ mod tests {
         let ev = f.check_safety(55.0, 35.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
         assert_eq!(ev, Some(SafetyEvent::TiltEmergency));
         assert_eq!(f.state, FlightState::Emergency);
+    }
+
+    /// 回归：第二次降落不得继承上一次的 land_timer
+    /// （不清零的话第一次累计 25s，二次切入 5s 就触发 30s 超时空中停桨）
+    #[test]
+    fn second_landing_resets_timer() {
+        let mut f = flying();
+        f.state = FlightState::Landing;
+        f.land_timer = 25.0;
+        // 第二次切入（真实流程：上一次降落结束→重新起飞→再切入）：
+        // begin_landing 必须把计时清零
+        f.begin_landing(0.5);
+        assert_eq!(f.land_timer, 0.0);
+        // 切入后跑满远小于 30s 的窗口不得触发超时
+        let dt = CFG_CONTROL_DT;
+        for _ in 0..((10.0 / dt) as usize) {
+            let _ = f.landing_step(dt);
+            assert_eq!(f.state, FlightState::Landing, "10s 内不得超时停桨");
+        }
     }
 
     #[test]

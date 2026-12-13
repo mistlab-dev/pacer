@@ -224,19 +224,30 @@ impl ControlLoop {
                     if !self.alt_hold.enabled || !self.alt_hold.landing {
                         self.alt_hold.start_landing(self.alt_est.z);
                     }
-                    alt_hold_active = true;
-                    let thr = self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt);
-                    if self.alt_est.z < LAND_TOUCHDOWN_M && self.alt_est.vz <= 0.05 {
-                        /* 触地：ToF 高度贴地且不再下降 → 停机 */
+                    /* 超时兜底与降级路径同一把尺：闭环不走 landing_step，
+                     * 不加这条的话 ToF 卡在量程内某高度（如恒 2.5m）时
+                     * 会永远悬置在 Landing 状态。 */
+                    self.flight.land_timer += dt;
+                    if self.flight.land_timer > crate::config::CFG_LAND_TIMEOUT_SEC {
                         self.flight.state = FlightState::Disarmed;
                         self.alt_hold.disengage();
                         self.att_ctrl.set_enabled(false);
                         self.mixer.disarm();
                     } else {
-                        self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
-                        let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                        let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
-                        motors = m.motor;
+                        alt_hold_active = true;
+                        let thr = self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt);
+                        if self.alt_est.z < LAND_TOUCHDOWN_M && self.alt_est.vz <= 0.05 {
+                            /* 触地：ToF 高度贴地且不再下降 → 停机 */
+                            self.flight.state = FlightState::Disarmed;
+                            self.alt_hold.disengage();
+                            self.att_ctrl.set_enabled(false);
+                            self.mixer.disarm();
+                        } else {
+                            self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
+                            let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                            let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
+                            motors = m.motor;
+                        }
                     }
                 } else {
                     /* ToF 失效降级：开环慢降（油门从悬停递减，参考 PX4
@@ -590,5 +601,96 @@ mod tests {
         assert_eq!(c.state(), FlightState::Emergency, "不足 2s 不该恢复");
         run(&mut c, clear_pose, 0.3);
         assert_eq!(c.state(), FlightState::Disarmed);
+    }
+
+    /// 闭环降落（ToF 有效）卡在量程内某高度（恒 2.5m）时触地判据永不
+    /// 满足，超过 CFG_LAND_TIMEOUT_SEC 必须强制停桨——闭环不走
+    /// landing_step，超时兜底要单独立在闭环分支。
+    #[test]
+    fn closed_loop_landing_timeout_forces_disarm() {
+        let mut c = ControlLoop::new();
+        c.set_imu_ok(true);
+        run(&mut c, arm_pose(), 3.1);
+        run(&mut c, fly_pose(), 0.5);
+        assert_eq!(c.state(), FlightState::Flying);
+
+        // ToF 恒 2.5m：估计器有效，但触地判据永远不满足
+        let tof_stuck = TickInput {
+            sample: Some(level_sample()),
+            rc: RemoteCmd::default(),
+            remote_valid: true,
+            battery_raw: Some(bat_ok()),
+            tof_mm: Some(2500),
+        };
+        // 先让估计器初始化并判有效，同时收油门切入降落
+        let mut saw_valid = false;
+        let mut saw_landing = false;
+        for _ in 0..400 {
+            let out = c.step(tof_stuck, DT);
+            saw_valid |= c.alt_est.valid;
+            saw_landing |= out.state == FlightState::Landing;
+        }
+        assert!(saw_valid, "ToF 应判有效");
+        assert!(saw_landing, "应切入降落");
+        assert_eq!(c.state(), FlightState::Landing);
+
+        // 跑满超时窗口：必须 disarm 且电机全停（与降级路径同一把尺）
+        let total = crate::config::CFG_LAND_TIMEOUT_SEC + 2.0;
+        let n = ((total / DT).ceil()) as u32;
+        let mut disarmed_at: Option<f32> = None;
+        let mut t = 400.0 * DT;
+        for _ in 0..n {
+            t += DT;
+            let out = c.step(tof_stuck, DT);
+            if disarmed_at.is_none() && out.state == FlightState::Disarmed {
+                disarmed_at = Some(t);
+                assert!(
+                    out.motors.iter().all(|m| *m == 0.0),
+                    "超时停桨后电机必须全停"
+                );
+            }
+        }
+        let t_dis = disarmed_at.expect("闭环降落超时必须强制 disarm");
+        assert!(
+            t_dis > crate::config::CFG_LAND_TIMEOUT_SEC - 1.5
+                && t_dis < crate::config::CFG_LAND_TIMEOUT_SEC + 1.5,
+            "停桨时刻 {} 应在 30s 附近（切入时刻起算）",
+            t_dis
+        );
+    }
+
+    /// 回归：第二次切入降落不继承上一次的 land_timer
+    /// （否则第一次累计 25s，二次切入 5s 即触发超时空中停桨）
+    /// 流程：降落→超时 disarm→重新解锁→起飞→二次降落。
+    #[test]
+    fn second_landing_does_not_inherit_timer() {
+        let mut c = ControlLoop::new();
+        c.set_imu_ok(true);
+        run(&mut c, arm_pose(), 3.1);
+        run(&mut c, fly_pose(), 0.5);
+        assert_eq!(c.state(), FlightState::Flying);
+
+        // 第一次切入降落，累计一段时间计时器
+        run(&mut c, RemoteCmd::default(), 5.0);
+        assert_eq!(c.state(), FlightState::Landing);
+        assert!(c.flight.land_timer > 4.0, "计时器应已累计");
+        // 超时兜底 → disarm（模拟第一次降落结束的唯一自动路径）
+        run(&mut c, RemoteCmd::default(), 30.0);
+        assert_eq!(c.state(), FlightState::Disarmed);
+
+        // 重新解锁 + 起飞
+        run(&mut c, arm_pose(), 3.1);
+        run(&mut c, fly_pose(), 0.5);
+        assert_eq!(c.state(), FlightState::Flying);
+
+        // 第二次切入：计时必须从零起算，短时间内不得超时停桨
+        run(&mut c, RemoteCmd::default(), 5.0);
+        assert_eq!(c.state(), FlightState::Landing, "第二次应正常切入降落");
+        assert!(
+            c.flight.land_timer < 6.0,
+            "land_timer 未清零，第二次切入继承了旧计时 {}",
+            c.flight.land_timer
+        );
+        assert_eq!(c.state(), FlightState::Landing, "5s 内不得超时停桨");
     }
 }
