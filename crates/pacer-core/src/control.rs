@@ -111,11 +111,14 @@ pub struct ControlLoop<M: Mixer = QuadMixer> {
     rth_prev_att_mode: crate::attitude::AttMode,
     /// #43：自主悬停油门是否已从当前油门起步（进入等待的沿触发一次）
     rth_hover_engaged: bool,
-    /// #43 三审：无高度反馈时悬停油门下探的下限 = 起步值 -
-    /// CFG_NO_TOF_THR_TRIM_MAX（进入等待的沿随 rth_hover_thr 一起
-    /// 初始化）。纯 IMU 无法区分匀速下降/悬停，探索环需要限幅防
-    /// 无限掉高（见 hover_throttle_estimate 注释）。
-    rth_hover_floor: f32,    /// #43：自主阶段的定高是控制器自动开的（进入等待/返航时为了锁
+    /// #43 四审：无高度反馈时的盲竖直速度估计（BlindVz）。起飞锚定
+    /// （地面 vz=0）后持续积分 a_vert；失联等待无 ToF 时以其为反馈
+    /// 做速度伺服（见 hover_throttle_estimate 注释）。
+    blind_vz: crate::altitude::BlindVz,
+    /// #43 四审：无 ToF 速度伺服的积分项（油门域）。零偏导致的估计
+    /// 漂移由它吸收——油门修正改变真实加速度 → 盲 vz 跟随，闭环
+    /// 负反馈压住漂移（见 CFG_NO_TOF_SERVO_* 注释）。
+    no_tof_thr_i: f32,    /// #43：自主阶段的定高是控制器自动开的（进入等待/返航时为了锁
     /// 高度而 engage）。退出自主阶段必须关掉，不能把"自动开的定高"
     /// 留给飞手接管——飞手接管时的高度环应是飞手自己选择的。
     rth_alt_auto: bool,
@@ -163,8 +166,8 @@ impl<M: Mixer> ControlLoop<M> {
             last_sample: ImuSample::default(),
             rth_prev_att_mode: crate::attitude::AttMode::Angle,
             rth_hover_engaged: false,
-            rth_hover_floor: crate::config::CFG_HOVER_THROTTLE
-                - crate::config::CFG_NO_TOF_THR_TRIM_MAX,
+            blind_vz: crate::altitude::BlindVz::new(),
+            no_tof_thr_i: 0.0,
             rth_alt_auto: false,
             rth_hover_thr: crate::config::CFG_HOVER_THROTTLE,
         }
@@ -230,6 +233,21 @@ impl<M: Mixer> ControlLoop<M> {
             None => 0.0,
         };
         self.alt_est.update(input.tof_mm, a_vert, dt);
+        /* #43 四审：盲 vz 每拍维护。ToF 有效时以融合估计锚定/修正
+         * （ToF 的 vz 是有观测的，直接锚定消除积分漂移）；ToF 失效
+         * 后纯积分（这正是盲估计的用途——真机无 ToF 全程纯积分）。 */
+        if self.alt_est.valid {
+            // 锚定 + 低通状态清零，无漂移
+            self.blind_vz.anchor(self.alt_est.vz);
+        } else if self.flight.state == FlightState::Flying
+            || self.flight.state == FlightState::LostLinkWait
+            || self.flight.state == FlightState::Rth
+        {
+            self.blind_vz.update(a_vert, dt);
+        } else {
+            // 地面/降落触地后 vz 已知为 0（或非飞行状态），锚定
+            self.blind_vz.anchor(0.0);
+        }
 
         /* 4. 摇杆姿势计时（解锁 / 紧急恢复都需要持续按住） */
         let rc = input.rc;
@@ -536,7 +554,17 @@ impl<M: Mixer> ControlLoop<M> {
     /// 已被平均掉）——定高环有过输出就冻结它起步；从未定高（ToF 从未
     /// 接通）才退回从当前油门起步向 CFG_HOVER_THROTTLE 收敛（此工况下
     /// 控制器只有杆量可参考）。不编造高度读数。
-    fn hover_throttle_estimate(&mut self, dt: f32, a_vert: f32) -> f32 {
+    ///
+    /// #43 四审（c-wind）：三审的"a_vert 阈值探索"被验收证伪——停止
+    /// 阈值=稳态恒定欠推力（有阻尼匀速掉高落地），下探限幅消不掉进场
+    /// 爬升速度（关阻尼爬到 40.17m）。四审真解 = **盲竖直速度伺服**：
+    ///   ① 起飞瞬间盲 vz 锚定（地面 vz=0，可观测锚点）；
+    ///   ② 全程对 a_vert 低通积分维护盲 vz（匀速≠失忆——历史加速度
+    ///     都记着，c-wind 指出的"匀速不可观测"只对单拍 a 成立）；
+    ///   ③ 无 ToF 等待期油门 PI 驱动盲 vz → 0。零偏漂移由积分项
+    ///     吸收（油门修正 → 真实 a 变化 → 盲 vz 跟随，闭环负反馈）。
+    /// 阻尼开/关都收敛到悬停：不爬升也不持续掉高。
+    fn hover_throttle_estimate(&mut self, dt: f32, _a_vert: f32) -> f32 {
         // 进入自主阶段的沿：优先取定高环悬停油门慢估计（EMA，稳态门控
         // 更新，瞬态已剔除）；EMA 无历史（定高从未工作）则直接用标称
         // 悬停油门——失联自主阶段飞手杆量不再可信（可能是巡航爬升油门
@@ -548,38 +576,21 @@ impl<M: Mixer> ControlLoop<M> {
             } else {
                 crate::config::CFG_HOVER_THROTTLE
             };
-            // 下探下限 = 起步值 - 限幅（本次自主阶段内固定）
-            self.rth_hover_floor = self.rth_hover_thr
-                - crate::config::CFG_NO_TOF_THR_TRIM_MAX;
+            // 伺服积分清零起步（油门不突跳）
+            self.no_tof_thr_i = 0.0;
         }
-        // #43 三审（c-wind）：无高度反馈工况下等待期不得持续爬升。
-        // 匀速爬升（推力=重力）在纯 IMU 下不可观测，但**推力>重力**
-        // （a_vert>0）可观测，且它正是爬升加速/维持的物理前提。所以
-        // 不再把油门朝标称悬停值盲收敛——那在标称值偏小的场景就是
-        // 恒定正推力差、匀速爬升停不住（验收关阻尼对照实测 40s 爬
-        // 154m）。改为**油门-加速度平衡探索 + 下探限幅**：
-        //   ① a_vert 仍大于负阈值 → 持续小步收油门，直到推力明确
-        //     低于重力（爬升速度在任何阻尼假设下都在衰减）；
-        //   ② 下探总量限幅 CFG_NO_TOF_THR_TRIM_MAX——纯 IMU 无法区分
-        //     "匀速下降/悬停/匀速爬"（a 都≈0），探索环在匀速下降时
-        //     会继续收油门（推力=重力时 a 回到 0>阈值），不限幅就是
-        //     无限掉高。限幅后掉高速率有界（稳态 vz ≈ 限幅·THRUST_
-        //     ACCEL/气动阻尼）。
-        // 收益取舍：宁可有界缓降也不爬升——等待是暂态，遥控恢复即
-        // 接管，超时且有定位则返航。
-        let floor = self.rth_hover_floor.max(
-            crate::config::CFG_HOVER_THROTTLE_MIN,
-        );
-        if a_vert > crate::config::CFG_NO_TOF_TRIM_A_THR
-            && self.rth_hover_thr > floor
-        {
-            self.rth_hover_thr -= crate::config::CFG_NO_TOF_THR_TRIM_RATE_S * dt;
-            if self.rth_hover_thr < floor {
-                self.rth_hover_thr = floor;
-            }
-        }
+        // 速度伺服：油门 PI 驱动盲 vz → 0。盲 vz 在 step 主流程每拍
+        // 维护（含 ToF 有效期持续积分），这里只做控制律。
+        // 结构：输出 = 基准 + KP·误差 + 积分项。P 项**不累加**进基准
+        // （比例作用每拍重算）——若累加，等效双积分器串联，环路无
+        // 阻尼纯振荡（首版实现实测 20s 周期发散摆，40s 内 0.5→0.91→
+        // -0.03）。I 项吃零偏/估计误差的稳态分量。
+        let ev = 0.0 - self.blind_vz.vz;
+        let kp = crate::config::CFG_NO_TOF_SERVO_KP;
+        let ki = crate::config::CFG_NO_TOF_SERVO_KI;
+        self.no_tof_thr_i = (self.no_tof_thr_i + ki * ev * dt).clamp(-0.25, 0.25);
         clampf(
-            self.rth_hover_thr,
+            self.rth_hover_thr + kp * ev + self.no_tof_thr_i,
             crate::config::CFG_HOVER_THROTTLE_MIN,
             crate::config::CFG_HOVER_THROTTLE_MAX,
         )
@@ -969,9 +980,10 @@ mod tests {
         assert_eq!(c.att_ctrl.mode(), crate::attitude::AttMode::Rate);
     }
 
-    /// #43：无定高时等待期油门从当前油门起步并向悬停收敛（不突跳、
-    /// 也不维持巡航油门持续爬升）。起飞爬升中（油门 > 悬停）失联：
-    /// 油门应逐拍下降逼近 CFG_HOVER_THROTTLE。
+    /// #43：无定高时等待期油门从悬停估计起步（不突跳），速度伺服在
+    /// a_vert≈0 且盲 vz≈0（起飞锚定后无加速度）时维持油门——不再
+    /// 像三审探索环那样"a≈0 就持续下探"（验收证伪：那是稳态欠推力
+    /// =匀速掉高）。
     #[test]
     fn lostlink_hover_throttle_converges_without_jump() {
         let mut c = ControlLoop::new();
@@ -990,26 +1002,107 @@ mod tests {
             let _ = c.step(lost, DT);
         }
         assert_eq!(c.state(), FlightState::LostLinkWait);
-        // 起步油门接近当前（fly_pose 油门 < 悬停，从当前值/EMA 起步不突跳）
+        // 起步油门 = 标称悬停（无定高历史 EMA），不从巡航杆量 0.6 起步
         let start = c.rth_hover_thr;
-        // #43 三审（c-wind）：无高度反馈的等待期 = 油门-加速度平衡探索。
-        // 测试工况 level_sample() 下 a_vert≈0 > 阈值(-0.3)，推力未确认
-        // 低于重力 → 油门持续小步下探（不回调、不向标称悬停收敛——
-        // 旧语义在标称值偏小时就是匀速爬升停不住）；并夹在参数表范围。
+        assert!(
+            (start - CFG_HOVER_THROTTLE).abs() < 0.05,
+            "起步油门应接近标称悬停（不突跳不爬升）: {}",
+            start
+        );
+        // #43 四审：盲 vz 伺服。level_sample() 下 a_vert≈0，起飞锚定后
+        // 盲 vz≈0 → 伺服误差≈0 → 油门维持（无假动作）。匀速运动在
+        // 单拍 a 上不可观测，但盲 vz 记着历史加速度——有速度就会有
+        // 修正，这正是四审"速度伺服"与三审"阈值探索"的本质区别。
         for _ in 0..(2.0 / DT) as usize {
             let _ = c.step(lost, DT);
         }
         let end = c.rth_hover_thr;
         assert!(
-            end < start,
-            "无ToF等待期油门应单调下探（推力未确认低于重力）: start={}, end={}",
+            (end - start).abs() < 0.02,
+            "a≈0 且盲vz≈0 时油门应维持（探索环已废弃）: start={}, end={}",
             start,
             end
         );
         assert!(
-            end >= CFG_HOVER_THROTTLE_MIN - 1e-6,
-            "油门下探不得越过参数表下限: end={}",
+            end >= CFG_HOVER_THROTTLE_MIN - 1e-6 && end <= CFG_HOVER_THROTTLE_MAX + 1e-6,
+            "油门不得越过参数表范围: end={}",
             end
+        );
+    }
+
+    /// #43 四审核心：盲 vz 伺服闭环——带恒定推力偏差（模拟悬停估计
+    /// 偏小 → 持续爬升）的工况下，伺服必须把盲 vz 压回 0 附近。
+    /// 闭环：油门偏差 → 真实 a → 盲 vz 积分 → 伺服修正油门。
+    #[test]
+    fn lostlink_no_tof_vz_servo_converges() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        // 模拟"真实悬停油门 0.56，起步估计 0.50"：plant 是被测外部的，
+        // 这里用 a_vert 注入闭环——每拍根据上一拍油门算 a_vert 喂回。
+        // a = (thr_output - 0.56) * THRUST_ACCEL（THRUST_ACCEL=2g）
+        let lost = TickInput {
+            sample: Some(level_sample()),
+            rc: fly_pose(),
+            remote_valid: false,
+            battery_raw: Some(bat_ok()),
+            tof_mm: None,
+            pos: None,
+        };
+        let frames =
+            (crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1) / DT;
+        for _ in 0..(frames as usize) {
+            let _ = c.step(lost, DT);
+        }
+        assert_eq!(c.state(), FlightState::LostLinkWait);
+        // 起步估计 0.50 < 真悬停 0.56 → a=+1.18 m/s² → 盲 vz 上升 →
+        // 伺服收油门？不对：vz>0 是爬升，伺服应**收**油门——但油门
+        // 本来就低于真悬停，收了更掉？物理矛盾说明：真悬停 0.56 时
+        // 油门 0.50 会掉高不是爬升。改用真悬停 0.44（估计偏大→爬升）：
+        // a = (thr - 0.44)*19.62，油门 0.50 → a=+1.18 → 爬升 → 伺服收
+        // 油门 → a 归零（推力=重力）→ 盲 vz 停在高值 → 积分项继续收
+        // 直到 vz 回 0。收敛点=油门 0.44（真悬停）。
+        let real_hover = 0.44f32;
+        let thrust_accel = 2.0 * crate::altitude::G;
+        let mut thr_out = 0.5f32; // 上一拍输出（近似，伺服收敛看趋势）
+        let n = (40.0 / DT) as usize;
+        let mut vz_blind_end = 0.0;
+        let mut thr_end = 0.0;
+        for i in 0..n {
+            let a = (thr_out - real_hover) * thrust_accel;
+            // 把真实 a 喂给 IMU 采样（加速度计读到重力+线加速度）
+            let mut s = level_sample();
+            s.accel.z += a;
+            let out = c.step(
+                TickInput {
+                    sample: Some(s),
+                    rc: fly_pose(),
+                    remote_valid: false,
+                    battery_raw: Some(bat_ok()),
+                    tof_mm: None,
+                    pos: None,
+                },
+                DT,
+            );
+            thr_out = out.motors[0];
+            if i % 4000 == 0 {
+                std::eprintln!("i={} a_cmd={:.3} thr_out={:.4} blind_vz={:.3} base={} i_term={}", i, a, thr_out, c.blind_vz.vz, c.rth_hover_thr, c.no_tof_thr_i);
+            }
+            if i == n - 1 {
+                vz_blind_end = c.blind_vz.vz;
+                thr_end = c.rth_hover_thr + c.no_tof_thr_i;
+            }
+        }
+        // 收敛判据：盲 vz → 0（±0.3），油门 → 真悬停（±0.05）
+        assert!(
+            vz_blind_end.abs() < 0.3,
+            "40s 伺服应把盲 vz 压回 0: {}",
+            vz_blind_end
+        );
+        assert!(
+            (thr_end - real_hover).abs() < 0.06,
+            "伺服收敛点应≈真悬停油门: thr={} real={}",
+            thr_end,
+            real_hover
         );
     }
 

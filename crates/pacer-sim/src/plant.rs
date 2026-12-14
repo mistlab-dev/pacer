@@ -121,14 +121,22 @@ impl Plant {
         /* 高度：平均推力越过悬停点才上升（四旋翼取前 4 路） */
         let avg: f32 = self.motors[..4].iter().sum::<f32>() / 4.0;
         let acc = (avg - HOVER_THRUST) * THRUST_ACCEL + self.dist_az;
-        self.az_lin = acc;
         self.vz += acc * dt;
         /* 竖直气动阻尼（VERTICAL_DAMPING 注释）。
          * #43 三审：v_damping_on=false = c-wind 对照实验工况（关阻尼、
-         * 其余不变），用于证明无 ToF 等待不爬升来自控制层。 */
+         * 其余不变），用于证明无 ToF 等待不爬升来自控制层。
+         * #43 四审：阻尼必须并入 az_lin——IMU 造数（synth_sample）回灌
+         * 的是 az_lin，阻尼是真实竖直加速度的一部分；漏掉则 accel 计
+         * 系统性多报 VERTICAL_DAMPING·vz，盲 vz 高估（c-wind 关阻尼对
+         * 照实验成立与否不受影响，但阻尼开时控制层收到假加速度）。 */
         if self.v_damping_on {
             self.vz -= self.vz * VERTICAL_DAMPING * dt;
         }
+        self.az_lin = acc - if self.v_damping_on {
+            self.vz * VERTICAL_DAMPING / (1.0 - VERTICAL_DAMPING * dt).max(1e-6)
+        } else {
+            0.0
+        };
         self.altitude += self.vz * dt;
         if self.altitude <= 0.0 {
             self.altitude = 0.0;

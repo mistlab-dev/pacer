@@ -84,6 +84,7 @@ impl Rig {
             ctrl,
             plant: Plant::new(),
             noise: Noise::new(0x5EED),
+            // 临时诊断：seed 覆盖（默认 0，诊断后删）
             t: 0.0,
             frames: Vec::new(),
             seen: Vec::new(),
@@ -198,6 +199,27 @@ impl Rig {
             self.tick(rc, remote_valid, battery_v);
         }
         self.last
+    }
+
+    /// #43 四审（c-wind）：跑一段并跟踪期间**最高/最低高度**。
+    /// 验收要求：场景不能只比结束高度和进入高度（40m 峰值 + 落地
+    /// 0.00m 结束也算"没爬升"），要看等待期间的最高高度、有没有
+    /// 落到地面。返回 (峰值, 谷值)。
+    pub fn run_track_alt(&mut self, secs: f32, rc: RemoteCmd, remote_valid: bool, battery_v: f32) -> (f32, f32) {
+        let mut peak = self.plant.altitude;
+        let mut valley = self.plant.altitude;
+        let n = ((secs / DT).round() as u32).max(1);
+        for _ in 0..n {
+            self.tick(rc, remote_valid, battery_v);
+            let a = self.plant.altitude;
+            if a > peak {
+                peak = a;
+            }
+            if a < valley {
+                valley = a;
+            }
+        }
+        (peak, valley)
     }
 
     /// 完整起飞动作：摇杆解锁 → 推油门
@@ -477,89 +499,111 @@ pub fn signal_lost() -> Report {
         bat_ok(),
     );
     let still_waiting = r.last.state == FlightState::LostLinkWait;
+    // #43 四审口径：等待期要看**最高高度**与**是否落地**（只比末值
+    // 是三审被指出的断言失真）。有高度读数（ToF 有效）→ 定高锁高，
+    // 阻尼开/关两组数字都在 lostlink_wait_tof_damping 对照。
+    let (peak, valley) = r.run_track_alt(40.0, fly_pose(), true, bat_ok());
     let end_alt = r.plant.altitude;
-    // #43 验收修正：等待期高度必须有界。原场景只断言"仍等待"，
-    // 油门 0.6 巡航失联时高度从 3.9m 爬到 26.5m 仍然 PASS——场景
-    // 断言失真。悬停油门自动收敛后，等待期爬升应被压住。
-    let alt_bounded = (end_alt - wait_alt).abs() < 1.5;
+    let climb = peak - wait_alt;
+    let alt_bounded = climb < 1.5 && valley > 0.05;
     let ok = entered_wait && still_waiting && alt_bounded;
     Report {
         name: "signal",
         ok,
         detail: format!(
-            "失联进等待(LostLinkWait)={}, 无定位等满 {:.0}s 仍等待={}（不降落不返航）, 等待期高度 {:.2}→{:.2}m (爬升有界={}), 遥控恢复见 lostlink_rth",
+            "失联进等待(LostLinkWait)={}, 无定位等满 {:.0}s 仍等待={}（不降落不返航）, 有ToF等待期 进等待 {:.2}m 峰 {:.2}m(爬升 {:.2}m<1.5) 谷 {:.2}m(不落地) 末 {:.2}m",
             entered_wait,
             pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
             still_waiting,
-            wait_alt,
-            end_alt,
-            alt_bounded
+            wait_alt, peak, climb, valley, end_alt
         ),
         frames: r.frames,
     }
 }
 
-/// #43 验收（c-wind 三审）：**真机工况——ToF 从未接通**（tof_mm=None
-/// 全程），失联等待期无任何高度读数。控制层用油门-加速度平衡探索
-/// （CFG_NO_TOF_THR_TRIM_*）：a_vert 持续为正（推力>重力）就小步收
-/// 油门，直到推力明确低于重力——不依赖 plant 竖直阻尼（阻尼开/关
-/// 都必须不爬升，见 no_tof_wait_no_damping 场景）。不编造高度读数。
+/// #43 四审（c-wind）：有高度读数（ToF 有效）的失联等待对照——
+/// 定高自动锁高（rth_alt_auto），阻尼开/关两组都不得爬升、不得落地。
+pub fn lostlink_wait_tof_damping() -> Report {
+    let mut out = String::new();
+    let mut ok_all = true;
+    for damping in [true, false] {
+        let mut r = Rig::new();
+        r.plant.v_damping_on = damping;
+        r.arm_and_takeoff();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        r.rc_frame_period = None;
+        let _ = r.run(
+            pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+            fly_pose(),
+            true,
+            bat_ok(),
+        );
+        let entered_wait = r.last.state == FlightState::LostLinkWait;
+        let wait_alt = r.plant.altitude;
+        r.pos_on = false;
+        // 等满超时（无定位仍等待）
+        r.run_track_alt(
+            pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+            fly_pose(),
+            true,
+            bat_ok(),
+        );
+        let still_waiting = r.last.state == FlightState::LostLinkWait;
+        let (peak, valley) = r.run_track_alt(40.0, fly_pose(), true, bat_ok());
+        let end_alt = r.plant.altitude;
+        let climb = peak - wait_alt;
+        let ok = entered_wait
+            && still_waiting
+            && climb < 1.5
+            && valley > 0.05;
+        ok_all = ok_all && ok;
+        out.push_str(&format!(
+            "阻尼{}: 进等待 {:.2}m 峰 {:.2}m(爬升 {:.2}m) 谷 {:.2}m(不落地) 末 {:.2}m 全程等待={}{}",
+            if damping { "开" } else { "关" },
+            wait_alt, peak, climb, valley, end_alt,
+            still_waiting,
+            if ok { "；" } else { "；FAIL；" }
+        ));
+    }
+    Report {
+        name: "lostlink_wait_tof_damping",
+        ok: ok_all,
+        detail: format!("有ToF等待期定高锁高（不爬升不落地）。{}", out),
+        frames: Vec::new(),
+    }
+}
+
+/// #43 验收（c-wind 三/四审）：**真机工况——ToF 从未接通**（tof_mm=None
+/// 全程），失联等待期无任何高度读数。四审真解 = 盲竖直速度估计 +
+/// 油门速度伺服（CFG_NO_TOF_SERVO_*）：起飞锚定（地面 vz=0）→ a_vert
+/// 低通积分维护盲 vz → 伺服驱动盲 vz→0。匀速运动单拍 a 不可观测，
+/// 但盲 vz 记着全部历史加速度——"匀速≠失忆"。
+/// 四审验收口径（c-wind）：**阻尼开/关两组都要**，断言必须看等待期
+/// **最高高度**与**是否落地**（只比结束高度是断言失真——三审场景
+/// 40s 爬到 40.17m 再落回 0.00m，末值看不出来）。
+/// 物理极限：起飞时带巡航爬升速度 ~2.4m/s，刹车需要时间，等待期
+/// 峰值允许有界爬升（<+2.5m），40s 等待结束不得落地。
 pub fn lostlink_wait_no_tof() -> Report {
-    let mut r = Rig::new();
-    r.tof_on = false; // 真机工况：全程无高度读数
-    r.arm_and_takeoff();
-    r.run(1.0, fly_pose(), true, bat_ok());
-    r.rc_frame_period = None;
-    let _ = r.run(
-        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
-        fly_pose(),
-        true,
-        bat_ok(),
-    );
-    let entered_wait = r.last.state == FlightState::LostLinkWait;
-    let wait_alt = r.plant.altitude;
-    r.pos_on = false;
-    r.run(
-        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
-        fly_pose(),
-        true,
-        bat_ok(),
-    );
-    let still_waiting = r.last.state == FlightState::LostLinkWait;
-    let end_alt = r.plant.altitude;
-    // 末段下沉速率：纯 IMU 无法区分"匀速下降/悬停/匀速爬"（a_vert
-    // 都是 0），无高度反馈的控制只能保证**不爬升**（收油门到推力
-    // 明确低于重力），缓慢掉高是物理极限（阈值决定稳态掉高 ≈
-    // CFG_NO_TOF_TRIM_A_THR/阻尼 ≈ 0.15m/s），断言有界而非为零。
-    r.run(2.0, fly_pose(), true, bat_ok());
-    let end2 = r.plant.altitude;
-    let tail_sink_rate = (end_alt - end2).abs() / 2.0;
-    // 爬升界：等待期相对进入时刻的总爬升 < 3.0m（残余爬升速度的
-    // 惯性 + 油门探索收敛过程，物理极限；旧实现 40s 爬 28m）
-    let climb_bounded = (end2 - wait_alt) < 3.0;
-    let ok = entered_wait && still_waiting && climb_bounded && tail_sink_rate < 0.30;
+    let r_damped = no_tof_case(true);
+    let r_nodamp = no_tof_case(false);
+    let ok = r_damped.0 && r_nodamp.0;
     Report {
         name: "lostlink_wait_no_tof",
         ok,
         detail: format!(
-            "无ToF失联进等待={}, 等满仍等待={}（不降落不返航）, 等待期高度 {:.2}→{:.2}m (总爬升<3m={}), 再2s末段下沉 {:.2}m/s (<0.30 有界掉高={})",
-            entered_wait, still_waiting, wait_alt, end2, climb_bounded, tail_sink_rate, tail_sink_rate < 0.30
+            "无ToF等待期伺服（不爬升不落地）。阻尼开: {} | 阻尼关: {}",
+            r_damped.1, r_nodamp.1
         ),
-        frames: r.frames,
+        frames: r_damped.2,
     }
 }
 
-/// #43 三审（c-wind 对照实验）：**关掉 plant 竖直阻尼、其余不变**——
-/// 证明无 ToF 等待不爬升来自控制层油门-加速度探索，不是 plant 阻尼
-/// 的功劳。验收原话工况：关阻尼后旧实现 40s 从 3.90m 爬到 154.63m
-/// （匀速 ~3.77m/s）。新控制（收油门直到推力明确低于重力 + 下探限幅）
-/// 在无阻尼下同样必须把爬升压住。物理极限：纯 IMU 无法区分匀速下降
-/// 与悬停，断言"总爬升 < 3m + 末段不再持续上升"，掉高不限下界
-/// （无阻尼下下降不收敛是 plant 非物理性，非控制目标）。
-pub fn lostlink_wait_no_tof_no_damping() -> Report {
+/// 单组无 ToF 失联等待实验（damping = plant 竖直阻尼开关）。
+/// 返回 (通过, 明细, frames)。
+fn no_tof_case(damping: bool) -> (bool, String, Vec<Frame>) {
     let mut r = Rig::new();
-    r.tof_on = false;
-    r.plant.v_damping_on = false; // c-wind 对照实验工况
+    r.tof_on = false; // 真机工况：全程无高度读数
+    r.plant.v_damping_on = damping;
     r.arm_and_takeoff();
     r.run(1.0, fly_pose(), true, bat_ok());
     r.rc_frame_period = None;
@@ -572,36 +616,41 @@ pub fn lostlink_wait_no_tof_no_damping() -> Report {
     let entered_wait = r.last.state == FlightState::LostLinkWait;
     let wait_alt = r.plant.altitude;
     r.pos_on = false;
-    // 跑 40s（验收对照时长）看总爬升
-    r.run(
+    // 等满超时（仍等待，不返航）
+    r.run_track_alt(
         pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
         fly_pose(),
         true,
         bat_ok(),
     );
-    r.run(40.0, fly_pose(), true, bat_ok());
-    let end_alt = r.plant.altitude;
     let still_waiting = r.last.state == FlightState::LostLinkWait;
-    // 末段爬升检查：再跑 2s，高度不得上升超过 0.15m（探索环应已把
-    // 推力压到重力以下；匀速爬升=推力=重力，a_vert=0>阈值会继续收）
-    r.run(2.0, fly_pose(), true, bat_ok());
-    let end2 = r.plant.altitude;
-    let tail_rise = (end2 - end_alt).abs();
-    let climb_bounded = (end2 - wait_alt) < 3.0;
+    // 等待期 40s（验收对照时长）：跟踪**最高高度**与**是否落地**
+    let (peak, valley) = r.run_track_alt(40.0, fly_pose(), true, bat_ok());
+    let end_alt = r.plant.altitude;
+    let still_waiting_end = r.last.state == FlightState::LostLinkWait;
+    let climb = peak - wait_alt;
+    let not_landed = valley > 0.05;
+    // 验收口径：等待期最高高度相对进入时刻爬升 <2.5m（起飞爬升速度
+    // ~2.4m/s 的刹车惯性，旧实现关阻尼爬到 40m），且全程不落地
     let ok = entered_wait
         && still_waiting
-        && climb_bounded
-        && tail_rise < 0.15;
-    Report {
-        name: "lostlink_wait_no_tof_no_damping",
+        && still_waiting_end
+        && climb < 2.5
+        && not_landed;
+    (
         ok,
-        detail: format!(
-            "关阻尼对照: 无ToF进等待={}, 40s仍等待={}, 高度 {:.2}→{:.2}m (总爬升<3m={}), 末段高度变化 {:.2}m (<0.15 不再爬={})",
-            entered_wait, still_waiting, wait_alt, end2, climb_bounded, tail_rise, tail_rise < 0.15
+        format!(
+            "进等待={}, 全程等待={}, 进等待 {:.2}m, 等待期峰 {:.2}m(爬升 {:.2}m <2.5), 谷 {:.2}m(不落地={}), 末 {:.2}m",
+            entered_wait, still_waiting && still_waiting_end, wait_alt, peak, climb, valley, not_landed, end_alt
         ),
-        frames: r.frames,
-    }
+        r.frames,
+    )
 }
+
+/// #43 三审（c-wind 对照实验）：**关掉 plant 竖直阻尼、其余不变**——
+/// 证明无 ToF 等待不爬升来自控制层，不是 plant 阻尼的功劳。
+/// 【已并入 lostlink_wait_no_tof（四审验收口径：阻尼开/关两组 +
+/// 峰值/落地断言）】
 
 /// #15：失联 → 等待 → 超时返航（RTH 主链路）。/// 风把飞机吹离起飞点 → 遥控帧停发进 LostLinkWait → 超时且有定位 →
 /// Rth 位置环飞回原点（#27 局部坐标以起飞点为原点）→ 遥控恢复交回
@@ -1153,7 +1202,7 @@ pub fn all() -> Vec<fn() -> Report> {
         battery_low,
         signal_lost,
         lostlink_wait_no_tof,
-        lostlink_wait_no_tof_no_damping,
+        lostlink_wait_tof_damping,
         no_imu,
         bad_bias_seed,
         land_with_climb_speed,
@@ -1179,3 +1228,4 @@ pub fn event_name(e: FlightEvent) -> &'static str {
         FlightEvent::ArmRejectedTilt => "ARM-REJECTED-TILT",
     }
 }
+
