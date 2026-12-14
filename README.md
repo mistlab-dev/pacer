@@ -51,7 +51,7 @@ crates/pacer-core/src/
 
 crates/pacer-sim/src/
   plant.rs       172  简化刚体：三轴角运动 + 电机推力滞后 + 一维高度 + ToF 模型 + 确定性噪声
-  scenario.rs    433  场景脚本（标称/自稳/手动对照/倾斜急停/定高/ToF 掉线/低压/失联不降落/无 IMU 等）
+  scenario.rs    433  场景脚本（标称/自稳/手动对照/倾斜急停/定高/ToF 掉线/低压/失联等待返航/无 IMU 等）
   main.rs             CLI：跑场景、打表、给 PASS/FAIL
 
 firmware/
@@ -68,7 +68,9 @@ firmware/
 - Madgwick 姿态解算（400 Hz），互补滤波可选
 - 四路 ESC PWM（50 Hz）+ ADC 电池采样与分级告警
 - 遥控帧与无线命令帧双解析器，均带重同步与 CRC/异或校验
-- 飞行状态机与安全链：倾斜急停、低压降落、失联等待（不降落，#7）、摇杆解锁、起飞油门渐变、自动降落触地
+- 飞行状态机与安全链：倾斜急停、低压降落、摇杆解锁、起飞油门渐变、自动降落触地；
+  失联后不直接降落（#7/#9），先悬停等待（时长暂定，见 CFG_LOSTLINK_WAIT_SEC，#15），
+  超时且有定位则自动返航，无定位继续等待
 - 串级 PID 姿态控制 + X 型混控 + 解锁门控输出；Rate（手动）/ Angle（自稳）双模式，
   **上电默认 Rate**，要自稳先 `mode angle`
 - CLI 完整命令集（`pid set` / `mode` / `config` / `bias` / `calib` / `telem` / `scan` / `dump` …）
