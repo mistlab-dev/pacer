@@ -66,6 +66,9 @@ pub struct Plant {
     /// 外部水平扰动力（m/s²，世界系）—— 风，靠加速度计能看见
     pub dist_ax: f32,
     pub dist_ay: f32,
+    /// #43 三审（c-wind 对照实验）：竖直气动阻尼开关。false=竖直无
+    /// 阻尼（旧物理模型），证明无 ToF 等待不爬升来自控制层而非阻尼。
+    pub v_damping_on: bool,
     /// 上一拍世界系水平线加速度（m/s²），给加速度计回灌
     pub a_horiz_x: f32,
     pub a_horiz_y: f32,
@@ -73,7 +76,10 @@ pub struct Plant {
 
 impl Plant {
     pub fn new() -> Self {
-        Plant::default()
+        let mut p = Plant::default();
+        // #43 三审：竖直气动阻尼默认开（对照场景可关，见字段注释）
+        p.v_damping_on = true;
+        p
     }
 
     /// 约定姿态（用于在对角处给模型一个初始倾斜）
@@ -117,8 +123,12 @@ impl Plant {
         let acc = (avg - HOVER_THRUST) * THRUST_ACCEL + self.dist_az;
         self.az_lin = acc;
         self.vz += acc * dt;
-        /* 竖直气动阻尼（VERTICAL_DAMPING 注释） */
-        self.vz -= self.vz * VERTICAL_DAMPING * dt;
+        /* 竖直气动阻尼（VERTICAL_DAMPING 注释）。
+         * #43 三审：v_damping_on=false = c-wind 对照实验工况（关阻尼、
+         * 其余不变），用于证明无 ToF 等待不爬升来自控制层。 */
+        if self.v_damping_on {
+            self.vz -= self.vz * VERTICAL_DAMPING * dt;
+        }
         self.altitude += self.vz * dt;
         if self.altitude <= 0.0 {
             self.altitude = 0.0;

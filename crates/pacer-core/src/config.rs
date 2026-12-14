@@ -115,6 +115,11 @@ pub const CFG_REMOTE_DEBUG_HZ: u32 = 10;
 
 pub const CFG_TAKEOFF_THROTTLE: f32 = 0.55;
 pub const CFG_HOVER_THROTTLE: f32 = 0.50;
+/// 悬停油门可调范围：与参数表 `thr.hover`（PARAM_TABLE）区间一致。
+/// #43 三审：`config set hover_thr` 的接受范围以此为准（原 0.0~1.0
+/// 会接受参数表拒绝的值——内存已改、落盘失败、下次上电回退）。
+pub const CFG_HOVER_THROTTLE_MIN: f32 = 0.20;
+pub const CFG_HOVER_THROTTLE_MAX: f32 = 0.80;
 /// 起飞油门爬升率 (/s)
 pub const CFG_TAKEOFF_RAMP_RATE: f32 = 0.3;
 /// 降落油门下降率 (/s) —— ToF 失效时开环降级路径的油门递减率
@@ -150,14 +155,32 @@ pub const CFG_NO_SIGNAL_TIMEOUT_SEC: f32 = 0.5;
 /// Tian 定了之后只改这一个常数。
 pub const CFG_LOSTLINK_WAIT_SEC: f32 = 5.0;
 
+/// #43 三审（c-wind）：无高度反馈的失联等待——**油门-加速度平衡探索**。
+/// 纯 IMU 工况下匀速爬升（推力=重力）不可由加速度观测，唯一可测的
+/// 物理量是 a_vert 的符号。等待期若 a_vert 持续为正（推力仍在把机体
+/// 向上推），以 CFG_NO_TOF_THR_TRIM_RATE_S 的步长收油门，直到 a_vert
+/// 降到该阈值以下（推力明确低于重力，任何气动阻尼假设下爬升速度都
+/// 必然在衰减）；之后保持。阻尼越大收敛越快，阻尼为 0 时最坏退化为
+/// 缓慢下降——"不爬升"在两种模型下都成立，不依赖 plant 阻尼。
+/// 步长刻意小（每秒收 2% 油门）：悬停油门估计误差通常在几个百分点内，
+/// 避免把等待期变成大幅掉高。
+pub const CFG_NO_TOF_THR_TRIM_RATE_S: f32 = 0.02;
+/// a_vert 触发收油门的阈值（m/s²）：负值=推力低于重力的裕度。
+/// 取小（-0.15）：它决定停止点的欠推力程度 = 稳态掉高速率
+/// （vz ≈ 阈值/气动阻尼），取 -0.15 → 稳态掉高 ~0.15m/s；
+/// 而爬升工况 a_vert>0 远高于阈值，不影响收油门过程。
+pub const CFG_NO_TOF_TRIM_A_THR: f32 = -0.15;
+/// #43 三审：无高度反馈时油门下探的**限幅**（相对起步值）。纯 IMU
+/// 无法区分"匀速下降/悬停/匀速爬"（a_vert 都是 0），探索环会在匀速
+/// 下降工况继续收油门（匀速下降时推力=重力，a 回到 0>阈值）——
+/// 不限幅就是无限掉高。限幅后：不爬升保证不变，掉高速率有界
+/// （推力≥悬停-限幅，稳态掉高 vz ≈ 限幅×THRUST_ACCEL/阻尼）。
+/// 0.06 覆盖"起步悬停估计偏差 + a 阈值裕度"的典型量级。
+pub const CFG_NO_TOF_THR_TRIM_MAX: f32 = 0.06;
+
 /// #15：返航水平位置控制的倾斜限角。返航是自动飞行，飞手不可见杆量，
 /// 倾角上限比手动自稳更保守（与 CFG_POS_TILT_MAX_DEG 同级取小）。
 pub const CFG_RTH_TILT_MAX_DEG: f32 = 20.0;
-
-/// #43：失联自主阶段（无定高时）悬停油门向 CFG_HOVER_THROTTLE 收敛
-/// 的速率（油门/秒）。足够慢以不注入阶跃扰动，足够快以在秒级压住
-/// 巡航油门带来的持续爬升。
-pub const CFG_RTH_HOVER_CONVERGE_RATE_S: f32 = 0.10;
 
 /* ==================== 摇杆姿势检测 ==================== */
 

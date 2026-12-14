@@ -13,6 +13,7 @@ use crate::filter::{Filter, FilterConfig};
 use crate::flight::{FlightEvent, FlightManager, FlightState, RemoteCmd, SafetyEvent};
 use crate::altitude::{AltitudeEstimator, AltitudeHold, LAND_TOUCHDOWN_M};
 use crate::imu_types::{Attitude, ImuSample};
+use crate::math_util::clampf;
 use crate::position::{PosHoldCtrl, PosVel};
 use crate::mixer::{Mixer, MOTOR_CH_MAX};
 use crate::quad_mixer::QuadMixer;
@@ -110,7 +111,11 @@ pub struct ControlLoop<M: Mixer = QuadMixer> {
     rth_prev_att_mode: crate::attitude::AttMode,
     /// #43：自主悬停油门是否已从当前油门起步（进入等待的沿触发一次）
     rth_hover_engaged: bool,
-    /// #43：自主阶段的定高是控制器自动开的（进入等待/返航时为了锁
+    /// #43 三审：无高度反馈时悬停油门下探的下限 = 起步值 -
+    /// CFG_NO_TOF_THR_TRIM_MAX（进入等待的沿随 rth_hover_thr 一起
+    /// 初始化）。纯 IMU 无法区分匀速下降/悬停，探索环需要限幅防
+    /// 无限掉高（见 hover_throttle_estimate 注释）。
+    rth_hover_floor: f32,    /// #43：自主阶段的定高是控制器自动开的（进入等待/返航时为了锁
     /// 高度而 engage）。退出自主阶段必须关掉，不能把"自动开的定高"
     /// 留给飞手接管——飞手接管时的高度环应是飞手自己选择的。
     rth_alt_auto: bool,
@@ -158,6 +163,8 @@ impl<M: Mixer> ControlLoop<M> {
             last_sample: ImuSample::default(),
             rth_prev_att_mode: crate::attitude::AttMode::Angle,
             rth_hover_engaged: false,
+            rth_hover_floor: crate::config::CFG_HOVER_THROTTLE
+                - crate::config::CFG_NO_TOF_THR_TRIM_MAX,
             rth_alt_auto: false,
             rth_hover_thr: crate::config::CFG_HOVER_THROTTLE,
         }
@@ -389,7 +396,7 @@ impl<M: Mixer> ControlLoop<M> {
                     alt_hold_active = true;
                     self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
                 } else {
-                    self.hover_throttle_estimate(dt)
+                    self.hover_throttle_estimate(dt, a_vert)
                 };
                 if self.att_ctrl.mode() != crate::attitude::AttMode::Angle {
                     self.rth_prev_att_mode = self.att_ctrl.mode();
@@ -437,7 +444,7 @@ impl<M: Mixer> ControlLoop<M> {
                             alt_hold_active = true;
                             self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
                         } else {
-                            self.hover_throttle_estimate(dt)
+                            self.hover_throttle_estimate(dt, a_vert)
                         };
                         let (tp, tr) = self.pos_hold.update(pv, att.yaw, crate::config::CFG_RTH_TILT_MAX_DEG);
                         // 目标角（度）→ 折算成 Angle 模式杆量，与 Flying
@@ -529,7 +536,7 @@ impl<M: Mixer> ControlLoop<M> {
     /// 已被平均掉）——定高环有过输出就冻结它起步；从未定高（ToF 从未
     /// 接通）才退回从当前油门起步向 CFG_HOVER_THROTTLE 收敛（此工况下
     /// 控制器只有杆量可参考）。不编造高度读数。
-    fn hover_throttle_estimate(&mut self, dt: f32) -> f32 {
+    fn hover_throttle_estimate(&mut self, dt: f32, a_vert: f32) -> f32 {
         // 进入自主阶段的沿：优先取定高环悬停油门慢估计（EMA，稳态门控
         // 更新，瞬态已剔除）；EMA 无历史（定高从未工作）则直接用标称
         // 悬停油门——失联自主阶段飞手杆量不再可信（可能是巡航爬升油门
@@ -541,20 +548,41 @@ impl<M: Mixer> ControlLoop<M> {
             } else {
                 crate::config::CFG_HOVER_THROTTLE
             };
+            // 下探下限 = 起步值 - 限幅（本次自主阶段内固定）
+            self.rth_hover_floor = self.rth_hover_thr
+                - crate::config::CFG_NO_TOF_THR_TRIM_MAX;
         }
-        let target = crate::config::CFG_HOVER_THROTTLE;
-        if self.rth_hover_thr > target {
-            self.rth_hover_thr -= crate::config::CFG_RTH_HOVER_CONVERGE_RATE_S * dt;
-            if self.rth_hover_thr < target {
-                self.rth_hover_thr = target;
-            }
-        } else if self.rth_hover_thr < target {
-            self.rth_hover_thr += crate::config::CFG_RTH_HOVER_CONVERGE_RATE_S * dt;
-            if self.rth_hover_thr > target {
-                self.rth_hover_thr = target;
+        // #43 三审（c-wind）：无高度反馈工况下等待期不得持续爬升。
+        // 匀速爬升（推力=重力）在纯 IMU 下不可观测，但**推力>重力**
+        // （a_vert>0）可观测，且它正是爬升加速/维持的物理前提。所以
+        // 不再把油门朝标称悬停值盲收敛——那在标称值偏小的场景就是
+        // 恒定正推力差、匀速爬升停不住（验收关阻尼对照实测 40s 爬
+        // 154m）。改为**油门-加速度平衡探索 + 下探限幅**：
+        //   ① a_vert 仍大于负阈值 → 持续小步收油门，直到推力明确
+        //     低于重力（爬升速度在任何阻尼假设下都在衰减）；
+        //   ② 下探总量限幅 CFG_NO_TOF_THR_TRIM_MAX——纯 IMU 无法区分
+        //     "匀速下降/悬停/匀速爬"（a 都≈0），探索环在匀速下降时
+        //     会继续收油门（推力=重力时 a 回到 0>阈值），不限幅就是
+        //     无限掉高。限幅后掉高速率有界（稳态 vz ≈ 限幅·THRUST_
+        //     ACCEL/气动阻尼）。
+        // 收益取舍：宁可有界缓降也不爬升——等待是暂态，遥控恢复即
+        // 接管，超时且有定位则返航。
+        let floor = self.rth_hover_floor.max(
+            crate::config::CFG_HOVER_THROTTLE_MIN,
+        );
+        if a_vert > crate::config::CFG_NO_TOF_TRIM_A_THR
+            && self.rth_hover_thr > floor
+        {
+            self.rth_hover_thr -= crate::config::CFG_NO_TOF_THR_TRIM_RATE_S * dt;
+            if self.rth_hover_thr < floor {
+                self.rth_hover_thr = floor;
             }
         }
-        self.rth_hover_thr
+        clampf(
+            self.rth_hover_thr,
+            crate::config::CFG_HOVER_THROTTLE_MIN,
+            crate::config::CFG_HOVER_THROTTLE_MAX,
+        )
     }
 
     pub fn engage_alt_hold(&mut self) -> bool {
@@ -962,17 +990,25 @@ mod tests {
             let _ = c.step(lost, DT);
         }
         assert_eq!(c.state(), FlightState::LostLinkWait);
-        // 起步油门接近当前（fly_pose 油门 < 悬停，向悬停爬升）
+        // 起步油门接近当前（fly_pose 油门 < 悬停，从当前值/EMA 起步不突跳）
         let start = c.rth_hover_thr;
-        // 跑 2s，油门应向 CFG_HOVER_THROTTLE 收敛
+        // #43 三审（c-wind）：无高度反馈的等待期 = 油门-加速度平衡探索。
+        // 测试工况 level_sample() 下 a_vert≈0 > 阈值(-0.3)，推力未确认
+        // 低于重力 → 油门持续小步下探（不回调、不向标称悬停收敛——
+        // 旧语义在标称值偏小时就是匀速爬升停不住）；并夹在参数表范围。
         for _ in 0..(2.0 / DT) as usize {
             let _ = c.step(lost, DT);
         }
         let end = c.rth_hover_thr;
         assert!(
-            (end - CFG_HOVER_THROTTLE).abs() <= (start - CFG_HOVER_THROTTLE).abs(),
-            "悬停油门应向 CFG_HOVER_THROTTLE 收敛（start={}, end={}）",
+            end < start,
+            "无ToF等待期油门应单调下探（推力未确认低于重力）: start={}, end={}",
             start,
+            end
+        );
+        assert!(
+            end >= CFG_HOVER_THROTTLE_MIN - 1e-6,
+            "油门下探不得越过参数表下限: end={}",
             end
         );
     }

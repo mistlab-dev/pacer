@@ -30,6 +30,7 @@ pub mod pid;
 pub mod position;
 pub mod quad_mixer;
 pub mod remote_fsm;
+pub mod rst_store;
 pub mod telemetry;
 
 pub use altitude::{AltitudeEstimator, AltitudeHold};

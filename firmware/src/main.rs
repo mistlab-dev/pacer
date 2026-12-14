@@ -31,7 +31,12 @@ use pacer_core::control::{ControlLoop, TickInput};
 use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState};
 #[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
-use pacer_core::bias_store::{crc32, BiasRecord, BIAS_RECORD_SIZE};
+use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
+#[allow(unused_imports)]
+use pacer_core::rst_store::{
+    rst_decode, rst_encode, rst_next_record, RST_CODE_BOR, RST_CODE_IWDG, RST_CODE_OTHER,
+    RST_CODE_PIN, RST_CODE_POR, RST_CODE_SW, RST_CODE_WWDG, RSTREC_SIZE,
+};
 use pacer_core::params::Params;
 use pacer_core::mixer::Mixer as MixerTrait;
 #[allow(unused_imports)]
@@ -179,21 +184,12 @@ struct LogEntry {
  *   单 bank    → 无空闲扇区可用（零偏 15 / 参数 14 已占），
  *                退化为只在串口打印原因，不持久化、不拦截解锁。
  * 上次是看门狗/窗口看门狗复位（异常复位）→ 本次启动禁止解锁，
- * 直到地面确认（当前实现：正常重新上电后自动恢复解锁资格）。 */
-const RSTREC_SIZE: usize = 16;
-const RSTREC_MAGIC: u32 = 0x5253_5450; // "PRST" LE
-const RSTREC_VERSION: u8 = 1;
+ * 直到地面确认（#39：锁同时从持久化记录恢复——正常上电也不解除，
+ * 唯一出口是地面 `confirm`，它把记录改写为"已确认"）。 */
 const RST_OFFSET_DUAL: usize = 0x0;
 const RST_SECTOR_DUAL: u8 = 0; // bank1 扇区 0
 
-// 原因码（ResetReason → u8）
-const RST_CODE_POR: u8 = 0;
-const RST_CODE_PIN: u8 = 1;
-const RST_CODE_SW: u8 = 2;
-const RST_CODE_BOR: u8 = 3;
-const RST_CODE_WWDG: u8 = 4;
-const RST_CODE_IWDG: u8 = 5;
-const RST_CODE_OTHER: u8 = 6;
+/* 原因码（ResetReason → u8）与编码/解码/更新规则在 pacer-core::rst_store */
 
 /// confirm 改写持久化记录用的原因码：地面确认属软件动作（abnormal=0）
 fn rst_code_prev_confirmed() -> u8 {
@@ -208,34 +204,8 @@ fn rst_code_prev_confirmed() -> u8 {
 /// （FlashReq 本体定义在 mod app 内——RTIC Shared 字段要求可见性一致。）
 
 
-fn rst_encode(code: u8, abnormal: bool) -> [u8; RSTREC_SIZE] {    let mut buf = [0u8; RSTREC_SIZE];
-    buf[0..4].copy_from_slice(&RSTREC_MAGIC.to_le_bytes());
-    buf[4] = RSTREC_VERSION;
-    buf[5] = code;
-    buf[6] = abnormal as u8;
-    // buf[7] reserved
-    let crc = crc32(&buf[0..8]);
-    buf[8..12].copy_from_slice(&crc.to_le_bytes());
-    buf
-}
-
-fn rst_decode(buf: &[u8; RSTREC_SIZE]) -> Option<(u8, bool)> {
-    if u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != RSTREC_MAGIC {
-        return None;
-    }
-    if buf[4] != RSTREC_VERSION {
-        return None;
-    }
-    let crc = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-    if crc32(&buf[0..8]) != crc {
-        return None;
-    }
-    if buf[5] > RST_CODE_OTHER {
-        return None;
-    }
-    Some((buf[5], buf[6] != 0))
-}
-
+// #39：复位记录编码/解码/更新规则已下沉 pacer-core::rst_store（host 单测），
+// 固件侧只保留 Flash 扇区位置与擦写。
 
 /* ---- IWDG: 独立看门狗 500 ms ----
  * LSI 32 kHz, PR = /4 → 8 kHz, RLR = 4000 → 0.5 s。
@@ -889,19 +859,21 @@ mod app {
     // #39（#43 验收修正）：写完后 bank1 继续交给 ctrl_tick——`confirm`
     // 解锁确认要更新持久化记录（写"已确认"），否则锁只看本次启动
     // 原因，异常复位后正常上电即可绕过。
-    // #39（c-wind 二审补充）：**只在记录为空/无效时才写新记录**。
-    // 上次记录有效时必须原样保留——本次正常上电若无条件写
-    // `rst_encode(本次码, false)`，会把"异常未确认"记录改写成
-    // 正常（abnormal=0），再下一次上电锁就被清掉：异常复位 →
-    // 正常上电（锁还在）→ 又一次正常上电（锁没了）。锁的唯一
-    // 出口是地面 `confirm`（见 ctrl_tick，erase+重写 abnormal=0）。
-    let prev_rec_valid = rst_prev_rec.is_some();
-    let rst_rec = if prev_rec_valid {
-        None // 保留既有记录，本次不写
-    } else {
-        Some(rst_encode(rst_code, rst_was_abnormal))
-    };
-    if let (Some(rst_bank), Some(rst_rec)) = (bank1_opt.as_mut(), rst_rec) {
+    // #39（c-wind 三审）：写入规则——**记录反映最近一次复位，但未
+    // 确认的异常记录不可被冲掉**。原实现"只在上次记录为空/无效时
+    // 才写"，漏洞：上次是正常记录 + 本次看门狗复位 → 本次启动锁住
+    // 了，但异常没落盘，再下一次正常上电读到的仍是旧正常记录 →
+    // 未确认即可解锁。规则：
+    //   1. 本次异常 → 必写（abnormal=1，锁=本次原因+记录双保险）；
+    //   2. 上次记录异常未确认 → 保留（正常上电不得洗掉未确认异常，
+    //      否则锁在"再下一次上电"又被绕过）；
+    //   3. 其余（上次正常/已确认/无效）→ 无条件写本次——正常记录
+    //      每次上电都更新，记录始终能看出最近一次复位类型。
+    // 锁的唯一出口是地面 `confirm`（见 ctrl_tick，erase+重写为已确认，
+    // 之后记录恢复"每次上电更新"）。 */
+    let rst_rec: [u8; RSTREC_SIZE] =
+        rst_next_record(rst_prev_rec, rst_code, rst_was_abnormal);
+    if let Some(rst_bank) = bank1_opt.as_mut() {
         iwdg_slow();
         {
             let mut un = rst_bank.unlocked();
@@ -1699,25 +1671,47 @@ mod app {
                             cli::ConfigAction::Set(key, value) => {
                                 let k = key.as_str();
                                 if k == "hover_thr" {
-                                    if (0.0..=1.0).contains(&value) {
-                                        ctrl.mixer.set_hover_throttle(value);
-                                        // #25：同步写参数表并落盘——只改混控器的
-                                        // 话下次上电 hover_thr 回默认值，改了等于
-                                        // 白改。#43 验收（c-wind 二审）：内存应用
-                                        // 在此、Flash 擦写移交 worker。
+                                    // #43 三审（c-wind）：①只在未解锁时允许——
+                                    // 飞行中改悬停油门还安排 Flash 写入，同
+                                    // set pid/reset 的地面维护约束；②接受范围
+                                    // 与参数表 thr.hover 一致（0.20~0.80）——
+                                    // 原 0.0~1.0 会接受参数表拒绝的值：内存
+                                    // 已改、落盘被拒、下次上电回退；③落盘
+                                    // 异步移交 worker，此处只回 pending，
+                                    // 最终结果以 flash_done 播报为准。
+                                    if maintenance_allowed(ctrl.flight.state).is_err() {
+                                        cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
+                                    } else if !(pacer_core::config::CFG_HOVER_THROTTLE_MIN
+                                        ..=pacer_core::config::CFG_HOVER_THROTTLE_MAX)
+                                        .contains(&value)
+                                    {
+                                        cli_tx.push_str(
+                                            "\r\n[ERR] hover_thr range 0.20~0.80\r\n> ",
+                                        );
+                                    } else {
+                                        // #43 三审：请求被拒（worker 忙）时**不应用
+                                        // 内存**——否则 RAM 与 Flash 分叉，下次
+                                        // 上电回退，地面难以察觉。
                                         let accepted = ctx.shared.flash_req.lock(|r| {
                                             if r.is_none() {
                                                 *r = Some(FlashReq::SetHoverThr(value));
                                                 true
                                             } else { false }
                                         });
-                                        cli_tx.push_str(if accepted {
-                                            "\r\n[OK] hover_thr set (flash save pending)\r\n> "
+                                        if accepted {
+                                            ctrl.mixer.set_hover_throttle(value);
+                                            // #25：同步写参数表并落盘——只改混控器的
+                                            // 话下次上电 hover_thr 回默认值，改了等于
+                                            // 白改。#43 验收（c-wind 二审）：内存应用
+                                            // 在此、Flash 擦写移交 worker。
+                                            cli_tx.push_str(
+                                                "\r\n[OK] hover_thr set (flash save pending)\r\n> ",
+                                            );
                                         } else {
-                                            "\r\n[OK] hover_thr set (flash save BUSY)\r\n> "
-                                        });
-                                    } else {
-                                        cli_tx.push_str("\r\n[ERR] hover_thr range 0.0~1.0\r\n> ");
+                                            cli_tx.push_str(
+                                                "\r\n[ERR] hover_thr NOT set, flash save busy (retry)\r\n> ",
+                                            );
+                                        }
                                     }
                                 } else if k == "max_tilt" {
                                     if (5.0..=90.0).contains(&value) {

@@ -499,11 +499,11 @@ pub fn signal_lost() -> Report {
     }
 }
 
-/// #43 验收（c-wind 二审）：**真机工况——ToF 从未接通**（tof_mm=None
-/// 全程），失联等待期无任何高度读数。悬停油门估计（EMA 无历史 →
-/// 标称 CFG_HOVER_THROTTLE）必须把「持续爬升」压住：进入等待时的
-/// 残余爬升速度靠惯性+阻尼衰减，之后高度必须稳定（末段不再漂）。
-/// 不编造高度读数。
+/// #43 验收（c-wind 三审）：**真机工况——ToF 从未接通**（tof_mm=None
+/// 全程），失联等待期无任何高度读数。控制层用油门-加速度平衡探索
+/// （CFG_NO_TOF_THR_TRIM_*）：a_vert 持续为正（推力>重力）就小步收
+/// 油门，直到推力明确低于重力——不依赖 plant 竖直阻尼（阻尼开/关
+/// 都必须不爬升，见 no_tof_wait_no_damping 场景）。不编造高度读数。
 pub fn lostlink_wait_no_tof() -> Report {
     let mut r = Rig::new();
     r.tof_on = false; // 真机工况：全程无高度读数
@@ -527,29 +527,83 @@ pub fn lostlink_wait_no_tof() -> Report {
     );
     let still_waiting = r.last.state == FlightState::LostLinkWait;
     let end_alt = r.plant.altitude;
-    // 末段稳态：再跑 2s 看高度变化，必须 < 0.15m（油门已到悬停估计，
-    // 惯性爬升在阻尼下衰减完毕，不应继续漂）
-    let mut end2 = end_alt;
+    // 末段下沉速率：纯 IMU 无法区分"匀速下降/悬停/匀速爬"（a_vert
+    // 都是 0），无高度反馈的控制只能保证**不爬升**（收油门到推力
+    // 明确低于重力），缓慢掉高是物理极限（阈值决定稳态掉高 ≈
+    // CFG_NO_TOF_TRIM_A_THR/阻尼 ≈ 0.15m/s），断言有界而非为零。
     r.run(2.0, fly_pose(), true, bat_ok());
-    end2 = r.plant.altitude;
-    let tail_drift = (end2 - end_alt).abs();
+    let end2 = r.plant.altitude;
+    let tail_sink_rate = (end_alt - end2).abs() / 2.0;
     // 爬升界：等待期相对进入时刻的总爬升 < 3.0m（残余爬升速度的
-    // 惯性 + 标称悬停油门误差，物理极限；旧实现 40s 爬 28m）
+    // 惯性 + 油门探索收敛过程，物理极限；旧实现 40s 爬 28m）
     let climb_bounded = (end2 - wait_alt) < 3.0;
-    let ok = entered_wait && still_waiting && climb_bounded && tail_drift < 0.15;
+    let ok = entered_wait && still_waiting && climb_bounded && tail_sink_rate < 0.30;
     Report {
         name: "lostlink_wait_no_tof",
         ok,
         detail: format!(
-            "无ToF失联进等待={}, 等满仍等待={}（不降落不返航）, 等待期高度 {:.2}→{:.2}m (总爬升<3m={}), 再2s末段漂移 {:.2}m (<0.15={})",
-            entered_wait, still_waiting, wait_alt, end2, climb_bounded, tail_drift, tail_drift < 0.15
+            "无ToF失联进等待={}, 等满仍等待={}（不降落不返航）, 等待期高度 {:.2}→{:.2}m (总爬升<3m={}), 再2s末段下沉 {:.2}m/s (<0.30 有界掉高={})",
+            entered_wait, still_waiting, wait_alt, end2, climb_bounded, tail_sink_rate, tail_sink_rate < 0.30
         ),
         frames: r.frames,
     }
 }
 
-/// #15：失联 → 等待 → 超时返航（RTH 主链路）。
-/// 风把飞机吹离起飞点 → 遥控帧停发进 LostLinkWait → 超时且有定位 →
+/// #43 三审（c-wind 对照实验）：**关掉 plant 竖直阻尼、其余不变**——
+/// 证明无 ToF 等待不爬升来自控制层油门-加速度探索，不是 plant 阻尼
+/// 的功劳。验收原话工况：关阻尼后旧实现 40s 从 3.90m 爬到 154.63m
+/// （匀速 ~3.77m/s）。新控制（收油门直到推力明确低于重力 + 下探限幅）
+/// 在无阻尼下同样必须把爬升压住。物理极限：纯 IMU 无法区分匀速下降
+/// 与悬停，断言"总爬升 < 3m + 末段不再持续上升"，掉高不限下界
+/// （无阻尼下下降不收敛是 plant 非物理性，非控制目标）。
+pub fn lostlink_wait_no_tof_no_damping() -> Report {
+    let mut r = Rig::new();
+    r.tof_on = false;
+    r.plant.v_damping_on = false; // c-wind 对照实验工况
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    let wait_alt = r.plant.altitude;
+    r.pos_on = false;
+    // 跑 40s（验收对照时长）看总爬升
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    r.run(40.0, fly_pose(), true, bat_ok());
+    let end_alt = r.plant.altitude;
+    let still_waiting = r.last.state == FlightState::LostLinkWait;
+    // 末段爬升检查：再跑 2s，高度不得上升超过 0.15m（探索环应已把
+    // 推力压到重力以下；匀速爬升=推力=重力，a_vert=0>阈值会继续收）
+    r.run(2.0, fly_pose(), true, bat_ok());
+    let end2 = r.plant.altitude;
+    let tail_rise = (end2 - end_alt).abs();
+    let climb_bounded = (end2 - wait_alt) < 3.0;
+    let ok = entered_wait
+        && still_waiting
+        && climb_bounded
+        && tail_rise < 0.15;
+    Report {
+        name: "lostlink_wait_no_tof_no_damping",
+        ok,
+        detail: format!(
+            "关阻尼对照: 无ToF进等待={}, 40s仍等待={}, 高度 {:.2}→{:.2}m (总爬升<3m={}), 末段高度变化 {:.2}m (<0.15 不再爬={})",
+            entered_wait, still_waiting, wait_alt, end2, climb_bounded, tail_rise, tail_rise < 0.15
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #15：失联 → 等待 → 超时返航（RTH 主链路）。/// 风把飞机吹离起飞点 → 遥控帧停发进 LostLinkWait → 超时且有定位 →
 /// Rth 位置环飞回原点（#27 局部坐标以起飞点为原点）→ 遥控恢复交回
 /// Flying。另断言返航中定位丢失 → Landing（自主慢降兜底）。
 pub fn lostlink_rth() -> Report {
@@ -1099,6 +1153,7 @@ pub fn all() -> Vec<fn() -> Report> {
         battery_low,
         signal_lost,
         lostlink_wait_no_tof,
+        lostlink_wait_no_tof_no_damping,
         no_imu,
         bad_bias_seed,
         land_with_climb_speed,
