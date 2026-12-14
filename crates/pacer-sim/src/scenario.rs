@@ -346,6 +346,86 @@ pub fn tilt_shutdown() -> Report {
     }
 }
 
+/// #43 验收修正：安全链必须在失联自主阶段（LostLinkWait）同样生效。
+/// 原实现只在 Flying 判倾斜，等待期倾斜 75° 仍保持等待、电机 0.5——
+/// 这里在仿真上真跑（不是只看单测）。
+pub fn lostlink_wait_tilt_emergency() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let in_wait = r.last.state == FlightState::LostLinkWait;
+    // 等待期被外力掀到 75°
+    r.plant.set_attitude(75.0, 0.0);
+    let mut n = Noise::new(11);
+    let s = synth_sample(&r.plant, 0, &mut n);
+    r.ctrl.filter.init_with_accel(&s);
+    let out = r.tick(fly_pose(), true, bat_ok());
+    r.run(1.0, fly_pose(), true, bat_ok());
+    let motors_dead = r.last.motors.iter().all(|m| *m == 0.0);
+    let ok = in_wait
+        && saw(&r, FlightState::Emergency)
+        && out.safety_ev == Some(SafetyEvent::TiltEmergency)
+        && motors_dead;
+    Report {
+        name: "lostlink_tilt",
+        ok,
+        detail: format!(
+            "等待期={}, 掀翻 75° → {:?}, 电机 {}, 事件 {:?}",
+            in_wait,
+            r.last.state,
+            if motors_dead { "全停" } else { "未停" },
+            out.safety_ev
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #43 验收修正：等待期必须主动放平（Angle 模式）。Rate 模式下
+/// 摇杆回中只清角速度，25° 倾斜会一直挂住——进入等待即切 Angle，
+/// 把机身拉回水平。
+pub fn lostlink_wait_levels_out() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 先造一个 25° 倾斜姿态（Rate 模式下不会自平）
+    r.plant.set_attitude(25.0, 0.0);
+    let mut n = Noise::new(11);
+    let s = synth_sample(&r.plant, 0, &mut n);
+    r.ctrl.filter.init_with_accel(&s);
+    let _ = r.run(1.0, fly_pose(), true, bat_ok());
+    let tilt_before = r.last.attitude.roll.abs();
+    // 停遥控 → 进等待（应切 Angle 并放平）
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let in_wait = r.last.state == FlightState::LostLinkWait;
+    r.run(2.0, fly_pose(), true, bat_ok());
+    let tilt_after = r.last.attitude.roll.abs();
+    // 仍为等待态，且倾角显著收敛（25° → 明显小于 25°）
+    let leveled = r.last.state == FlightState::LostLinkWait && tilt_after < 10.0;
+    let ok = in_wait && tilt_before > 15.0 && leveled;
+    Report {
+        name: "lostlink_level",
+        ok,
+        detail: format!(
+            "等待前倾斜 {:.1}° → 进等待={}, 2s 后 {:.1}°（放平={}）",
+            tilt_before, in_wait, tilt_after, leveled
+        ),
+        frames: r.frames,
+    }
+}
+
 /// 电池保护：飞行中电压跌到 9.3V，必须自动降落并最终停机
 pub fn battery_low() -> Report {
     let mut r = Rig::new();
@@ -396,17 +476,23 @@ pub fn signal_lost() -> Report {
         bat_ok(),
     );
     let still_waiting = r.last.state == FlightState::LostLinkWait;
-    let ok = entered_wait && still_waiting;
+    let end_alt = r.plant.altitude;
+    // #43 验收修正：等待期高度必须有界。原场景只断言"仍等待"，
+    // 油门 0.6 巡航失联时高度从 3.9m 爬到 26.5m 仍然 PASS——场景
+    // 断言失真。悬停油门自动收敛后，等待期爬升应被压住。
+    let alt_bounded = (end_alt - wait_alt).abs() < 1.5;
+    let ok = entered_wait && still_waiting && alt_bounded;
     Report {
         name: "signal",
         ok,
         detail: format!(
-            "失联进等待(LostLinkWait)={}, 无定位等满 {:.0}s 仍等待={}（不降落不返航）, 等待期高度 {:.2}→{:.2}m, 遥控恢复见 lostlink_rth",
+            "失联进等待(LostLinkWait)={}, 无定位等满 {:.0}s 仍等待={}（不降落不返航）, 等待期高度 {:.2}→{:.2}m (爬升有界={}), 遥控恢复见 lostlink_rth",
             entered_wait,
             pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
             still_waiting,
             wait_alt,
-            r.plant.altitude
+            end_alt,
+            alt_bounded
         ),
         frames: r.frames,
     }
@@ -465,8 +551,9 @@ pub fn lostlink_rth() -> Report {
     }
 }
 
-/// #15：返航中定位丢失 → 转 Landing 自主慢降（位置闭环不可继续时，
-/// 剩余自主动作只有慢降；不悬置耗电）。
+/// #15/#43：返航中定位丢失 → **退回 LostLinkWait 继续等待**
+/// （#7"没遥控不能直接降落"对整个失联自主阶段成立；原实现转 Landing
+/// 已被产品验收否决）。定位恢复后自动再入 Rth。
 pub fn lostlink_rth_gps_lost() -> Report {
     let mut r = Rig::new();
     r.arm_and_takeoff();
@@ -488,19 +575,26 @@ pub fn lostlink_rth_gps_lost() -> Report {
         bat_ok(),
     );
     let in_rth = r.last.state == FlightState::Rth;
-    // 定位源消失 → Landing
+    // 定位源消失 → 必须退回等待，不得降落
     r.pos_on = false;
     let out = r.tick(fly_pose(), true, bat_ok());
-    let fell_to_landing = out.state == FlightState::Landing
+    let fell_to_wait = out.state == FlightState::LostLinkWait
         || out.safety_ev == Some(pacer_core::flight::SafetyEvent::RthGpsLost);
+    // 继续跑 3s，确认没有背着飞手降落
+    r.run(3.0, fly_pose(), true, bat_ok());
+    let stayed_waiting = r.last.state == FlightState::LostLinkWait;
+    // 定位恢复 → 自动再入 Rth
+    r.pos_on = true;
+    r.run(0.2, fly_pose(), true, bat_ok());
+    let reentered_rth = r.last.state == FlightState::Rth;
 
-    let ok = in_rth && fell_to_landing;
+    let ok = in_rth && fell_to_wait && stayed_waiting && reentered_rth;
     Report {
         name: "rth_gps_lost",
         ok,
         detail: format!(
-            "进入 Rth={}, 定位丢失转 Landing={}（最终 {:?}）",
-            in_rth, fell_to_landing, out.state
+            "进入 Rth={}, 定位丢失退回等待={}, 期间不降落={}, 定位恢复再入 Rth={}（最终 {:?}）",
+            in_rth, fell_to_wait, stayed_waiting, reentered_rth, r.last.state
         ),
         frames: r.frames,
     }
@@ -956,6 +1050,8 @@ pub fn all() -> Vec<fn() -> Report> {
         pos_hold_wind_reject,
         lostlink_rth,
         lostlink_rth_gps_lost,
+        lostlink_wait_tilt_emergency,
+        lostlink_wait_levels_out,
         remote_freshness,
         timing_input_stress,
     ]

@@ -154,6 +154,11 @@ pub const CFG_LOSTLINK_WAIT_SEC: f32 = 5.0;
 /// 倾角上限比手动自稳更保守（与 CFG_POS_TILT_MAX_DEG 同级取小）。
 pub const CFG_RTH_TILT_MAX_DEG: f32 = 20.0;
 
+/// #43：失联自主阶段（无定高时）悬停油门向 CFG_HOVER_THROTTLE 收敛
+/// 的速率（油门/秒）。足够慢以不注入阶跃扰动，足够快以在秒级压住
+/// 巡航油门带来的持续爬升。
+pub const CFG_RTH_HOVER_CONVERGE_RATE_S: f32 = 0.10;
+
 /* ==================== 摇杆姿势检测 ==================== */
 
 pub const CFG_STICK_THROTTLE_LOW: f32 = 0.05;

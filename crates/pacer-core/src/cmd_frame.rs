@@ -10,6 +10,20 @@ pub const CMD_FRAME_HDR1: u8 = 0xAA;
 pub const CMD_FRAME_HDR2: u8 = 0x5A;
 pub const CMD_FRAME_MAX: usize = 64;
 
+/// #26/#43：命令帧解析结果——合法命令文本之外，还要把校验失败等
+/// 拒绝原因显式暴露给调用方（固件打印原因，地面能看见为什么没执行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdFrameEvent<'a> {
+    /// 合法帧：命令文本
+    Cmd(&'a str),
+    /// XOR 校验失败（帧头/长度合法但 CRC 不对）
+    CrcFail,
+    /// 长度字段非法（0 或超上限）
+    BadLen,
+    /// 文本不是合法 UTF-8
+    NotUtf8,
+}
+
 /// 命令帧状态机 (对应 C g_cmd + remote_cmd_rx_callback)
 #[derive(Debug, Clone)]
 pub struct CmdFrameParser {
@@ -35,8 +49,9 @@ impl CmdFrameParser {
         }
     }
 
-    /// 喂入一个字节。返回 Some(命令文本) 表示收到合法命令。
-    pub fn push_byte(&mut self, b: u8) -> Option<&str> {
+    /// 喂入一个字节。返回 Some(事件)：合法命令、或显式的拒绝原因
+    /// （#26/#43：校验失败不再静默，地面可见）。
+    pub fn push_byte(&mut self, b: u8) -> Option<CmdFrameEvent<'_>> {
         match self.stage {
             0 => {
                 if b == CMD_FRAME_HDR1 {
@@ -58,7 +73,7 @@ impl CmdFrameParser {
                 self.len = b;
                 if self.len == 0 || self.len as usize > CMD_FRAME_MAX {
                     self.stage = 0;
-                    return None;
+                    return Some(CmdFrameEvent::BadLen);
                 }
                 self.buf[2] = b;
                 self.idx = 3;
@@ -84,9 +99,12 @@ impl CmdFrameParser {
                 self.stage = 0;
                 if crc == b {
                     // 转成 &str (ASCII 命令)
-                    core::str::from_utf8(&self.buf[3..3 + self.len as usize]).ok()
+                    match core::str::from_utf8(&self.buf[3..3 + self.len as usize]) {
+                        Ok(s) => Some(CmdFrameEvent::Cmd(s)),
+                        Err(_) => Some(CmdFrameEvent::NotUtf8),
+                    }
                 } else {
-                    None // C: "[RC] cmd CRC fail"
+                    Some(CmdFrameEvent::CrcFail) // C: "[RC] cmd CRC fail"
                 }
             }
             _ => {
@@ -122,7 +140,7 @@ mod tests {
         let mut p = CmdFrameParser::new();
         let mut out = None;
         for &b in &frame("status") {
-            if let Some(cmd) = p.push_byte(b) {
+            if let Some(CmdFrameEvent::Cmd(cmd)) = p.push_byte(b) {
                 out = Some(std::string::ToString::to_string(cmd));
             }
         }
@@ -137,7 +155,7 @@ mod tests {
         f[last] ^= 0xFF;
         let mut out = None;
         for &b in &f {
-            if let Some(cmd) = p.push_byte(b) {
+            if let Some(CmdFrameEvent::Cmd(cmd)) = p.push_byte(b) {
                 out = Some(std::string::ToString::to_string(cmd));
             }
         }
@@ -152,7 +170,7 @@ mod tests {
         }
         let mut out = None;
         for &b in &frame("scan") {
-            if let Some(cmd) = p.push_byte(b) {
+            if let Some(CmdFrameEvent::Cmd(cmd)) = p.push_byte(b) {
                 out = Some(std::string::ToString::to_string(cmd));
             }
         }
@@ -165,11 +183,11 @@ mod tests {
         // len=0 非法
         assert!(p.push_byte(0xAA).is_none());
         assert!(p.push_byte(0x5A).is_none());
-        assert!(p.push_byte(0).is_none());
+        assert_eq!(p.push_byte(0), Some(CmdFrameEvent::BadLen));
         // 状态机应复位
         let mut out = None;
         for &b in &frame("imu") {
-            if let Some(cmd) = p.push_byte(b) {
+            if let Some(CmdFrameEvent::Cmd(cmd)) = p.push_byte(b) {
                 out = Some(std::string::ToString::to_string(cmd));
             }
         }
@@ -183,5 +201,35 @@ mod tests {
         assert!(p.push_byte(0xAA).is_none());
         assert!(p.push_byte(0x55).is_none()); // stage 1 非法 → 复位
         assert!(p.push_byte(0x00).is_none());
+    }
+
+    #[test]
+    fn crc_fail_reports_reason() {
+        // #26/#43：校验失败不再静默——返回 CrcFail 供固件打印原因
+        let mut p = CmdFrameParser::new();
+        let mut f = frame("status");
+        let last = f.len() - 1;
+        f[last] ^= 0xFF;
+        let mut ev = None;
+        for &b in &f {
+            if let Some(e) = p.push_byte(b) {
+                ev = Some(match e {
+                    CmdFrameEvent::Cmd(_) => "cmd",
+                    CmdFrameEvent::CrcFail => "crc",
+                    CmdFrameEvent::BadLen => "len",
+                    CmdFrameEvent::NotUtf8 => "utf8",
+                });
+            }
+        }
+        assert_eq!(ev, Some("crc"));
+    }
+
+    #[test]
+    fn bad_len_reports_reason() {
+        // len=0 非法 → 显式 BadLen
+        let mut p = CmdFrameParser::new();
+        assert_eq!(p.push_byte(0xAA), None);
+        assert_eq!(p.push_byte(0x5A), None);
+        assert_eq!(p.push_byte(0), Some(CmdFrameEvent::BadLen));
     }
 }

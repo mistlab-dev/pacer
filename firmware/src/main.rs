@@ -185,8 +185,12 @@ const RST_CODE_WWDG: u8 = 4;
 const RST_CODE_IWDG: u8 = 5;
 const RST_CODE_OTHER: u8 = 6;
 
-fn rst_encode(code: u8, abnormal: bool) -> [u8; RSTREC_SIZE] {
-    let mut buf = [0u8; RSTREC_SIZE];
+/// confirm 改写持久化记录用的原因码：地面确认属软件动作（abnormal=0）
+fn rst_code_prev_confirmed() -> u8 {
+    RST_CODE_SW
+}
+
+fn rst_encode(code: u8, abnormal: bool) -> [u8; RSTREC_SIZE] {    let mut buf = [0u8; RSTREC_SIZE];
     buf[0..4].copy_from_slice(&RSTREC_MAGIC.to_le_bytes());
     buf[4] = RSTREC_VERSION;
     buf[5] = code;
@@ -394,6 +398,11 @@ impl UartTxQueue {
     /// 入队一段 ASCII（非阻塞，队列满时丢弃尾部并计数）
     fn push_str(&mut self, s: &str) {
         self.push_bytes(s.as_bytes());
+    }
+
+    /// 剩余可入队字节数（#40 分批导出用）
+    fn free(&self) -> usize {
+        self.buf.capacity() - self.buf.len()
     }
 
     /// 入队一段字节（MAVLink 帧用）
@@ -616,6 +625,10 @@ mod app {
         rc_pending_overflow: u32,
         /// #40：最小飞行记录（RAM 环形，10Hz 采样）
         log_buf: heapless::Vec<LogEntry, 256>,
+        /// #40：分批导出进度（log 命令每次只导出 TX 队列能装下的条数，
+        /// 剩余条目下次 `log` 继续，全部发出后才清空缓冲——导出不完整
+        /// 不得清空，否则数据永久丢失）。
+        log_export_idx: usize,
         /// MAVLink v2 帧缓冲（替换旧 telem_frame 20B 帧）
         mav_raw: MAVLinkV2MessageRaw,
         /// MAVLink 发送头（system/component/sequence，sequence 递增）
@@ -629,6 +642,10 @@ mod app {
         /// #25：参数记录的 flash 位置
         param_off: usize,
         param_sec: u8,
+        /// #39/#43：bank1 flash（复位记录所在）——`confirm` 解锁确认时
+        /// 要把持久化记录改写为"已确认"，锁才能跨上电保持。单 bank
+        /// 配置（记录无法持久化）时为 None，confirm 只清内存锁。
+        rst_bank: Option<stm32h7xx_hal::flash::LockedFlashBank>,
     }
 
 
@@ -779,12 +796,16 @@ mod app {
     cli_tx.write_blocking(s.as_str());
     // 读上次持久化的复位记录（dual-bank）：与本次 RCC.RSR 实测互相印证
     // ——上次若是看门狗复位而本次记录丢了（如首次写入前掉电），这里可见。
+    // #39（#43 验收修正）：记录同时用于解锁锁——prev 异常且未 confirm
+    // （记录仍带 abnormal=1）→ 本次启动保持锁。
+    let mut rst_prev_rec: Option<(u8, bool)> = None;
     if let Some(rst_bank) = bank1_opt.as_ref() {
         let data = rst_bank.read_all();
         if RST_OFFSET_DUAL + RSTREC_SIZE <= data.len() {
             let mut buf = [0u8; RSTREC_SIZE];
             buf.copy_from_slice(&data[RST_OFFSET_DUAL..RST_OFFSET_DUAL + RSTREC_SIZE]);
-            match rst_decode(&buf) {
+            rst_prev_rec = rst_decode(&buf);
+            match rst_prev_rec {
                 Some((code, abnormal)) => {
                     let prev = match code {
                         RST_CODE_POR => "power-on",
@@ -813,8 +834,11 @@ mod app {
     // 持久化：dual-bank 时复位记录放 bank1 扇区 0（bank1_opt 仍在手，
     // 与零偏 bank2 扇区 0 / 参数 bank2 扇区 1 互不覆盖）；单 bank 无
     // 空闲扇区（bias 15 / params 14 已占）→ 只打印不持久化。
+    // #39（#43 验收修正）：写完后 bank1 继续交给 ctrl_tick——`confirm`
+    // 解锁确认要更新持久化记录（写"已确认"），否则锁只看本次启动
+    // 原因，异常复位后正常上电即可绕过。
     let rst_rec = rst_encode(rst_code, rst_was_abnormal);
-    if let Some(mut rst_bank) = bank1_opt {
+    if let Some(rst_bank) = bank1_opt.as_mut() {
         iwdg_slow();
         {
             let mut un = rst_bank.unlocked();
@@ -850,8 +874,15 @@ mod app {
     // 姿态滤波 + 控制闭环（每拍逻辑都在 pacer-core::control，固件只做采样与写 PWM）
     let mut ctrl = ControlLoop::new();
     ctrl.set_imu_ok(imu_ok);
-    // #39：上次异常复位（看门狗）→ 未确认前禁止解锁（串口/摇杆都拦）
-    ctrl.flight.arm_locked = rst_was_abnormal;
+    // #39（#43 验收修正）：解锁锁 = 本次启动异常 **或** 上次持久化记录
+    // 异常（未确认）。锁状态随记录持久化——异常复位后即使再次正常
+    // 上电，未 `confirm` 前仍禁止解锁；`confirm` 会把持久化记录改写
+    // 为"已确认"（abnormal=0），锁随之解除。
+    let prev_record_abnormal_unconfirmed = matches!(
+        rst_prev_rec,
+        Some((_, true))
+    );
+    ctrl.flight.arm_locked = rst_was_abnormal || prev_record_abnormal_unconfirmed;
 
     // ---- #25：运行时参数掉电保存 ----
     // 读回已保存的参数记录（与零偏记录不同扇区，互不覆盖）：
@@ -865,6 +896,9 @@ mod app {
     match params_flash_load(&bias_bank, param_off) {
         Some(p) => {
             p.apply_to_attitude(&mut ctrl.att_ctrl);
+            // #25（#43 验收修正）：持久化参数里的悬停油门同样要应用
+            // 到混控器（原来只应用增益，hover_thr 记录形同虚设）
+            p.apply_hover(&mut ctrl.mixer);
             cli_tx.write_blocking( "PACER PARAM LOADED\r\n");
         }
         None => {
@@ -920,6 +954,8 @@ mod app {
     let fsm = RemoteFsm::new();
     let cmd_parser = CmdFrameParser::new();
     let cli_line = CliBuf::new();
+    // #40：分批导出进度（log 命令用）
+    let log_export_idx: usize = 0;
     let tick: u32 = 0;
     let status_count: u32 = 0;
     let imu_err_count: u32 = 0;
@@ -984,6 +1020,7 @@ mod app {
             rc_pending,
             rc_pending_overflow,
             log_buf,
+            log_export_idx,
             mav_raw,
             mav_hdr,
             hb_last_tick,
@@ -993,6 +1030,7 @@ mod app {
             bias_sec,
             param_off,
             param_sec,
+            rst_bank: bank1_opt,
         },
     )
     }
@@ -1002,8 +1040,9 @@ mod app {
         ch_fl, ch_fr, ch_rl, ch_rr, adc, bat_pin, fsm, cmd_parser, cli_line,
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_bank, bias_off, bias_sec,
-        param_off, param_sec,
-        imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf], binds = TIM2, priority = 1)]
+        param_off, param_sec, rst_bank,
+        imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf,
+        log_export_idx], binds = TIM2, priority = 1)]
     fn ctrl_tick(ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -1035,6 +1074,7 @@ mod app {
             rc_pending,
             rc_pending_overflow: rc_pending_overflow_ref,
             log_buf,
+            log_export_idx: log_export_idx_ref,
             mav_raw,
             mav_hdr,
             hb_last_tick,
@@ -1044,9 +1084,12 @@ mod app {
             bias_sec: bias_sec_ref,
             param_off: param_off_ref,
             param_sec: param_sec_ref,
+            rst_bank,
         } = ctx.local;
         // 标量状态取拷贝, 任务尾部写回; 其余资源直接用引用绑定
         let mut tick: u32 = *tick_ref;
+        // #40：分批导出进度（拍尾写回；本地拷贝便于 CLI 段递增）
+        let mut log_export_idx: usize = *log_export_idx_ref;
         let mut status_count: u32 = *status_count_ref;
         let mut imu_err_count: u32 = *imu_err_count_ref;
         let mut telem_enabled: bool = *telem_enabled_ref;
@@ -1164,6 +1207,14 @@ mod app {
                             cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::SetPid { axis, rate_mode, param, value }) => {
+                            // #43 验收修正（原审查项）：400Hz 中断里调
+                            // params_flash_save 必须限制在未解锁状态——
+                            // 飞行中擦写 flash 既卡实时时序，飞手改的
+                            // 增益也可能被半写记录污染。与 #36 维护命令
+                            // 同一口径：只在 Disarmed 执行。
+                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                                cli_tx.push_str("\r\n[ERR] not disarmed (pid changes only on ground)\r\n> ");
+                            } else {
                             // #25：串口改参数必须经参数表上下限，不再直接
                             // 改控制器绕过 Params::set 的区间检查。改成功
                             // 立即落盘（掉电保存）。控制器现值先读回参数
@@ -1201,22 +1252,58 @@ mod app {
                                     cli_tx.push_str("\r\n[ERR] out of range (params limits)\r\n> ");
                                 }
                             }
+                            }
                         }
                         Some(CliCmd::Confirm) => {
-                            // #39：确认异常复位，解除解锁锁（地面明确确认）
+                            // #39（#43 验收修正）：确认异常复位，解除解锁
+                            // 锁（地面明确确认）。锁随持久化记录跨上电
+                            // 保持，confirm 必须同步改写记录（erase+重写
+                            // abnormal=0），否则下次正常上电又被锁。
+                            // flash 写入不在 400Hz 中断的时序预算内——
+                            // 这里在 CLI 分发路径（本拍剩余时间预算内，
+                            // 与 params_flash_save 同级的既有风险，写前
+                            // 喂狗）执行，与 #25 落盘同策略。
                             if ctrl.flight.arm_locked {
                                 ctrl.flight.arm_locked = false;
-                                cli_tx.push_str("\r\n[OK] reset lock confirmed, arm allowed\r\n> ");
+                                let mut saved = false;
+                                if let Some(mut bank) = rst_bank.take() {
+                                    iwdg_slow();
+                                    {
+                                        let mut un = bank.unlocked();
+                                        let _ = un.erase_sector(RST_SECTOR_DUAL);
+                                        let _ = un.program(
+                                            RST_OFFSET_DUAL,
+                                            rst_encode(rst_code_prev_confirmed(), false).iter(),
+                                        );
+                                    }
+                                    iwdg_restore();
+                                    *rst_bank = Some(bank);
+                                    saved = true;
+                                }
+                                if saved {
+                                    cli_tx.push_str("\r\n[OK] reset lock confirmed (persisted), arm allowed\r\n> ");
+                                } else {
+                                    cli_tx.push_str("\r\n[OK] reset lock confirmed (RAM only), arm allowed\r\n> ");
+                                }
                             } else {
                                 cli_tx.push_str("\r\n[OK] no reset lock\r\n> ");
                             }
                         }
                         Some(CliCmd::Log) => {
-                            // #40：导出并清空最小飞行记录。逐条格式化成
-                            // 行入发送队列（非阻塞，#29），不堵控制拍。
+                            // #40（#43 验收修正）：导出最小飞行记录。
+                            // 两条纪律：
+                            // 1. 分批——TX 队列 16KB，单条最坏 ~64B，256 条
+                            //    最坏 ~16.4KB 会溢出。每条入队前看队列剩余
+                            //    空间，装不下即停（进度留在 log_export_idx），
+                            //    下次 `log` 从断点继续。
+                            // 2. 不完整不清空——只有全部条目都发出去了
+                            //    才清缓冲；半途而废的导出保留记录。
                             let n = log_buf.len();
-                            cli_tx.push_str("\r\n--- flight log (10Hz, oldest first) ---\r\n");
-                            for e in log_buf.iter() {
+                            if log_export_idx == 0 {
+                                cli_tx.push_str("\r\n--- flight log (10Hz, oldest first) ---\r\n");
+                            }
+                            let mut sent = 0usize;
+                            for e in log_buf.iter().skip(log_export_idx) {
                                 let mut s = heapless::String::<96>::new();
                                 let _ = write!(
                                     s,
@@ -1231,14 +1318,37 @@ mod app {
                                     e.tick_us,
                                     e.fresh
                                 );
+                                if cli_tx.free() < s.len() {
+                                    break;
+                                }
+                                cli_tx.push_str(s.as_str());
+                                log_export_idx += 1;
+                                sent += 1;
+                            }
+                            if log_export_idx >= n {
+                                let mut s = heapless::String::<48>::new();
+                                let _ = write!(s, "--- {} entries, buffer cleared ---\r\n> ", n);
+                                cli_tx.push_str(s.as_str());
+                                log_buf.clear();
+                                log_export_idx = 0;
+                            } else {
+                                let mut s = heapless::String::<64>::new();
+                                let _ = write!(
+                                    s,
+                                    "--- sent {}, {} pending (send 'log' to continue) ---\r\n> ",
+                                    sent,
+                                    n - log_export_idx
+                                );
                                 cli_tx.push_str(s.as_str());
                             }
-                            let mut s = heapless::String::<48>::new();
-                            let _ = write!(s, "--- {} entries, buffer cleared ---\r\n> ", n);
-                            cli_tx.push_str(s.as_str());
-                            log_buf.clear();
                         }
-                        Some(CliCmd::ResetPid) => {                            // 默认值统一从参数表取（rate + angle 两环都复位），
+                        Some(CliCmd::ResetPid) => {
+                            // #43 验收修正：同 set pid——400Hz 中断里
+                            // params_flash_save 限制在未解锁状态。
+                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                                cli_tx.push_str("\r\n[ERR] not disarmed (pid changes only on ground)\r\n> ");
+                            } else {
+                            // 默认值统一从参数表取（rate + angle 两环都复位），
                             // config::CFG_* 只在 params.rs 里作为默认值出现一次。
                             // #25：复位也要落盘（否则上电又回到旧参数）。
                             let p = Params::defaults();
@@ -1249,6 +1359,7 @@ mod app {
                             } else {
                                 "\r\n[OK] PID gains reset (flash save FAILED)\r\n> "
                             });
+                            }
                         }
                         Some(CliCmd::Mode { rate }) => match rate {
                             None => cli_tx.push_str(
@@ -1500,7 +1611,23 @@ mod app {
                                 if k == "hover_thr" {
                                     if (0.0..=1.0).contains(&value) {
                                         ctrl.mixer.set_hover_throttle(value);
-                                        cli_tx.push_str("\r\n[OK] hover_thr set\r\n> ");
+                                        // #25（#43 验收修正）：同步写参数表
+                                        // 并落盘——from_attitude 只抄增益，
+                                        // 只改混控器的话下次上电 hover_thr
+                                        // 回默认值，改了等于白改。
+                                        let mut p = Params::from_attitude(&ctrl.att_ctrl);
+                                        let sv = match p.set_by_name("thr.hover", value) {
+                                            Ok(_) => {
+                                                p.apply_hover(&mut ctrl.mixer);
+                                                params_flash_save(bias_bank, *param_off_ref, *param_sec_ref, &p).is_ok()
+                                            }
+                                            Err(_) => false,
+                                        };
+                                        cli_tx.push_str(if sv {
+                                            "\r\n[OK] hover_thr set (saved)\r\n> "
+                                        } else {
+                                            "\r\n[OK] hover_thr set (flash save FAILED)\r\n> "
+                                        });
                                     } else {
                                         cli_tx.push_str("\r\n[ERR] hover_thr range 0.0~1.0\r\n> ");
                                     }
@@ -1585,19 +1712,38 @@ mod app {
                 fsm.freshness().note_legal_frame(t_ms);
             }
         }
-        if let Some(cmd_text) = cmd_parser.push_byte(b) {
-            // #26：合法命令帧必须执行命令文本，而不是只打印"收到"。
-            // 命令文本（+行结束符）进入无线命令队列，下一拍的 CLI
-            // 处理段会逐字节走与地面串口完全相同的解析+分发路径
-            // （同一套 Disarmed 限制、参数上限、回显）。非法/校验失败
-            // 的帧在 push_byte 处已被拒绝，不会走到这里。
-            for cb in cmd_text.bytes() {
-                if rc_pending.push_back(cb).is_err() {
-                    rc_pending_overflow = rc_pending_overflow.wrapping_add(1);
+        if let Some(ev) = cmd_parser.push_byte(b) {
+            // #26/#43：合法命令帧必须执行命令文本；校验失败等拒绝
+            // 情况显式打印原因（原实现返回空静默吞掉，地面不知道
+            // 为什么命令没执行）。命令文本（+行结束符）进入无线命令
+            // 队列，下一拍的 CLI 处理段走与地面串口完全相同的解析+
+            // 分发路径（同一套 Disarmed 限制、参数上限、回显）。
+            match ev {
+                pacer_core::cmd_frame::CmdFrameEvent::Cmd(cmd_text) => {
+                    for cb in cmd_text.bytes() {
+                        if rc_pending.push_back(cb).is_err() {
+                            rc_pending_overflow = rc_pending_overflow.wrapping_add(1);
+                        }
+                    }
+                    if rc_pending.push_back(b'\r').is_err() {
+                        rc_pending_overflow = rc_pending_overflow.wrapping_add(1);
+                    }
                 }
-            }
-            if rc_pending.push_back(b'\r').is_err() {
-                rc_pending_overflow = rc_pending_overflow.wrapping_add(1);
+                pacer_core::cmd_frame::CmdFrameEvent::CrcFail => {
+                    let mut s = heapless::String::<40>::new();
+                    let _ = write!(s, "\r\n[RC] cmd frame rejected: CRC fail\r\n> ");
+                    cli_tx.push_str(s.as_str());
+                }
+                pacer_core::cmd_frame::CmdFrameEvent::BadLen => {
+                    let mut s = heapless::String::<40>::new();
+                    let _ = write!(s, "\r\n[RC] cmd frame rejected: bad len\r\n> ");
+                    cli_tx.push_str(s.as_str());
+                }
+                pacer_core::cmd_frame::CmdFrameEvent::NotUtf8 => {
+                    let mut s = heapless::String::<40>::new();
+                    let _ = write!(s, "\r\n[RC] cmd frame rejected: not utf8\r\n> ");
+                    cli_tx.push_str(s.as_str());
+                }
             }
         }
     }
@@ -1831,6 +1977,10 @@ mod app {
                 tof_mm: None,
                 // #37/#24：无定位源（GPS/光流未接，#22/#24）——恒 None。
                 // 位置环逻辑已就绪，定位源接上后换成实测 PosVel。
+                // #43 验收：真机上据此**不会进 Rth**（返航需定位），失联后
+                // 停在 LostLinkWait 悬停等待——这是无返航手段时的正确保守
+                // 行为（不降落、不盲飞），等待期倾斜/低压/IMU 安全链仍生效。
+                // 定位源接入（#22/#24）后此路径自动获得返航能力。
                 pos: None,
             },
             CONTROL_DT,
@@ -1858,6 +2008,10 @@ mod app {
                     log_buf[i] = log_buf[i + 1];
                 }
                 let _ = log_buf.pop();
+                // #40：缓冲内容前移一格，分批导出进度作废重置
+                // （导出中的数据本来就有新采样不断进来，下次 log 从头
+                // 重新导出——剩余旧条目已被覆盖，无从断点续传）
+                *log_export_idx_ref = 0;
             }
             let _ = log_buf.push(entry);
         }
@@ -1876,6 +2030,9 @@ mod app {
         *rc_pending_overflow_ref = rc_pending_overflow;
         // #28：记录本拍耗时（含 queue drain / CLI / 控制闭环全部）
         tick_timing_record(tick_start_cycles);
+
+        // #40：分批导出进度写回（下一拍 log 断点续传用）
+        *log_export_idx_ref = log_export_idx;
 
         /* ---- #32：清除 TIM2 更新标志（UIF）----
          * 核对结论（源码证据，未上板实测）：

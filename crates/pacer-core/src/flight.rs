@@ -153,13 +153,25 @@ impl FlightManager {
         max_tilt: f32,
         current_throttle: f32,
     ) -> Option<SafetyEvent> {
-        /* 1. 倾斜保护 */
-        if self.state == FlightState::Flying && self.tilt(roll, pitch) > max_tilt {
+        /* 1. 倾斜保护：Flying **以及失联自主阶段（LostLinkWait/Rth）**
+         * 都要生效——等待/返航时飞手不在杆，机体异常倾斜同样必须停机。
+         * （#43 验收指出的缺口：此前的保护只挂在 Flying 分支，等待/
+         * 返航状态绕过了安全链。） */
+        if matches!(
+            self.state,
+            FlightState::Flying | FlightState::LostLinkWait | FlightState::Rth
+        ) && self.tilt(roll, pitch) > max_tilt
+        {
             self.state = FlightState::Emergency;
             return Some(SafetyEvent::TiltEmergency);
         }
-        /* 2. 电池 */
-        if battery == crate::battery::BatteryStatus::Critical && self.state == FlightState::Flying
+        /* 2. 电池低压自动降落：同上，自主阶段同样生效（等待/返航中
+         * 电量判死也要转入降落）。 */
+        if battery == crate::battery::BatteryStatus::Critical
+            && matches!(
+                self.state,
+                FlightState::Flying | FlightState::LostLinkWait | FlightState::Rth
+            )
         {
             self.state = FlightState::Landing;
             self.begin_landing(current_throttle);
@@ -171,11 +183,12 @@ impl FlightManager {
          *   Flying --失联沿--> LostLinkWait（悬停等待，不降落）
          *   LostLinkWait --超 CFG_LOSTLINK_WAIT_SEC 且有定位--> Rth
          *   LostLinkWait --超时但无定位--> 继续等待（返航不可行，
-         *       不发明新的自主动作；等待时长无兜底动作，由电池/降
-         *       落等其他安全链兜底）
+         *       不发明新的自主动作）
          *   LostLinkWait/Rth --遥控恢复--> Flying（飞手随时接管）
-         * Rth 中定位丢失 → Landing（连位置反馈都丢了，自主可控的
-         * 剩余动作只有慢降；由 control 层执行，此处不判）。
+         *   Rth --定位丢失--> LostLinkWait（继续等待，不降落：
+         *       #7"没遥控不能直接降落"对整个失联自主阶段成立）
+         * 等待/返航全程倾斜/低压/IMU 三项安全链持续生效（见上面
+         * 1/2/4 条——不再只挂在 Flying 分支，#43 验收修正）。
          * 等待时长 CFG_LOSTLINK_WAIT_SEC 为暂定值，Tian 未拍板。 */
         if self.remote_connected {
             self.remote_lost = false;
@@ -203,7 +216,12 @@ impl FlightManager {
          * 无保护状态。降落的闭环/降级路径同样依赖姿态反馈，
          * IMU 没了"降落"不成立 → 进 Emergency（电机停、姿态
          * 控制禁用），与倾斜保护同级，需紧急恢复姿势解除。 */
-        if !self.imu_ok && self.state == FlightState::Flying {
+        if !self.imu_ok
+            && matches!(
+                self.state,
+                FlightState::Flying | FlightState::LostLinkWait | FlightState::Rth
+            )
+        {
             self.state = FlightState::Emergency;
             return Some(SafetyEvent::ImuFaultEmergency);
         }
@@ -376,7 +394,10 @@ pub enum SafetyEvent {
     RemoteLostWait,
     /// #15：等待超时（CFG_LOSTLINK_WAIT_SEC，暂定值）转入自动返航
     RthBegin,
-    /// #15：返航中定位反馈丢失，无法继续位置闭环 → 转自主慢降
+    /// #15：返航中定位反馈丢失，无法继续位置闭环 → **退回
+     /// LostLinkWait 继续悬停等待**（#43 验收修正：原实现转降落，
+     /// 与 #7"没遥控不能直接降落"冲突；等待期定位恢复且计时满足
+     /// → 自动再入 Rth）。
     RthGpsLost,
     /// #12：飞行中 IMU 连续失效（姿态反馈不可信，继续盲飞）。
     /// 进入 Emergency（电机停、姿态控制禁用），不走降落——
@@ -520,6 +541,49 @@ mod tests {
         );
         assert!(f.begin_rth());
         assert_eq!(f.state, FlightState::Rth);
+    }
+
+    /// #43 验收修正：安全链必须覆盖失联自主阶段（LostLinkWait/Rth）。
+    /// 原实现只在 Flying 判倾斜/低压/IMU，等待/返航时飞手不在杆，
+    /// 保护缺失（验收在仿真上实测 75° 倾斜仍保持等待、电机仍 0.5）。
+    #[test]
+    fn safety_chain_active_in_autonomous_phases() {
+        // 倾斜 → Emergency（等待中）
+        let mut f = flying();
+        f.remote_connected = false;
+        let _ = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
+        assert_eq!(f.state, FlightState::LostLinkWait);
+        let ev = f.check_safety(75.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
+        assert_eq!(ev, Some(SafetyEvent::TiltEmergency));
+        assert_eq!(f.state, FlightState::Emergency, "等待期倾斜必须停机");
+
+        // 倾斜 → Emergency（返航中）
+        let mut f = flying();
+        f.remote_connected = false;
+        let _ = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
+        assert!(f.begin_rth());
+        let ev = f.check_safety(0.0, 75.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
+        assert_eq!(ev, Some(SafetyEvent::TiltEmergency));
+        assert_eq!(f.state, FlightState::Emergency, "返航期倾斜必须停机");
+
+        // 电池 Critical → Landing（等待中）
+        let mut f = flying();
+        f.remote_connected = false;
+        let _ = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
+        assert_eq!(f.state, FlightState::LostLinkWait);
+        let ev = f.check_safety(0.0, 0.0, BatteryStatus::Critical, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
+        assert_eq!(ev, Some(SafetyEvent::BatteryCriticalLand));
+        assert_eq!(f.state, FlightState::Landing, "等待期低压必须转降落");
+
+        // IMU 失效 → Emergency（返航中）
+        let mut f = flying();
+        f.remote_connected = false;
+        let _ = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
+        assert!(f.begin_rth());
+        f.imu_ok = false;
+        let ev = f.check_safety(0.0, 0.0, BatteryStatus::Ok, CFG_QUAD_MAX_TILT_EMERGENCY, 0.5);
+        assert_eq!(ev, Some(SafetyEvent::ImuFaultEmergency));
+        assert_eq!(f.state, FlightState::Emergency, "返航期 IMU 失效必须停机");
     }
 
     #[test]

@@ -206,6 +206,15 @@ impl Params {
         }
     }
 
+    /// #25/#43：把悬停油门（thr.hover）写进混控器。
+    /// `config set hover_thr` 落盘与上电载入持久化记录后调用——
+    /// 只改混控器不落盘（旧实现）会在下次上电回到默认值。
+    pub fn apply_hover(&self, mixer: &mut impl crate::mixer::Mixer) {
+        if let Some(v) = self.get(IDX_HOVER_THROTTLE) {
+            mixer.set_hover_throttle(v);
+        }
+    }
+
     /// #25：(轴, 是否速率环, kp/ki/kd) → 参数表索引。
     /// yaw 没有角度环 → None。
     pub fn gain_index(

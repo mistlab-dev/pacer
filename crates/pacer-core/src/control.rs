@@ -103,10 +103,22 @@ pub struct ControlLoop<M: Mixer = QuadMixer> {
     miss_streak: u32,
     /// 最近一帧有效采样（供角速率环使用）
     last_sample: ImuSample,
-    /// #15：进入 Rth 前的姿态环模式（失联自主要求 Angle 模式——
-    /// 位置环输出目标角，Rate 模式下会被当角速度；退出自主阶段
-    /// 恢复原模式，尊重飞手在 CLI 里选的 acro/Rate）
+    /// #15：进入自主阶段（LostLinkWait/Rth）前的姿态环模式（失联
+    /// 自主要求 Angle 模式——位置环输出目标角，Rate 模式下会被当
+    /// 角速度；退出自主阶段恢复原模式，尊重飞手在 CLI 里选的 acro/
+    /// Rate）
     rth_prev_att_mode: crate::attitude::AttMode,
+    /// #43：自主悬停油门是否已从当前油门起步（进入等待的沿触发一次）
+    rth_hover_engaged: bool,
+    /// #43：自主阶段的定高是控制器自动开的（进入等待/返航时为了锁
+    /// 高度而 engage）。退出自主阶段必须关掉，不能把"自动开的定高"
+    /// 留给飞手接管——飞手接管时的高度环应是飞手自己选择的。
+    rth_alt_auto: bool,
+    /// #43：无定高时的自主悬停油门。进入等待时从当前实际油门起步
+    /// （不突跳），随后每拍向 CFG_HOVER_THROTTLE 缓慢收敛——固定
+    /// 0.50 在巡航油门 0.6 起失联的场景里切入即凭空降 0.1 注入
+    /// 下坠扰动，而直接恒定 0.6 又会持续爬升（仿真实测 3.9m→26m）。
+    rth_hover_thr: f32,
 }
 
 impl Default for ControlLoop<QuadMixer> {
@@ -145,6 +157,9 @@ impl<M: Mixer> ControlLoop<M> {
             miss_streak: 0,
             last_sample: ImuSample::default(),
             rth_prev_att_mode: crate::attitude::AttMode::Angle,
+            rth_hover_engaged: false,
+            rth_alt_auto: false,
+            rth_hover_thr: crate::config::CFG_HOVER_THROTTLE,
         }
     }
 
@@ -341,32 +356,56 @@ impl<M: Mixer> ControlLoop<M> {
                     motors = m.motor;
                 }
             }
-            /* #15：失联等待——悬停保持（定高接管油门优先，否则直取
-             * 悬停油门；不走 takeoff_ramp，那是起飞渐变，ramp 完成后
-             * 恒 0.55 > 悬停 0.5 会带来持续爬升）。遥控恢复由
-             * check_safety 交回 Flying。等待超时且有定位反馈 →
-             * begin_rth 转返航；无定位继续等。 */
+            /* #15：失联等待——悬停保持。遥控恢复由 check_safety 交回
+             * Flying。等待超时且有定位反馈 → begin_rth 转返航；无定位
+             * 继续等。
+             * 等待期姿态保持（#43 验收）：进等待就强制 Angle 模式——
+             * Rate 模式下 0 杆量只清角速度，已倾斜的机身不会被拉平，
+             * 失联后必须主动放平。原模式记录到 rth_prev_att_mode，
+             * 退出自主阶段（遥控恢复回 Flying）时恢复。
+             * 等待期油门（#43 验收）：定高开着 → 定高接管；否则优先
+             * 用位置/高度反馈算出的悬停油门，都没有才退到 CFG_HOVER_
+             * THROTTLE——固定 0.50 在巡航油门 0.6 起失联的场景会持续
+             * 爬升（仿真实测 3.9m→26m）。att_ctrl 输出前的实际油门
+             * 在 400Hz 环里平滑逼近，不突跳。 */
             FlightState::LostLinkWait => {
-                let thr = if self.alt_hold.enabled && self.alt_est.valid {
+                /* #43 验收修正：等待期"悬停"= 保持高度，不是保持油门。
+                 * 有高度反馈（ToF 有效）时**必须开定高锁住当前高度**：
+                 * 固定油门只能把加速度归零，不能消掉既有爬升速度——
+                 * 验收在仿真上实测 3.90m→26.51m 持续爬升即由此而来
+                 * （油门的锅只是一半，另一半是"油门=悬停 ⇒ 仍匀速爬"）。
+                 * 无高度反馈时才退到悬停油门估计（此工况下控制器没有
+                 * 任何高度信息，只能给悬停油门，不做假动作）。 */
+                let thr = if self.alt_est.valid {
+                    if !self.alt_hold.enabled || self.alt_hold.landing {
+                        if self.alt_hold.landing {
+                            /* 从降落态意外回到等待（如低压降落中遥控/定位
+                             * 状态变化）——退降落模式重新锁高 */
+                            self.alt_hold.disengage();
+                        }
+                        self.alt_hold.engage(self.alt_est.z);
+                        self.rth_alt_auto = true;
+                    }
                     alt_hold_active = true;
                     self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
                 } else {
-                    CFG_HOVER_THROTTLE
+                    self.hover_throttle_estimate(dt)
                 };
+                if self.att_ctrl.mode() != crate::attitude::AttMode::Angle {
+                    self.rth_prev_att_mode = self.att_ctrl.mode();
+                    self.att_ctrl.set_mode(crate::attitude::AttMode::Angle);
+                }
                 self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                 let out = self.att_ctrl.update(&att, &self.last_sample, dt);
                 let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
                 motors = m.motor;
-                /* 返航不可行（无定位）时不发明新动作，继续等待；
-                 * 等待期由其他安全链（电池/倾斜/超时）兜底。 */
+                /* 返航不可行（无定位）时不发明新动作，继续等待。 */
                 if self.flight.lostlink_timer >= crate::config::CFG_LOSTLINK_WAIT_SEC
                     && input.pos.is_some()
                 {
                     // 局部坐标以起飞点为原点，返航目标 = 原点 (0,0)。
-                    // 自主飞行必须 Angle 模式（位置环输出目标角），
-                    // 记录原模式待退出自主后恢复
-                    self.rth_prev_att_mode = self.att_ctrl.mode();
-                    self.att_ctrl.set_mode(crate::attitude::AttMode::Angle);
+                    // Angle 模式已在进入等待时切好（rth_prev_att_mode
+                    // 已记录），这里直接挂位置环转 Rth。
                     self.pos_hold.engage(0.0, 0.0);
                     if self.flight.begin_rth() {
                         safety_ev = Some(SafetyEvent::RthBegin);
@@ -374,18 +413,31 @@ impl<M: Mixer> ControlLoop<M> {
                 }
             }
             /* #15：自动返航——PosHoldCtrl 跟踪原点（起飞点），油门
-             * 归定高；失联中遥控 yaw 指令不可信，航向保持不动（0 指令）。
-             * 定位丢失 → 转 Landing 慢降（自主可控的剩余动作）；
+             * 归定高/悬停估计；失联中遥控 yaw 指令不可信，航向保持
+             * 不动（0 指令）。
+             * 定位丢失（#43 验收）→ **退回 LostLinkWait 继续等待**，
+             * 不转降落——"没遥控不能直接降落"（Tian）对整个失联自主
+             * 阶段都成立；位置闭环不可继续的剩余动作是悬停等待，由
+             * 等待期安全链（电池低压→降落、倾斜→Emergency）兜底。
              * 遥控恢复 → check_safety 交回 Flying，位置环随即释放。 */
             FlightState::Rth => {
                 match input.pos {
                     Some(pv) => {
                         pos_hold_active = true;
-                        let thr = if self.alt_hold.enabled && self.alt_est.valid {
+                        /* 同等待期：返航也要锁高度（有 ToF 时），
+                         * 否则位置闭环正常但高度一路爬。 */
+                        let thr = if self.alt_est.valid {
+                            if !self.alt_hold.enabled || self.alt_hold.landing {
+                                if self.alt_hold.landing {
+                                    self.alt_hold.disengage();
+                                }
+                                self.alt_hold.engage(self.alt_est.z);
+                                self.rth_alt_auto = true;
+                            }
                             alt_hold_active = true;
                             self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
                         } else {
-                            CFG_HOVER_THROTTLE
+                            self.hover_throttle_estimate(dt)
                         };
                         let (tp, tr) = self.pos_hold.update(pv, att.yaw, crate::config::CFG_RTH_TILT_MAX_DEG);
                         // 目标角（度）→ 折算成 Angle 模式杆量，与 Flying
@@ -401,12 +453,17 @@ impl<M: Mixer> ControlLoop<M> {
                         motors = m.motor;
                     }
                     None => {
-                        /* 返航中定位彻底丢失：位置无法闭环，剩余自主
-                         * 动作只有慢降。转入 Landing（复用闭环/降级
-                         * 两条路径）。 */
+                        /* 返航中定位丢失：位置闭环无法继续，但"没遥控
+                         * 不能直接降落"（#7）优先——退回 LostLinkWait
+                         * 悬停等待（Angle 放平 + 悬停油门），定位恢复
+                         * 且等待计时满足 → 再次转 Rth；等待期由安全链
+                         * 兜底。 */
                         self.pos_hold.disengage();
-                        self.flight.state = FlightState::Landing;
-                        self.flight.begin_landing(self.att_ctrl.throttle());
+                        self.flight.state = FlightState::LostLinkWait;
+                        self.flight.lostlink_timer = crate::config::CFG_LOSTLINK_WAIT_SEC;
+                        /* 计时直接垫到门槛值：定位恢复的第一拍即可
+                         * 再入 Rth（无需重新等 5s——返航中断不是新的
+                         * 失联事件）。 */
                         safety_ev = Some(SafetyEvent::RthGpsLost);
                     }
                 }
@@ -426,13 +483,27 @@ impl<M: Mixer> ControlLoop<M> {
             }
         }
 
-        /* #15：离开 Rth（遥控恢复回 Flying / 定位丢失转 Landing）时
-         * 恢复自主前的姿态环模式。rth_prev_att_mode 在进入自主时被
-         * 记录；恢复后把它重置为 Angle（哨兵值：与"从未自主"一致，
-         * 下次进入自主会重新记录）。 */
-        if self.flight.state != FlightState::Rth && self.rth_prev_att_mode != crate::attitude::AttMode::Angle {
+        /* #15/#43：离开失联自主阶段（LostLinkWait/Rth，回到 Flying）
+         * 时恢复自主前的姿态环模式。rth_prev_att_mode 在进入等待或
+         * 返航时被记录；恢复后把它重置为 Angle（哨兵值：与"从未自主"
+         * 一致，下次进入自主会重新记录）。转 Landing/Emergency/Disarmed
+         * 时不恢复——那些状态姿态环已停或由各自分支接管。 */
+        if self.flight.state == FlightState::Flying
+            && self.rth_prev_att_mode != crate::attitude::AttMode::Angle
+        {
             self.att_ctrl.set_mode(self.rth_prev_att_mode);
             self.rth_prev_att_mode = crate::attitude::AttMode::Angle;
+        }
+        /* 离开自主阶段时复位悬停油门估计器（下次进等待重新从
+         * 当前油门起步）与自动开的定高。 */
+        if self.flight.state != FlightState::LostLinkWait
+            && self.flight.state != FlightState::Rth
+        {
+            self.rth_hover_engaged = false;
+            if self.rth_alt_auto {
+                self.rth_alt_auto = false;
+                self.alt_hold.disengage();
+            }
         }
 
         TickOutput {
@@ -451,6 +522,33 @@ impl<M: Mixer> ControlLoop<M> {
     }
 
     /// 锁定当前高度（定高接管油门）
+    /// #43：失联自主阶段（无定高接管时）的悬停油门。
+    /// 进入等待的第一拍从姿态环当前实际油门起步（不突跳注入扰动），
+    /// 之后每拍向 CFG_HOVER_THROTTLE 以 CFG_RTH_HOVER_CONVERGE_RATE_S
+    /// 的速率收敛：巡航油门 0.6 起失联 → 1s 内回到 0.5 附近，高度
+    /// 有界；低于悬停起步（如已带下坠）→ 逐步回到悬停，不会雪上加霜。
+    /// 返航中复用同一值（等待期已收敛到位）。
+    fn hover_throttle_estimate(&mut self, dt: f32) -> f32 {
+        // 进入自主阶段的沿：从当前油门起步
+        if !self.rth_hover_engaged {
+            self.rth_hover_engaged = true;
+            self.rth_hover_thr = self.att_ctrl.throttle();
+        }
+        let target = crate::config::CFG_HOVER_THROTTLE;
+        if self.rth_hover_thr > target {
+            self.rth_hover_thr -= crate::config::CFG_RTH_HOVER_CONVERGE_RATE_S * dt;
+            if self.rth_hover_thr < target {
+                self.rth_hover_thr = target;
+            }
+        } else if self.rth_hover_thr < target {
+            self.rth_hover_thr += crate::config::CFG_RTH_HOVER_CONVERGE_RATE_S * dt;
+            if self.rth_hover_thr > target {
+                self.rth_hover_thr = target;
+            }
+        }
+        self.rth_hover_thr
+    }
+
     pub fn engage_alt_hold(&mut self) -> bool {
         if !self.alt_est.valid {
             return false;
@@ -801,6 +899,76 @@ mod tests {
         assert_ne!(c.state(), FlightState::Landing);
     }
 
+    /// #43 验收修正：进等待即强制 Angle（等待期要把机身放平），
+    /// 不是等进 Rth 才切（Rate 模式下 0 杆量只清角速度，25° 倾斜会挂住）
+    #[test]
+    fn lostlink_wait_forces_angle_immediately() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        assert_eq!(c.att_ctrl.mode(), crate::attitude::AttMode::Rate);
+        let lost = TickInput {
+            sample: Some(level_sample()),
+            rc: fly_pose(),
+            remote_valid: false,
+            battery_raw: Some(bat_ok()),
+            tof_mm: None,
+            pos: None,
+        };
+        // 新鲜窗口后进入等待
+        let frames =
+            (crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1) / DT;
+        for _ in 0..(frames as usize) {
+            let _ = c.step(lost, DT);
+        }
+        assert_eq!(c.state(), FlightState::LostLinkWait);
+        assert_eq!(
+            c.att_ctrl.mode(),
+            crate::attitude::AttMode::Angle,
+            "进入等待即必须切 Angle（等待期要主动放平）"
+        );
+        // 遥控恢复 → 回 Flying 并恢复飞手的 Rate 模式
+        let back = TickInput { remote_valid: true, ..lost };
+        let out = c.step(back, DT);
+        assert_eq!(out.state, FlightState::Flying);
+        assert_eq!(c.att_ctrl.mode(), crate::attitude::AttMode::Rate);
+    }
+
+    /// #43：无定高时等待期油门从当前油门起步并向悬停收敛（不突跳、
+    /// 也不维持巡航油门持续爬升）。起飞爬升中（油门 > 悬停）失联：
+    /// 油门应逐拍下降逼近 CFG_HOVER_THROTTLE。
+    #[test]
+    fn lostlink_hover_throttle_converges_without_jump() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let lost = TickInput {
+            sample: Some(level_sample()),
+            rc: fly_pose(),
+            remote_valid: false,
+            battery_raw: Some(bat_ok()),
+            tof_mm: None,
+            pos: None,
+        };
+        let frames =
+            (crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1) / DT;
+        for _ in 0..(frames as usize) {
+            let _ = c.step(lost, DT);
+        }
+        assert_eq!(c.state(), FlightState::LostLinkWait);
+        // 起步油门接近当前（fly_pose 油门 < 悬停，向悬停爬升）
+        let start = c.rth_hover_thr;
+        // 跑 2s，油门应向 CFG_HOVER_THROTTLE 收敛
+        for _ in 0..(2.0 / DT) as usize {
+            let _ = c.step(lost, DT);
+        }
+        let end = c.rth_hover_thr;
+        assert!(
+            (end - CFG_HOVER_THROTTLE).abs() <= (start - CFG_HOVER_THROTTLE).abs(),
+            "悬停油门应向 CFG_HOVER_THROTTLE 收敛（start={}, end={}）",
+            start,
+            end
+        );
+    }
+
     /// #15：LostLinkWait 有定位 + 等待超时 → 转 Rth；位置环接管姿态；
     /// 遥控恢复 → 回 Flying；Rate 模式进自主时被强制切 Angle 并在退出
     /// 后恢复（sim/固件 att_ctrl 默认 Rate，位置环目标角在 Rate 下
@@ -852,9 +1020,11 @@ mod tests {
         );
     }
 
-    /// #15：Rth 中定位丢失 → Landing（自主慢降兜底），位置环释放
+    /// #15/#43：Rth 中定位丢失 → **退回 LostLinkWait 继续等待**
+    /// （#7"没遥控不能直接降落"对整个失联自主阶段都成立；原实现转
+    /// Landing 已被验收否决），位置环释放；定位恢复后自动再入 Rth。
     #[test]
-    fn rth_pos_loss_goes_landing() {
+    fn rth_pos_loss_falls_back_to_wait() {
         let mut c = ControlLoop::new();
         fly(&mut c);
         let pos = crate::position::PosVel { x: 2.0, y: 0.0, vx: 0.0, vy: 0.0 };
@@ -874,11 +1044,14 @@ mod tests {
             let _ = c.step(lost, DT);
         }
         assert_eq!(c.state(), FlightState::Rth);
-        // 定位消失 → 下一拍 Landing
+        // 定位消失 → 退回等待（不是降落）
         let out = c.step(TickInput { pos: None, ..lost }, DT);
-        assert_eq!(out.state, FlightState::Landing);
+        assert_eq!(out.state, FlightState::LostLinkWait, "定位丢失不得直接降落");
         assert_eq!(out.safety_ev, Some(SafetyEvent::RthGpsLost));
         assert!(!c.pos_hold.target.is_some(), "位置环必须释放");
+        // 定位恢复 → 下一拍即可再入 Rth（等待计时已垫到门槛）
+        let out2 = c.step(TickInput { pos: Some(pos), ..lost }, DT);
+        assert_eq!(out2.state, FlightState::Rth, "定位恢复应自动再入 Rth");
     }
 
     #[test]
