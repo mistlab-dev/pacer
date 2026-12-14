@@ -5,7 +5,9 @@
 //!       (0xAA 0x5A) 双解析器; USART1 CLI (help/status/sysinfo/imu/scan);
 //!       ICM20948 @I2C1 400kHz; TIM1 四路 ESC 50Hz; ADC1 电池; LED; IWDG。
 //! 控制: 每拍把 IMU/遥控/电池交给 pacer-core::control::ControlLoop，拿回四路推力。
-//!       安全链 (倾斜保护/低压降落/信号丢失降落/摇杆解锁) 就在这条链里。
+//!       安全链 (倾斜保护/低压降落/摇杆解锁) 就在这条链里。信号丢失不直接
+//!       降落：先悬停等待（时长暂定 #15），超时且有定位自动返航，无定位
+//!       继续等待。
 //!
 //! 验证: pacer-core 89 项宿主机单测 + pacer-sim 闭环场景 (不需要硬件)。
 
@@ -147,6 +149,11 @@ fn params_flash_load(
     Params::decode(&buf)
 }
 
+/// #25（c-wind 二审）→ #43 验收（c-wind 二审补充）：「落盘基底=已保存
+/// 参数记录，非增益项不写回默认」的逻辑已并入 #[idle] 任务（FlashReq
+/// 各分支：`params_flash_load` 起步 + `copy_gains_from`/`reset_gains_to_`
+/// `defaults`/`set_by_name`）。Flash 擦写不允许发生在 400Hz 控制中断里。
+
 /// #40：最小飞行记录条目（10Hz 采样，RAM 环形缓冲）
 /// 字段：状态/姿态/油门/拍耗时/遥控新鲜/高度——不依赖 SD 卡，
 /// 不在控制拍里做阻塞发送（经 #29 的发送队列异步导出）。
@@ -156,7 +163,10 @@ struct LogEntry {
     state: u8,     // FlightState
     roll: i16,     // 度
     pitch: i16,    // 度
-    thr: u8,       // 油门 ×100
+    thr: u8,       // 油门 ×100（=混控器当前油门基准）
+    m2: u8,        // FR 电机 ×100（c-wind 二审：四路都要记）
+    m3: u8,        // RL 电机 ×100
+    m4: u8,        // RR 电机 ×100
     alt_cm: i16,   // 估计高度 cm
     tick_us: u16,  // 单拍耗时 μs（min(65535, ...))
     fresh: u8,     // 遥控新鲜
@@ -189,6 +199,14 @@ const RST_CODE_OTHER: u8 = 6;
 fn rst_code_prev_confirmed() -> u8 {
     RST_CODE_SW
 }
+
+/// #43 验收（c-wind 二审）：Flash 落盘请求——CLI 分支（400Hz 中断）只
+/// 组请求并低优先级 idle 任务擦写，扇区擦除在控制拍间隙执行。
+/// 增益以 **Params 表快照** 传递（CLI 分支抄控制器现值），worker 不需要
+/// 碰控制器；hover_thr 用 `set_by_name` 名字寻址。flash 句柄在 Shared
+/// 的 `bias_bank` / `rst_bank` 里（worker lock 使用），不随请求移动。
+/// （FlashReq 本体定义在 mod app 内——RTIC Shared 字段要求可见性一致。）
+
 
 fn rst_encode(code: u8, abnormal: bool) -> [u8; RSTREC_SIZE] {    let mut buf = [0u8; RSTREC_SIZE];
     buf[0..4].copy_from_slice(&RSTREC_MAGIC.to_le_bytes());
@@ -587,8 +605,50 @@ mod app {
     use pacer_core::motor::power_to_pulse;
     use heapless::String;
 
+    // ---- 跨任务共享（flash_worker priority 0 < ctrl_tick priority 1，
+    // 单核 RTIC 用硬件免费的优先级互斥，无临界区开销）----
+    // ---- 跨任务共享（idle priority 0 < ctrl_tick priority 1，
+    // 单核 RTIC 用硬件免费的优先级互斥，无临界区开销）----
+    /// #43 验收（c-wind 二审）：Flash 落盘请求——CLI 分支（400Hz 中断）只
+    /// 做内存应用并组请求，由低优先级 idle 任务擦写，扇区擦除在控制拍间隙
+    /// 执行。增益以 **Params 表快照** 传递（CLI 分支抄控制器现值），worker
+    /// 不需要碰控制器；hover_thr 用 `set_by_name` 名字寻址。flash 句柄在
+    /// Shared 的 `bias_bank` / `rst_bank` 里（idle lock 使用），不随请求移动。
+    #[derive(Debug)]
+    pub enum FlashReq {
+        /// set pid：覆盖 15 项增益快照（非增益项保留基底）
+        SaveGains(Params),
+        /// reset：增益复位成默认（非增益项保留基底）
+        ResetGains,
+        /// config set hover_thr：只改 thr.hover 一项
+        SetHoverThr(f32),
+        /// confirm：把复位记录改写为"已确认"（abnormal=0）
+        ConfirmReset,
+    }
+
     #[shared]
-    struct Shared {}
+    struct Shared {
+        /// 待执行的 Flash 落盘请求（CLI 分支填，idle 任务取走执行）。
+        /// #43 验收（c-wind 二审）：Flash 擦写（扇区擦除 ~1s 量级）
+        /// 移出 400Hz 控制中断——中断里只做内存应用 + 组请求，实际
+        /// 擦写由低优先级 idle 任务在控制拍间隙完成。
+        flash_req: Option<FlashReq>,
+        /// worker 写回的落盘结果（Some(true)=成功 / Some(false)=失败），
+        /// ctrl_tick 每拍检查并向 CLI 播报后清空。
+        flash_done: Option<bool>,
+        /// bank2 flash 句柄（零偏 bank2 扇区 0 / 参数 bank2 扇区 1）。
+        /// 搬进 Shared：idle 任务落盘参数要用，ctrl_tick 的地面维护命令
+        /// （calib/bias）也要用——两者都在各自任务独占期间 lock 使用。
+        bias_bank: Option<stm32h7xx_hal::flash::LockedFlashBank>,
+        /// #25：参数记录的 flash 位置（dual/single bank 上电决定）。
+        /// idle 落盘参数要用，放 Shared。
+        param_off: usize,
+        param_sec: u8,
+        /// #39：bank1 flash（复位记录所在）。confirm 时由 CLI 分支移交
+        /// Shared（搬出 Local），idle 任务持锁擦写后放回。单 bank
+        /// 配置（记录无法持久化）时为 None，confirm 只清内存锁。
+        rst_bank: Option<stm32h7xx_hal::flash::LockedFlashBank>,
+    }
 
     // ---- 控制任务独占的状态 (单任务, 无需锁) ----
     #[local]
@@ -636,16 +696,8 @@ mod app {
         /// 心跳节拍计数（1Hz）
         hb_last_tick: u32,
         delay: BusyDelay,
-        bias_bank: stm32h7xx_hal::flash::LockedFlashBank,
         bias_off: usize,
         bias_sec: u8,
-        /// #25：参数记录的 flash 位置
-        param_off: usize,
-        param_sec: u8,
-        /// #39/#43：bank1 flash（复位记录所在）——`confirm` 解锁确认时
-        /// 要把持久化记录改写为"已确认"，锁才能跨上电保持。单 bank
-        /// 配置（记录无法持久化）时为 None，confirm 只清内存锁。
-        rst_bank: Option<stm32h7xx_hal::flash::LockedFlashBank>,
     }
 
 
@@ -837,8 +889,19 @@ mod app {
     // #39（#43 验收修正）：写完后 bank1 继续交给 ctrl_tick——`confirm`
     // 解锁确认要更新持久化记录（写"已确认"），否则锁只看本次启动
     // 原因，异常复位后正常上电即可绕过。
-    let rst_rec = rst_encode(rst_code, rst_was_abnormal);
-    if let Some(rst_bank) = bank1_opt.as_mut() {
+    // #39（c-wind 二审补充）：**只在记录为空/无效时才写新记录**。
+    // 上次记录有效时必须原样保留——本次正常上电若无条件写
+    // `rst_encode(本次码, false)`，会把"异常未确认"记录改写成
+    // 正常（abnormal=0），再下一次上电锁就被清掉：异常复位 →
+    // 正常上电（锁还在）→ 又一次正常上电（锁没了）。锁的唯一
+    // 出口是地面 `confirm`（见 ctrl_tick，erase+重写 abnormal=0）。
+    let prev_rec_valid = rst_prev_rec.is_some();
+    let rst_rec = if prev_rec_valid {
+        None // 保留既有记录，本次不写
+    } else {
+        Some(rst_encode(rst_code, rst_was_abnormal))
+    };
+    if let (Some(rst_bank), Some(rst_rec)) = (bank1_opt.as_mut(), rst_rec) {
         iwdg_slow();
         {
             let mut un = rst_bank.unlocked();
@@ -991,7 +1054,14 @@ mod app {
     cli_tx.write_blocking( "PACER RTIC READY\r\nSTAGE6: TIM2/RTIC READY\r\n> ");
 
     (
-        Shared {},
+        Shared {
+            flash_req: None,
+            flash_done: None,
+            bias_bank: Some(bias_bank),
+            param_off,
+            param_sec,
+            rst_bank: bank1_opt,
+        },
         Local {
             led,
             cli_tx,
@@ -1025,12 +1095,8 @@ mod app {
             mav_hdr,
             hb_last_tick,
             delay,
-            bias_bank,
             bias_off,
             bias_sec,
-            param_off,
-            param_sec,
-            rst_bank: bank1_opt,
         },
     )
     }
@@ -1039,11 +1105,10 @@ mod app {
     #[task(local = [led, cli_tx, cli_rx, remote_rx, imu, imu_ok, ctrl,
         ch_fl, ch_fr, ch_rl, ch_rr, adc, bat_pin, fsm, cmd_parser, cli_line,
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
-        telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_bank, bias_off, bias_sec,
-        param_off, param_sec, rst_bank,
+        telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_off, bias_sec,
         imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx], binds = TIM2, priority = 1)]
-    fn ctrl_tick(ctx: ctrl_tick::Context) {
+        log_export_idx], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_bank], binds = TIM2, priority = 1)]
+    fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
             __rtic_internal_marker: _,
@@ -1079,12 +1144,8 @@ mod app {
             mav_hdr,
             hb_last_tick,
             delay,
-            bias_bank,
             bias_off: bias_off_ref,
             bias_sec: bias_sec_ref,
-            param_off: param_off_ref,
-            param_sec: param_sec_ref,
-            rst_bank,
         } = ctx.local;
         // 标量状态取拷贝, 任务尾部写回; 其余资源直接用引用绑定
         let mut tick: u32 = *tick_ref;
@@ -1106,6 +1167,21 @@ mod app {
         tick = tick.wrapping_add(1);
         // #28：单拍耗时度量起点（DWT 周期计数）
         let tick_start_cycles = cortex_m::peripheral::DWT::cycle_count();
+
+        /* ---- #43 验收（c-wind 二审）：flash_worker 落盘结果播报 ----
+         * 参数落盘/confirm 持久化已移交低优先级任务（扇区擦除 ~1s 不能
+         * 占用 400Hz 控制拍）。worker 写完置 flash_done，这里向地面播报
+         * 最终结果并清标志——CLI 命令即时回复是 "pending"，结果以本播报
+         * 为准。 */
+        ctx.shared.flash_done.lock(|d| {
+            if let Some(ok) = d.take() {
+                cli_tx.push_str(if ok {
+                    "\r\n[OK] flash saved\r\n> "
+                } else {
+                    "\r\n[ERR] flash save FAILED (record not persisted)\r\n> "
+                });
+            }
+        });
 
     /* --- #29：先非阻塞清空 USART1 发送队列（上拍入队的 CLI/状态/
      * MAVLink 字节）。TX 忙即返回，不阻塞控制拍。 --- */
@@ -1207,84 +1283,81 @@ mod app {
                             cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::SetPid { axis, rate_mode, param, value }) => {
-                            // #43 验收修正（原审查项）：400Hz 中断里调
-                            // params_flash_save 必须限制在未解锁状态——
-                            // 飞行中擦写 flash 既卡实时时序，飞手改的
-                            // 增益也可能被半写记录污染。与 #36 维护命令
-                            // 同一口径：只在 Disarmed 执行。
+                            // #43 验收修正（c-wind 二审）：增益变更的内存
+                            // 应用 + 区间校验仍在此处（亚微秒级，不影响控制
+                            // 拍），Flash 扇区擦写移交给低优先级 worker——
+                            // 擦除 ~1s 自旋不能发生在 400Hz 中断里。落盘
+                            // 只能未解锁（地面），飞行中拒绝。
                             if maintenance_allowed(ctrl.flight.state).is_err() {
                                 cli_tx.push_str("\r\n[ERR] not disarmed (pid changes only on ground)\r\n> ");
                             } else {
                             // #25：串口改参数必须经参数表上下限，不再直接
-                            // 改控制器绕过 Params::set 的区间检查。改成功
-                            // 立即落盘（掉电保存）。控制器现值先读回参数
-                            // 表，避免把没改的轴意外写回默认。
+                            // 改控制器绕过 Params::set 的区间检查。内存先
+                            // 应用（增益立即生效），落盘异步（见 flash_worker）。
                             let idx = Params::gain_index(axis, rate_mode, param);
-                            let applied = match idx {
+                            let ok_range = match idx {
                                 Some(i) => {
-                                    let mut p = Params::from_attitude(&ctrl.att_ctrl);
-                                    if p.set(i, value).is_ok() {
-                                        p.apply_to_attitude(&mut ctrl.att_ctrl);
-                                        Some(p)
-                                    } else {
-                                        None
+                                    let mut chk = Params::defaults();
+                                    chk.copy_gains_from_attitude(&ctrl.att_ctrl);
+                                    let ok = chk.set(i, value).is_ok();
+                                    if ok {
+                                        chk.apply_to_attitude(&mut ctrl.att_ctrl);
                                     }
+                                    ok
                                 }
-                                None => None,
+                                None => false,
                             };
-                            match applied {
-                                Some(p) => {
-                                    let sv = params_flash_save(bias_bank, *param_off_ref, *param_sec_ref, &p).is_ok();
-                                    let mut s = String::<96>::new();
-                                    let _ = write!(
-                                        s,
-                                        "\r\n[OK] {} {} {}={}{}\r\n> ",
-                                        if rate_mode { "rate" } else { "angle" },
-                                        match axis { cli::Axis::Roll => "roll", cli::Axis::Pitch => "pitch", cli::Axis::Yaw => "yaw" },
-                                        match param { cli::PidParam::Kp => "kp", cli::PidParam::Ki => "ki", cli::PidParam::Kd => "kd" },
-                                        value,
-                                        if sv { "" } else { " (flash save FAILED)" }
-                                    );
-                                    cli_tx.push_str(s.as_str());
-                                }
-                                None => {
-                                    // 区间外或 yaw+angle 组合无效
-                                    cli_tx.push_str("\r\n[ERR] out of range (params limits)\r\n> ");
-                                }
+                            if ok_range {
+                                // 增益快照 = 控制器现值（含本次变更）；目标项
+                                // 的值已在 apply 时写进控制器，快照自然带上。
+                                let mut snap = Params::defaults();
+                                snap.copy_gains_from_attitude(&ctrl.att_ctrl);
+                                let accepted = ctx.shared.flash_req.lock(|r| {
+                                    if r.is_none() {
+                                        *r = Some(FlashReq::SaveGains(snap));
+                                        true
+                                    } else { false }
+                                });
+                                let mut s = String::<128>::new();
+                                let _ = write!(
+                                    s,
+                                    "\r\n[OK] {} {} {}={}{}\r\n> ",
+                                    if rate_mode { "rate" } else { "angle" },
+                                    match axis { cli::Axis::Roll => "roll", cli::Axis::Pitch => "pitch", cli::Axis::Yaw => "yaw" },
+                                    match param { cli::PidParam::Kp => "kp", cli::PidParam::Ki => "ki", cli::PidParam::Kd => "kd" },
+                                    value,
+                                    if accepted { " (flash save pending)" } else { " (flash save BUSY, memory applied)" }
+                                );
+                                cli_tx.push_str(s.as_str());
+                            } else {
+                                // 区间外或 yaw+angle 组合无效
+                                cli_tx.push_str("\r\n[ERR] out of range (params limits)\r\n> ");
                             }
                             }
                         }
                         Some(CliCmd::Confirm) => {
-                            // #39（#43 验收修正）：确认异常复位，解除解锁
-                            // 锁（地面明确确认）。锁随持久化记录跨上电
-                            // 保持，confirm 必须同步改写记录（erase+重写
-                            // abnormal=0），否则下次正常上电又被锁。
-                            // flash 写入不在 400Hz 中断的时序预算内——
-                            // 这里在 CLI 分发路径（本拍剩余时间预算内，
-                            // 与 params_flash_save 同级的既有风险，写前
-                            // 喂狗）执行，与 #25 落盘同策略。
+                            // #39：确认异常复位，解除解锁锁（地面明确确认）。
+                            // 锁随持久化记录跨上电保持，confirm 必须改写记录
+                            // （erase+重写 abnormal=0），否则下次正常上电又被锁。
+                            // #43 验收（c-wind 二审）：记录擦写同参数落盘一并
+                            // 移交低优先级 flash_worker——内存锁立即解除（飞手
+                            // 无需等擦写完成），持久化异步完成、结果由 ctrl_tick
+                            // 下一拍播报。
                             if ctrl.flight.arm_locked {
                                 ctrl.flight.arm_locked = false;
-                                let mut saved = false;
-                                if let Some(mut bank) = rst_bank.take() {
-                                    iwdg_slow();
-                                    {
-                                        let mut un = bank.unlocked();
-                                        let _ = un.erase_sector(RST_SECTOR_DUAL);
-                                        let _ = un.program(
-                                            RST_OFFSET_DUAL,
-                                            rst_encode(rst_code_prev_confirmed(), false).iter(),
-                                        );
-                                    }
-                                    iwdg_restore();
-                                    *rst_bank = Some(bank);
-                                    saved = true;
-                                }
-                                if saved {
-                                    cli_tx.push_str("\r\n[OK] reset lock confirmed (persisted), arm allowed\r\n> ");
-                                } else {
-                                    cli_tx.push_str("\r\n[OK] reset lock confirmed (RAM only), arm allowed\r\n> ");
-                                }
+                                let accepted = ctx.shared.flash_req.lock(|r| {
+                                    if r.is_none() {
+                                        *r = Some(FlashReq::ConfirmReset);
+                                        true
+                                    } else { false }
+                                });
+                                let mut s = heapless::String::<96>::new();
+                                let _ = write!(
+                                    s,
+                                    "\r\n[OK] reset lock confirmed, arm allowed{}\r\n> ",
+                                    if accepted { " (persisting...)" } else { " (persist BUSY, memory confirmed)" }
+                                );
+                                cli_tx.push_str(s.as_str());
                             } else {
                                 cli_tx.push_str("\r\n[OK] no reset lock\r\n> ");
                             }
@@ -1307,13 +1380,16 @@ mod app {
                                 let mut s = heapless::String::<96>::new();
                                 let _ = write!(
                                     s,
-                                    "{}.{},st{},r{},{},thr{},alt{},tick{}us,rc{}\r\n",
+                                    "{}.{},st{},r{},{},m{},{},{},{},alt{},tick{}us,rc{}\r\n",
                                     e.t_s / 10,
                                     e.t_s % 10,
                                     e.state,
                                     e.roll,
                                     e.pitch,
                                     e.thr,
+                                    e.m2,
+                                    e.m3,
+                                    e.m4,
                                     e.alt_cm,
                                     e.tick_us,
                                     e.fresh
@@ -1343,21 +1419,29 @@ mod app {
                             }
                         }
                         Some(CliCmd::ResetPid) => {
-                            // #43 验收修正：同 set pid——400Hz 中断里
-                            // params_flash_save 限制在未解锁状态。
+                            // #43 验收修正：同 set pid——内存复位立即生效，
+                            // Flash 擦写移交低优先级 worker；只能未解锁（地面）。
                             if maintenance_allowed(ctrl.flight.state).is_err() {
                                 cli_tx.push_str("\r\n[ERR] not disarmed (pid changes only on ground)\r\n> ");
                             } else {
                             // 默认值统一从参数表取（rate + angle 两环都复位），
                             // config::CFG_* 只在 params.rs 里作为默认值出现一次。
                             // #25：复位也要落盘（否则上电又回到旧参数）。
-                            let p = Params::defaults();
-                            p.apply_to_attitude(&mut ctrl.att_ctrl);
-                            let sv = params_flash_save(bias_bank, *param_off_ref, *param_sec_ref, &p).is_ok();
-                            cli_tx.push_str(if sv {
-                                "\r\n[OK] PID gains reset (rate + angle)\r\n> "
+                            // #25（c-wind 二审）：基底=已保存记录，只把 15 个
+                            // 增益项复位成默认——hover_thr 等其他已保存参数
+                            // 不动。
+                            let d = Params::defaults();
+                            d.apply_to_attitude(&mut ctrl.att_ctrl);
+                            let accepted = ctx.shared.flash_req.lock(|r| {
+                                if r.is_none() {
+                                    *r = Some(FlashReq::ResetGains);
+                                    true
+                                } else { false }
+                            });
+                            cli_tx.push_str(if accepted {
+                                "\r\n[OK] PID gains reset (rate + angle, flash save pending)\r\n> "
                             } else {
-                                "\r\n[OK] PID gains reset (flash save FAILED)\r\n> "
+                                "\r\n[OK] PID gains reset (rate + angle, flash save BUSY)\r\n> "
                             });
                             }
                         }
@@ -1552,8 +1636,11 @@ mod app {
                                         BiasSensor::Accel => imu.set_accel_bias(&nb),
                                     }
                                     // 立即持久化 (flash 坏/写失败只影响下次上电, 不影响本次)
+                                    // bias_bank 在 Shared（flash_worker 也要用），lock 访问
                                     let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
-                                    let sv = bias_flash_save(bias_bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok();
+                                    let sv = ctx.shared.bias_bank.lock(|b| {
+                                        b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
+                                    });
                                     let mut s = String::<80>::new();
                                     let _ = write!(s, "\r\n[OK] {} bias set{}\r\n> ", label,
                                         if sv { " (saved)" } else { " (flash save FAILED)" });
@@ -1576,8 +1663,11 @@ mod app {
                                 };
                                 match r {
                                     Ok(()) => {
+                                        // bias_bank 在 Shared（flash_worker 也要用），lock 访问
                                         let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
-                                        let sv = bias_flash_save(bias_bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok();
+                                        let sv = ctx.shared.bias_bank.lock(|b| {
+                                            b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
+                                        });
                                         let mut s = String::<80>::new();
                                         let _ = write!(s, "[OK] calibrated{}\r\n> ",
                                             if sv { " (saved)" } else { " (flash save FAILED)" });
@@ -1611,22 +1701,20 @@ mod app {
                                 if k == "hover_thr" {
                                     if (0.0..=1.0).contains(&value) {
                                         ctrl.mixer.set_hover_throttle(value);
-                                        // #25（#43 验收修正）：同步写参数表
-                                        // 并落盘——from_attitude 只抄增益，
-                                        // 只改混控器的话下次上电 hover_thr
-                                        // 回默认值，改了等于白改。
-                                        let mut p = Params::from_attitude(&ctrl.att_ctrl);
-                                        let sv = match p.set_by_name("thr.hover", value) {
-                                            Ok(_) => {
-                                                p.apply_hover(&mut ctrl.mixer);
-                                                params_flash_save(bias_bank, *param_off_ref, *param_sec_ref, &p).is_ok()
-                                            }
-                                            Err(_) => false,
-                                        };
-                                        cli_tx.push_str(if sv {
-                                            "\r\n[OK] hover_thr set (saved)\r\n> "
+                                        // #25：同步写参数表并落盘——只改混控器的
+                                        // 话下次上电 hover_thr 回默认值，改了等于
+                                        // 白改。#43 验收（c-wind 二审）：内存应用
+                                        // 在此、Flash 擦写移交 worker。
+                                        let accepted = ctx.shared.flash_req.lock(|r| {
+                                            if r.is_none() {
+                                                *r = Some(FlashReq::SetHoverThr(value));
+                                                true
+                                            } else { false }
+                                        });
+                                        cli_tx.push_str(if accepted {
+                                            "\r\n[OK] hover_thr set (flash save pending)\r\n> "
                                         } else {
-                                            "\r\n[OK] hover_thr set (flash save FAILED)\r\n> "
+                                            "\r\n[OK] hover_thr set (flash save BUSY)\r\n> "
                                         });
                                     } else {
                                         cli_tx.push_str("\r\n[ERR] hover_thr range 0.0~1.0\r\n> ");
@@ -1998,6 +2086,9 @@ mod app {
                 roll: (out.attitude.roll as f32) as i16,
                 pitch: (out.attitude.pitch as f32) as i16,
                 thr: (out.motors[0] * 100.0) as u8,
+                m2: (out.motors[1] * 100.0) as u8,
+                m3: (out.motors[2] * 100.0) as u8,
+                m4: (out.motors[3] * 100.0) as u8,
                 alt_cm: (out.altitude * 100.0) as i16,
                 tick_us: (TICK_CYCLES_LAST.load(core::sync::atomic::Ordering::Relaxed) / 256) as u16,
                 fresh: fsm.stats().fresh as u8,
@@ -2049,6 +2140,96 @@ mod app {
             tim2.sr.modify(|_, w| w.uif().clear_bit());
             let _ = tim2.sr.read();
             let _ = tim2.sr.read(); // 延迟 2 个外设时钟
+        }
+    }
+
+    /* ---- #43 验收（c-wind 二审）：Flash 落盘工作低优先级任务 ----
+     * 放在 #[idle]（priority 0，控制节拍 1）——只在 TIM2 中断返回后
+     * 的空档运行，扇区擦除（~1s 自旋、hal 无法中途喂狗）不再卡 400Hz
+     * 控制拍。期间 IWDG 用 iwdg_slow() 拉长到 32.7s（同 init 标定路径），
+     * 写完恢复 500ms。控制拍实时性由此彻底与 Flash 擦写解耦。
+     * 请求里的增益以 Params 快照传递（CLI 分支抄控制器现值），落盘基底
+     * = 已保存记录（#25：非增益项不被写回默认）。
+     * 惰性触发：每圈循环轮询 flash_req，无请求即空转（WFI 由编译器
+     * 插入 loop 尾）——参数落盘是地面低频动作，轮询开销可忽略。 */
+    #[idle(shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_bank])]
+    fn idle(mut ctx: idle::Context) -> ! {
+        loop {
+            // 取走请求（None 即无事可做，本圈空转）
+            let req = match ctx.shared.flash_req.lock(|r| r.take()) {
+                Some(r) => r,
+                None => { continue; }
+            };
+            let ok = match req {
+                FlashReq::SaveGains(snap) => {
+                    // 基底=已保存记录（读不到才用默认），覆盖增益快照——
+                    // hover_thr 等非增益项保留已保存值。bias_bank 与参数位置
+                    // 同圈 lock 取用（RTIC 单核优先级锁，无并发冲突）。
+                    ctx.shared.bias_bank.lock(|b| {
+                        ctx.shared.param_off.lock(|off| {
+                            ctx.shared.param_sec.lock(|sec| {
+                                b.as_mut().map(|bank| {
+                                    let mut p = params_flash_load(bank, *off)
+                                        .unwrap_or_else(Params::defaults);
+                                    p.copy_gains_from(&snap);
+                                    params_flash_save(bank, *off, *sec, &p).is_ok()
+                                }).unwrap_or(false)
+                            })
+                        })
+                    })
+                }
+                FlashReq::ResetGains => {
+                    ctx.shared.bias_bank.lock(|b| {
+                        ctx.shared.param_off.lock(|off| {
+                            ctx.shared.param_sec.lock(|sec| {
+                                b.as_mut().map(|bank| {
+                                    let mut p = params_flash_load(bank, *off)
+                                        .unwrap_or_else(Params::defaults);
+                                    p.reset_gains_to_defaults();
+                                    params_flash_save(bank, *off, *sec, &p).is_ok()
+                                }).unwrap_or(false)
+                            })
+                        })
+                    })
+                }
+                FlashReq::SetHoverThr(value) => {
+                    ctx.shared.bias_bank.lock(|b| {
+                        ctx.shared.param_off.lock(|off| {
+                            ctx.shared.param_sec.lock(|sec| {
+                                b.as_mut().map(|bank| {
+                                    let mut p = params_flash_load(bank, *off)
+                                        .unwrap_or_else(Params::defaults);
+                                    let set_ok = p.set_by_name("thr.hover", value).is_ok();
+                                    if !set_ok { return false; }
+                                    params_flash_save(bank, *off, *sec, &p).is_ok()
+                                }).unwrap_or(false)
+                            })
+                        })
+                    })
+                }
+                FlashReq::ConfirmReset => {
+                    // 复位记录改写为"已确认"（abnormal=0）。单 bank 配置下
+                    // rst_bank=None（无空闲扇区），持久化做不到 → 返回 false，
+                    // 但内存锁已由 CLI 分支解除（与旧 RAM-only 行为一致）。
+                    ctx.shared.rst_bank.lock(|b| {
+                        b.as_mut().map(|bank| {
+                            iwdg_slow();
+                            let ok = {
+                                let mut un = bank.unlocked();
+                                let e = un.erase_sector(RST_SECTOR_DUAL);
+                                let p = un.program(
+                                    RST_OFFSET_DUAL,
+                                    rst_encode(rst_code_prev_confirmed(), false).iter(),
+                                );
+                                e.is_ok() && p.is_ok()
+                            };
+                            iwdg_restore();
+                            ok
+                        }).unwrap_or(false)
+                    })
+                }
+            };
+            ctx.shared.flash_done.lock(|d| *d = Some(ok));
         }
     }
 }

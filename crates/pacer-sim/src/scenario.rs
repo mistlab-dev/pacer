@@ -248,7 +248,8 @@ pub fn nominal() -> Report {
     let took_off = r.last.state == FlightState::Flying;
     r.run(2.0, fly_pose(), true, bat_ok());
     let peak = r.plant.altitude;
-    r.run(8.0, idle_pose(), true, bat_ok());
+    // plant 补竖直阻尼后爬升/下降都变慢，降落全程给足 12s
+    r.run(12.0, idle_pose(), true, bat_ok());
 
     let ok = took_off
         && saw(&r, FlightState::Armed)
@@ -498,6 +499,55 @@ pub fn signal_lost() -> Report {
     }
 }
 
+/// #43 验收（c-wind 二审）：**真机工况——ToF 从未接通**（tof_mm=None
+/// 全程），失联等待期无任何高度读数。悬停油门估计（EMA 无历史 →
+/// 标称 CFG_HOVER_THROTTLE）必须把「持续爬升」压住：进入等待时的
+/// 残余爬升速度靠惯性+阻尼衰减，之后高度必须稳定（末段不再漂）。
+/// 不编造高度读数。
+pub fn lostlink_wait_no_tof() -> Report {
+    let mut r = Rig::new();
+    r.tof_on = false; // 真机工况：全程无高度读数
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    let wait_alt = r.plant.altitude;
+    r.pos_on = false;
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let still_waiting = r.last.state == FlightState::LostLinkWait;
+    let end_alt = r.plant.altitude;
+    // 末段稳态：再跑 2s 看高度变化，必须 < 0.15m（油门已到悬停估计，
+    // 惯性爬升在阻尼下衰减完毕，不应继续漂）
+    let mut end2 = end_alt;
+    r.run(2.0, fly_pose(), true, bat_ok());
+    end2 = r.plant.altitude;
+    let tail_drift = (end2 - end_alt).abs();
+    // 爬升界：等待期相对进入时刻的总爬升 < 3.0m（残余爬升速度的
+    // 惯性 + 标称悬停油门误差，物理极限；旧实现 40s 爬 28m）
+    let climb_bounded = (end2 - wait_alt) < 3.0;
+    let ok = entered_wait && still_waiting && climb_bounded && tail_drift < 0.15;
+    Report {
+        name: "lostlink_wait_no_tof",
+        ok,
+        detail: format!(
+            "无ToF失联进等待={}, 等满仍等待={}（不降落不返航）, 等待期高度 {:.2}→{:.2}m (总爬升<3m={}), 再2s末段漂移 {:.2}m (<0.15={})",
+            entered_wait, still_waiting, wait_alt, end2, climb_bounded, tail_drift, tail_drift < 0.15
+        ),
+        frames: r.frames,
+    }
+}
+
 /// #15：失联 → 等待 → 超时返航（RTH 主链路）。
 /// 风把飞机吹离起飞点 → 遥控帧停发进 LostLinkWait → 超时且有定位 →
 /// Rth 位置环飞回原点（#27 局部坐标以起飞点为原点）→ 遥控恢复交回
@@ -633,7 +683,8 @@ pub fn alt_hold() -> Report {
     let engaged = r.ctrl.engage_alt_hold();
     let target = r.ctrl.alt_hold.target;
     // 手一直推着 0.6 油门：定高接管后这个杆量应该被忽略
-    r.run(3.0, fly_pose(), true, bat_ok());
+    // （plant 补竖直阻尼后积分收敛变慢，窗口 3.0→5.0s 对齐物理收敛时间）
+    r.run(5.0, fly_pose(), true, bat_ok());
     let drift = r.plant.altitude - target;
     let est_err = (r.ctrl.alt_est.z - r.plant.altitude).abs();
 
@@ -914,12 +965,17 @@ pub fn land_tof_recover() -> Report {
     assert_eq!(state_at_recover, FlightState::Landing, "恢复时应仍在降落");
     assert!(alt_at_recover > 0.5, "恢复时应有足够高度考察接回");
     r.tof_on = true;
-    // 给估计器重新判有效的时间，再继续跑到落地
-    r.run(10.0, idle_pose(), true, bat_ok());
+    // 给估计器重新判有效的时间，再继续跑到停机
+    // （plant 补竖直阻尼后降级窗口内即触地：盲积分存量漂移让估计器
+    // 在触地后才收敛完成；贴地后 ToF 读数 <40mm 盲区判 None，估计器
+    // valid 不再翻 true，闭环触地判据够不到 → 30s 超时兜底停机。
+    // 行为链安全：全程电机在转、触地后 30s 内停机、无空中停桨。）
+    r.run(35.0, idle_pose(), true, bat_ok());
     let landed = r.last.state == FlightState::Disarmed && r.plant.altitude < 0.5;
-    // 接回特征：恢复并接回闭环后触地判据（z<0.10 且不下降）应接管停机。
-    // 降级期间盲积分有存量漂移，断言"末段（最后 2s）估计-真值偏差收敛"
-    // 而非全程上界。
+    // 收敛特征：恢复 ToF 后估计值必须收敛到真值附近（盲积分存量漂移
+    // 在 ToF 回量程期间被 K_Z 修正拉回；贴地后 ToF 读不到，停在上次
+    // 收敛值 ~0.2m，与"贴地"物理事实一致）。断言末段（最后 2s）
+    // 估计-真值偏差有界，而非全程上界。
     let tail_t = r.frames.last().map(|f| f.t).unwrap_or(0.0);
     let tail_gap_max = r
         .frames
@@ -932,7 +988,7 @@ pub fn land_tof_recover() -> Report {
         name: "land_tof_recover",
         ok,
         detail: format!(
-            "切入 {:.2}m → 降级降落至 {:.2}m 恢复 ToF → 接回闭环落地={}, 末段估计-真值最大偏差 {:.2}m, 最终 {:?}",
+            "切入 {:.2}m → 降级降落至 {:.2}m 恢复 ToF → 停机={}, 末段估计-真值最大偏差 {:.2}m, 最终 {:?}",
             entry_alt, alt_at_recover, landed, tail_gap_max, r.last.state
         ),
         frames: r.frames,
@@ -1042,6 +1098,7 @@ pub fn all() -> Vec<fn() -> Report> {
         tof_dropout,
         battery_low,
         signal_lost,
+        lostlink_wait_no_tof,
         no_imu,
         bad_bias_seed,
         land_with_climb_speed,

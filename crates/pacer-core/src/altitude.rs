@@ -26,6 +26,9 @@ pub const TOF_TIMEOUT_S: f32 = 0.3;
 pub const A_VERT_LIMIT: f32 = 8.0;
 /// ToF 失效后 vz 向 0 衰减的时间常数（s）：盲积分会漂，让速度慢慢"信不过自己"
 const VZ_DECAY_TAU_S: f32 = 0.5;
+/// 悬停油门 EMA 时间常数（s）：比典型刹车/追逐瞬态（<0.5s）长得多，
+/// 2s 窗口的均值在定高稳态时贴近真实悬停油门
+pub const HOVER_EMA_TAU_S: f32 = 2.0;
 
 /// 高度估计融合增益（1/s）
 const K_Z: f32 = 8.0;
@@ -155,6 +158,11 @@ pub struct AltitudeHold {
     pub integral: f32,
     /// 最后一拍油门输出，调试用
     pub output: f32,
+    /// 悬停油门慢速估计（EMA，tau≈2s，throttle() 每拍更新）：
+    /// 瞬时输出含刹车/追逐瞬态，长期平均才贴近真实悬停点（Betaflight
+    /// hover throttle 学习同一思路）。c-wind 二审：失联等待无高度反馈
+    /// 时以此为起步油门——不编造读数，用传感器尚有效时的信息。
+    pub thr_ema: f32,
     /// 降落模式：true 时不做位置 P 环，目标高度以 LAND_RATE_MPS 匀速下压，
     /// vz_target 直接给设定点（PX4/Betaflight 式速度设定点跟踪）。
     /// 关键性质：切入时对既有 vz 不做特殊处理——它立刻成为速度环误差项，
@@ -188,6 +196,7 @@ impl AltitudeHold {
             vz_target: 0.0,
             integral: 0.0,
             output: 0.0,
+            thr_ema: 0.0,
             landing: false,
         }
     }
@@ -242,6 +251,18 @@ impl AltitudeHold {
         self.integral = (self.integral + self.ki * ev * dt).clamp(-0.30, 0.30);
         let out = crate::config::CFG_HOVER_THROTTLE + self.kv * ev + self.integral;
         self.output = out.clamp(0.05, 0.95);
+        /* 悬停油门 EMA：只在悬停稳态（|vz| 误差小且非降落）更新，
+         * 刹车/追逐瞬态不参与平均——失联后无高度反馈时以此为准
+         * （Betaflight hover throttle 学习同思路：长期稳态均值才贴近
+         * 真实悬停点）。tau=2s。 */
+        if !self.landing && self.vz_target.abs() < 0.10 && vz.abs() < 0.30 {
+            let k = dt / HOVER_EMA_TAU_S;
+            self.thr_ema = if self.thr_ema <= 0.0 {
+                self.output
+            } else {
+                self.thr_ema + (self.output - self.thr_ema) * k.min(1.0)
+            };
+        }
         self.output
     }
 }

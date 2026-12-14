@@ -18,6 +18,13 @@ pub const ANGULAR_DAMPING: f32 = 3.0;
 pub const HOVER_THRUST: f32 = 0.5;
 /// 悬停时每 1.0 油门偏差对应的竖直加速度（m/s²）
 pub const THRUST_ACCEL: f32 = 2.0 * 9.81;
+
+/* 竖直气动阻尼（1/s）：悬停附近平移诱导气动力近似 -k·vz。量级取
+ * 1.0/s（Betaflight/ArduPilot 垂直速度环整定惯用阻尼同量级）——
+ * 补 plant 保真度缺口（2026-12-11 revert 教训：系数要有来源、独立
+ * 提交验证），竖直方向不再是"无阻尼任何初速度永不衰减"的非物理模型。 */
+pub const VERTICAL_DAMPING: f32 = 1.0;
+
 /// 水平平移气动阻尼（1/s）：倾斜产生水平加速度，空气阻力使
 /// 水平稳态速度有限。四旋翼平移阻尼时间常数典型 1~2s 量级，
 /// 取 0.5/s → 时间常数 2s。【保真度说明】系数未经真机标定，
@@ -110,6 +117,8 @@ impl Plant {
         let acc = (avg - HOVER_THRUST) * THRUST_ACCEL + self.dist_az;
         self.az_lin = acc;
         self.vz += acc * dt;
+        /* 竖直气动阻尼（VERTICAL_DAMPING 注释） */
+        self.vz -= self.vz * VERTICAL_DAMPING * dt;
         self.altitude += self.vz * dt;
         if self.altitude <= 0.0 {
             self.altitude = 0.0;

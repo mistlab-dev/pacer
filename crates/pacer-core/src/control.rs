@@ -523,16 +523,24 @@ impl<M: Mixer> ControlLoop<M> {
 
     /// 锁定当前高度（定高接管油门）
     /// #43：失联自主阶段（无定高接管时）的悬停油门。
-    /// 进入等待的第一拍从姿态环当前实际油门起步（不突跳注入扰动），
-    /// 之后每拍向 CFG_HOVER_THROTTLE 以 CFG_RTH_HOVER_CONVERGE_RATE_S
-    /// 的速率收敛：巡航油门 0.6 起失联 → 1s 内回到 0.5 附近，高度
-    /// 有界；低于悬停起步（如已带下坠）→ 逐步回到悬停，不会雪上加霜。
-    /// 返航中复用同一值（等待期已收敛到位）。
+    /// c-wind 二审（无 ToF 工况）：无高度反馈时任何固定油门在竖直方向
+    /// 都会缓慢漂移，唯一有信息量的估计是 **定高环尚有效时积累的悬停
+    /// 油门慢估计**（AltitudeHold::thr_ema，EMA tau=2s，刹车/追逐瞬态
+    /// 已被平均掉）——定高环有过输出就冻结它起步；从未定高（ToF 从未
+    /// 接通）才退回从当前油门起步向 CFG_HOVER_THROTTLE 收敛（此工况下
+    /// 控制器只有杆量可参考）。不编造高度读数。
     fn hover_throttle_estimate(&mut self, dt: f32) -> f32 {
-        // 进入自主阶段的沿：从当前油门起步
+        // 进入自主阶段的沿：优先取定高环悬停油门慢估计（EMA，稳态门控
+        // 更新，瞬态已剔除）；EMA 无历史（定高从未工作）则直接用标称
+        // 悬停油门——失联自主阶段飞手杆量不再可信（可能是巡航爬升油门
+        // 0.6），从杆量起步正是验收实测持续爬升的来源。
         if !self.rth_hover_engaged {
             self.rth_hover_engaged = true;
-            self.rth_hover_thr = self.att_ctrl.throttle();
+            self.rth_hover_thr = if self.alt_hold.thr_ema > 0.0 {
+                self.alt_hold.thr_ema
+            } else {
+                crate::config::CFG_HOVER_THROTTLE
+            };
         }
         let target = crate::config::CFG_HOVER_THROTTLE;
         if self.rth_hover_thr > target {
