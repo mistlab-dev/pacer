@@ -333,7 +333,9 @@ pub fn battery_low() -> Report {
     }
 }
 
-/// 信号丢失：遥控帧断了，必须自动降落
+/// 信号丢失：遥控帧断了 → 触发 SignalLostLand 进降落。
+/// ⚠️ 当前行为，非目标语义 (#7/#9)：产品要求失联先等待、
+/// 联系不上自动返航（实现在 PR #43，合入后本场景随之改写）。
 pub fn signal_lost() -> Report {
     let mut r = Rig::new();
     r.arm_and_takeoff();

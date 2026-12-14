@@ -4,7 +4,9 @@
 //! 安全链 (ctrl/rx 双层):
 //!   1. 倾斜保护: tilt > max_tilt_emergency → EMERGENCY 停机
 //!   2. 电池低压: CRITICAL → 自动降落; WARNING → LED 快闪
-//!   3. 信号丢失: > no_signal_timeout → 自动降落
+//!   3. 信号丢失: 检测到后进降落流程 — ⚠️ 行为待改 (#7/#9)：
+//!      产品要求是先等待、联系不上自动返航，等待/返航实现合入前
+//!      此处描述以代码为准，勿把"丢信即降落"当成目标语义继续写
 //!   4. 自动降落: 油门按 CFG_LANDING_DESCENT_RATE 递减 → 触地停机
 //!   5. 摇杆解锁: 油门低位+yaw左满 持续 CFG_ARM_STICK_TIMEOUT_SEC (含 IMU/水平检查)
 //!   6. 上锁: 油门低位+yaw右满

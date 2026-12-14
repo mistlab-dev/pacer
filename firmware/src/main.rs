@@ -124,7 +124,9 @@ fn iwdg_feed() {
     iwdg().kr.write(|w| w.key().reset());
 }
 
-/// 临时把 IWDG 超时拉到 ~131s (flash 扇区擦除典型 ~1s, hal 内部自旋无法中途喂狗)
+/// 临时把 IWDG 超时拉长（flash 扇区擦除典型 ~1s, hal 内部自旋无法中途喂狗）。
+/// 超时按寄存器设置唯一口径：LSI 32 kHz / 256 = 125 Hz，RLR=0xFFF(4095)
+/// → 4095/125 ≈ 32.7 s。（旧的"约 131 秒"说法有误，已按寄存器更正。）
 fn iwdg_slow() {
     let r = iwdg();
     r.kr.write(|w| w.key().reset()); // KR = 0x5555 解锁 PR/RLR
