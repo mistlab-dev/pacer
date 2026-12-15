@@ -580,19 +580,20 @@ pub fn lostlink_wait_tof_damping() -> Report {
 }
 
 /// #43 六审（c-wind，评论 7719611588）：无高度读数等待期**留在空中**
-/// ——不能持续爬升、不能慢慢落地、不许超时转慢降；无定位继续等待。
-/// 六审真解 = **先刹停、后定油门**（两段式开环）：
-///   ① 刹停段：盲 vz 伺服把交接残余速度压到 |vz|<0.01 连续收尾
-///     （固定时长会在速度穿越零点附近随机冻结残速）；
-///   ② 定油门段：冻结油门，回路无积分器，加速度计噪声进不来。
-/// 物理极限（如实断言）：阻尼开时 a=−λ·v 速度自稳，360s 纹丝不动；
-/// **阻尼关时 a≡0 与速度无关（信息论不可观）**，油门 1e-4 量级偏差
-/// 随时间无界积累——刹停残速 ±0.02m/s 是盲 vz 精度上限（a 低通相位
-/// 滞后 + 交接锚点滤波滞后），360s 内 ±20m 漂移必然发生，部分 seed
-/// 落地。这是纯 IMU 物理极限非实现缺陷（真机四旋翼气动阻尼不为零，
-/// "关阻尼"是 c-wind 对照实验的剥离工况，不是真实飞行工况）。
-/// 六审验收口径：等待 360s，断言 = **不落地 + 不持续爬升** + 全程
-/// 停留 LostLinkWait，四工况贴数字（最高/结束高度、是否落地）。
+/// ——不能慢慢落地、不许超时转慢降；无定位继续等待。
+///
+/// 【c-wind 23:55 口径更正（评论 2）】撤盲速度估计+纯定油门与"阻尼关
+/// 高度不上升"**不能同时成立**（a≡0 速度信息论不可观，c-wind 已认可），
+/// 阻尼关+无读数的持续爬升**不再判失败**——等高度传感器接入（#16）
+/// 后再保证，不许加估计器、不许转降落。验收项：
+///   ① 不落地（所有工况）；
+///   ② 全程保持 LostLinkWait，不转 Landing（所有工况）；
+///   ③ 油门=进入等待时已确定的悬停油门，保持不变（无读数工况）；
+///   ④ 有读数工况：由定高锁住——末态读数必须有效（定高刹停超调可
+///      飘出 4m 量程上限，靠量程沿重新捕获下沉回来，不许悬死在量程外
+///      读不回来——七审 s1 停 5.65m 即此问题，已修），且不持续爬升。
+/// 六审实验条件保留：等待 360s，四工况（有读数/飞有等无/全程无 ×
+/// 阻尼开/关）8 seeds，爬升量如实记录进 detail。
 pub fn lostlink_wait_no_tof() -> Report {
     let mut out = String::new();
     let mut ok_all = true;
@@ -618,9 +619,9 @@ pub fn lostlink_wait_no_tof() -> Report {
                     frames = fr;
                 }
             }
-            // 七审口径（c-wind 评论 7738804072）：阻尼开/关**都**必须
-            // 不落地+不持续爬升，通过线不许留在 3/8——「场景显示通过
-            // 不能代替这两项都成立」。
+            // c-wind 23:55 口径（评论 2）：通过线 8/8——阻尼关+无读数
+            // 的爬升已不判失败（物理边界认可），剩余验收项（不落地/
+            // 保持等待/定油门/有读数组末态锁住）四工况都必须全过。
             let pass_line = 8;
             ok_all = ok_all && ok_n >= pass_line;
             out.push_str(&format!(
@@ -633,7 +634,7 @@ pub fn lostlink_wait_no_tof() -> Report {
     Report {
         name: "lostlink_wait_no_tof",
         ok: ok_all,
-        detail: format!("无高度读数等待期留在空中（不爬升不落地不转慢降，360s，8 seeds/工况）。{}", out),
+        detail: format!("无高度读数等待期留在空中（不落地不转慢降，有读数组末态定高锁住，360s，8 seeds/工况）。{}", out),
         frames,
     }
 }
@@ -660,6 +661,9 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
     // 未接）。不再"进等待第一拍偷偷关读数再标有ToF"。
     r.tof_on = tof_wait;
     let wait_alt = r.plant.altitude;
+    // c-wind 23:55 口径：无读数等待=纯定油门，油门必须是进入等待时
+    // 已确定的悬停油门（进入自主阶段沿锁定后不再变）。
+    let thr_locked = r.ctrl.hover_thr_est();
     r.pos_on = false;
     // 等待 360s（c-wind 五/六审实验时长），逐拍跟踪峰/谷/落地时刻
     let secs = 360.0;
@@ -668,6 +672,7 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
     let mut landed_at: Option<u32> = None;
     let mut climbed = false;
     let mut climb_at: Option<u32> = None;
+    let mut thr_drifted = false;
     let n = (secs / 0.0025) as u32;
     for k in 0..n {
         r.tick(fly_pose(), false, bat_ok());
@@ -687,20 +692,35 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
         if landed_at.is_none() && alt <= 0.02 {
             landed_at = Some(k);
         }
+        // 定油门必须保持不变（无读数工况的验收项；有读数工况等待期
+        // 走定高闭环，hover_thr_est 不被引用，同断言无害）
+        if (r.ctrl.hover_thr_est() - thr_locked).abs() > 1e-6 {
+            thr_drifted = true;
+        }
     }
     let end_alt = r.plant.altitude;
     let still_waiting = r.last.state == FlightState::LostLinkWait;
-    // 六审断言：等待期**不落地** + **不持续爬升** + 全程停留空状态
+    let end_valid = r.ctrl.alt_est.valid;
     let t = |k: u32| format!("{:.0}s", k as f32 * 0.0025);
+    // c-wind 23:55（评论 2）验收口径：
+    //  - 所有工况：不落地 + 全程保持 LostLinkWait（不降落不转慢降）
+    //    + 油门保持进入时确定的悬停油门；
+    //  - 有读数工况：由定高锁住——末态读数必须有效（瞬时超量程可
+    //    下沉重新捕获，不许停在 4m 以上读不回来），且不持续爬升；
+    //  - 无读数工况：爬升**如实记录不判失败**（阻尼关信息论不可观，
+    //    c-wind 已认可，等高度传感器接入后再保证）。
     let ok = entered_wait
         && still_waiting
         && landed_at.is_none()
-        && !climbed;
+        && !thr_drifted
+        && (!tof_wait || (end_valid && !climbed));
     (
         ok,
         format!(
-            "进等待{:.2}m 峰{:.2} 谷{:.2} 末{:.2}m 落地={} 爬升>2.5m={} 全程等待={}{}",
+            "进等待{:.2}m 峰{:.2} 谷{:.2} 末{:.2}m 末读数有效={} 油门锁定{:.3}漂移={} 落地={} 爬升>2.5m={} 全程等待={}{}",
             wait_alt, peak, valley, end_alt,
+            end_valid,
+            thr_locked, thr_drifted,
             landed_at.map(|k| format!("是@{}", t(k))).unwrap_or_else(|| "否".into()),
             climb_at.map(|k| format!("是@{}", t(k))).unwrap_or_else(|| "否".into()),
             still_waiting,
@@ -1302,8 +1322,17 @@ pub fn lostlink_wait_second_entry() -> Report {
         }
         let end_drift = (end_win_end - end_win_start).abs();
         let still_waiting = r.last.state == FlightState::LostLinkWait;
+        // c-wind 23:55 口径（评论 2）：二次失联阻尼关的持续爬升**不判
+        // 失败**（同一物理边界，等 #16 高度传感器接入后保证）。保留
+        // 断言：不落地 + 全程保持 LostLinkWait；末段收敛仅对阻尼开
+        // 断言（阻尼开交接残速指数自稳收敛；阻尼关如实记录不判）。
         let converged = end_drift < 0.1;
-        let ok = first_wait && back_flying && still_waiting && !landed && converged;
+        // 阻尼开（damping=true）才断言末段收敛；阻尼关爬升不判失败
+        let ok = first_wait
+            && back_flying
+            && still_waiting
+            && !landed
+            && (!damping || converged);
         ok_all = ok_all && ok;
         out.push_str(&format!(
             "阻尼{}: 一进等待={} 回手动={} 二进等待{:.1}m 后 60s 谷{:.2} 末{:.2}m 末10s漂移{:.3}m 落地={} 全程等待={}{}/",
@@ -1317,7 +1346,7 @@ pub fn lostlink_wait_second_entry() -> Report {
     Report {
         name: "lostlink_wait_second_entry",
         ok: ok_all,
-        detail: format!("二次失联重新交接悬停油门（不沿用上次锁定），60s 不落地不爬升。{}", out),
+        detail: format!("二次失联重新交接悬停油门（不沿用上次锁定），60s 不落地不转慢降；阻尼关爬升不判失败（c-wind 23:55 口径）。{}", out),
         frames,
     }
 }
