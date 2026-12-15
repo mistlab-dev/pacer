@@ -55,10 +55,6 @@ fn main() -> ExitCode {
     let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
     let names: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
 
-    if std::env::args().any(|a| a == "--diag-360") {
-        scenario::diag_360s();
-        std::process::exit(0);
-    }
     let scenarios = scenario::all();
     let mut failed = 0;
     let mut ran = 0;

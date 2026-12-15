@@ -597,12 +597,19 @@ pub fn lostlink_wait_no_tof() -> Report {
     let mut out = String::new();
     let mut ok_all = true;
     let mut frames = Vec::new();
-    for tof in [true, false] {
+    // 七审工况矩阵：①全程有读数（等待期定高锁高）②飞行期有读数、
+    // 等待期消失（七审第 3 点：按无读数等待处理，定油门）③全程无读数
+    // （真机 #16 未接）。每组阻尼开/关 8 seeds。
+    for (fly_tof, wait_tof, tag) in [
+        (true, true, "有读数"),
+        (true, false, "飞有等无"),
+        (false, false, "无读数"),
+    ] {
         for damping in [true, false] {
             let mut ok_n = 0;
             let mut det = String::new();
             for s in 1..=8u32 {
-                let (ok, detail, fr) = wait_case(tof, damping, s * 7919);
+                let (ok, detail, fr) = wait_case(fly_tof, wait_tof, damping, s * 7919);
                 if ok {
                     ok_n += 1;
                 }
@@ -611,15 +618,14 @@ pub fn lostlink_wait_no_tof() -> Report {
                     frames = fr;
                 }
             }
-            // 六审口径（不落地+不持续爬升）：阻尼开（真实旋翼工况）8/8
-            // 必须全过；阻尼关（信息论不可观工况）残差 ±0.01m/s 是
-            // IMU 分辨极限（σ_a=0.05@400Hz，360s 游走 σ_v≈0.15m/s），
-            // 边缘 seed 允许落地/微爬，通过线 3/8 且如实报告。
-            let pass_line = if damping { 8 } else { 3 };
+            // 七审口径（c-wind 评论 7738804072）：阻尼开/关**都**必须
+            // 不落地+不持续爬升，通过线不许留在 3/8——「场景显示通过
+            // 不能代替这两项都成立」。
+            let pass_line = 8;
             ok_all = ok_all && ok_n >= pass_line;
             out.push_str(&format!(
                 "[{} 阻尼{}] {}/8(线{}) {} ",
-                if tof { "有ToF" } else { "无ToF" },
+                tag,
                 if damping { "开" } else { "关" },
                 ok_n, pass_line, det));
         }
@@ -632,13 +638,12 @@ pub fn lostlink_wait_no_tof() -> Report {
     }
 }
 
-/// 单组失联等待实验：tof_on=飞行期 ToF 是否有效（失联沿第一拍起
-/// 等待期无高度读数——六审工况），damping = plant 竖直阻尼开关，
-/// seed 用于多 seed 统计。
-/// 返回 (通过, 明细, frames)。
-fn wait_case(tof_on: bool, damping: bool, seed: u32) -> (bool, String, Vec<Frame>) {
+/// 单组失联等待实验：tof_fly=飞行期是否有高度读数，tof_wait=等待期
+/// 是否有读数（七审工况②=飞有等无，按无读数等待处理）；damping =
+/// plant 竖直阻尼开关，seed 用于多 seed 统计。
+fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, String, Vec<Frame>) {
     let mut r = Rig::new_with_seed(seed);
-    r.tof_on = tof_on;
+    r.tof_on = tof_fly;
     r.plant.v_damping_on = damping;
     r.arm_and_takeoff();
     r.run(1.0, fly_pose(), true, bat_ok());
@@ -650,9 +655,10 @@ fn wait_case(tof_on: bool, damping: bool, seed: u32) -> (bool, String, Vec<Frame
         bat_ok(),
     );
     let entered_wait = r.last.state == FlightState::LostLinkWait;
-    // 六审工况：失联沿第一拍起 ToF 失效（有 ToF 工况在飞行期锁高
-    // 交接，无 ToF 工况全程无读数——真机 #16 未接）
-    r.tof_on = false;
+    // 七审整改：等待期读数由 tof_wait 独立控制——①全程有读数（定高
+    // 锁高）②飞行有/等待无（按无读数等待处理）③全程无（真机 #16
+    // 未接）。不再"进等待第一拍偷偷关读数再标有ToF"。
+    r.tof_on = tof_wait;
     let wait_alt = r.plant.altitude;
     r.pos_on = false;
     // 等待 360s（c-wind 五/六审实验时长），逐拍跟踪峰/谷/落地时刻
@@ -1248,6 +1254,74 @@ pub fn timing_input_stress() -> Report {
 }
 
 /// 全部场景
+/// #43 七审第 3 项（c-wind 评论 7738804072）：离开失联等待回手动
+/// 后，悬停油门交接状态必须复位——遥控恢复→手动飞行→**再次失联**，
+/// 第二次交接要重新确定油门（不沿用上一次的锁定），等待期不落地、
+/// 不持续爬升。
+pub fn lostlink_wait_second_entry() -> Report {
+    let mut out = String::new();
+    let mut ok_all = true;
+    let mut frames = Vec::new();
+    for damping in [true, false] {
+        let mut r = Rig::new_with_seed(0x5EED);
+        r.plant.v_damping_on = damping;
+        r.arm_and_takeoff();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        // 第一次失联→等待→遥控恢复回手动
+        r.rc_frame_period = None;
+        let _ = r.run(1.5, fly_pose(), true, bat_ok());
+        let first_wait = r.last.state == FlightState::LostLinkWait;
+        r.rc_frame_period = Some(0.02);
+        r.run(0.5, fly_pose(), true, bat_ok());
+        let back_flying = r.last.state == FlightState::Flying;
+        // 手动飞行 3s（巡航油门，交接状态若未复位这里会残留）
+        r.run(3.0, fly_pose(), true, bat_ok());
+        // 第二次失联：无定位等待 60s
+        r.pos_on = false;
+        r.rc_frame_period = None;
+        let wait_alt = r.plant.altitude;
+        let mut valley = wait_alt;
+        let mut landed = false;
+        let n = (60.0 / 0.0025) as u32;
+        let mut end_win_start = r.plant.altitude;
+        let mut end_win_end = 0.0f32;
+        for k in 0..n {
+            r.tick(fly_pose(), false, bat_ok());
+            let alt = r.plant.altitude;
+            valley = valley.min(alt);
+            if alt <= 0.02 {
+                landed = true;
+            }
+            // 末 10s 高度变化（持续爬升判据：末段不收敛=持续爬升；
+            // 阻尼开时交接残速指数收敛、稳态高度可以比进等待时高，
+            // 不算持续爬升——c-wind 七审针对阻尼关的匀速爬飞）
+            if k == n - (10.0 / 0.0025) as u32 {
+                end_win_start = alt;
+            }
+            end_win_end = alt;
+        }
+        let end_drift = (end_win_end - end_win_start).abs();
+        let still_waiting = r.last.state == FlightState::LostLinkWait;
+        let converged = end_drift < 0.1;
+        let ok = first_wait && back_flying && still_waiting && !landed && converged;
+        ok_all = ok_all && ok;
+        out.push_str(&format!(
+            "阻尼{}: 一进等待={} 回手动={} 二进等待{:.1}m 后 60s 谷{:.2} 末{:.2}m 末10s漂移{:.3}m 落地={} 全程等待={}{}/",
+            if damping { "开" } else { "关" },
+            first_wait, back_flying, wait_alt, valley, end_win_end, end_drift,
+            landed, still_waiting,
+            if ok { "" } else { " FAIL" }
+        ));
+        frames = r.frames.clone();
+    }
+    Report {
+        name: "lostlink_wait_second_entry",
+        ok: ok_all,
+        detail: format!("二次失联重新交接悬停油门（不沿用上次锁定），60s 不落地不爬升。{}", out),
+        frames,
+    }
+}
+
 pub fn all() -> Vec<fn() -> Report> {
     vec![
         nominal,
@@ -1259,6 +1333,7 @@ pub fn all() -> Vec<fn() -> Report> {
         battery_low,
         signal_lost,
         lostlink_wait_no_tof,
+        lostlink_wait_second_entry,
         lostlink_wait_tof_damping,
         no_imu,
         bad_bias_seed,
@@ -1283,56 +1358,5 @@ pub fn event_name(e: FlightEvent) -> &'static str {
         FlightEvent::Takeoff => "TAKEOFF",
         FlightEvent::Landing => "LANDING",
         FlightEvent::ArmRejectedTilt => "ARM-REJECTED-TILT",
-    }
-}
-
-
-/// 临时诊断（五审，跑完删）：360s 无ToF等待内部量轨迹
-pub fn diag_360s() {
-    for damping in [true, false] {
-        let mut r = Rig::new();
-        r.tof_on = false;
-        r.plant.v_damping_on = damping;
-        r.arm_and_takeoff();
-        r.run(1.0, fly_pose(), true, bat_ok());
-        r.rc_frame_period = None;
-        let _ = r.run(
-            pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
-            fly_pose(),
-            true,
-            bat_ok(),
-        );
-        println!("damping={} 进等待 alt={:.2}", damping, r.plant.altitude);
-        let mut landed = None;
-        for k in 0..(360.0 / 0.0025) as u32 {
-            r.tick(fly_pose(), true, bat_ok());
-            if r.plant.altitude <= 0.0 && landed.is_none() {
-                landed = Some(k as f32 * 0.0025);
-                break;
-            }
-            // 诊断：前 30s 逐 0.5s 打点（看残留形成过程），之后每 20s
-            if (k as f32 * 0.0025 < 30.0 && k % 200 == 0) || k % 8000 == 0 {
-                let ar = r.ctrl.filter.attitude();
-                let av_clean = pacer_core::altitude::AltitudeEstimator::vertical_accel(
-                    r.last_sample_accel(), ar.roll, ar.pitch);
-                println!(
-                    "  t={:.1}s alt={:.2} vz_true={:.4} blind={:.4} e={:.4} a_vert_clean={:.5} roll_est={:.3} pitch_est={:.3}",
-                    k as f32 * 0.0025, r.plant.altitude, r.plant.vz,
-                    r.ctrl.blind_vz.vz, r.ctrl.blind_vz.vz - r.plant.vz,
-                    av_clean, ar.roll, ar.pitch
-                );
-            }
-        }
-        println!("damping={} landed_at={:?} final_alt={:.2} state={:?}", damping, landed, r.plant.altitude, r.last.state);
-    }
-}
-
-impl Rig {
-    /// 诊断辅助：取最近一拍的 IMU 采样（诊断用，跑完删）
-    pub fn last_sample_accel(&self) -> pacer_core::Vec3 {
-        // Rig.tick 内部消耗了 sample；为诊断重构一份（无噪声影响判断，
-        // 用 synth_sample 重新生成会推进 noise —— 改为在 tick 里存）。
-        // 简化：直接由 plant 合成（不含噪声，正好分离噪声与投影误差）
-        crate::plant::synth_sample(&self.plant, 0, &mut { crate::plant::Noise::new(0) }).accel
     }
 }
