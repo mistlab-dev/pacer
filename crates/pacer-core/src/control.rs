@@ -63,6 +63,10 @@ pub struct TickOutput {
     pub altitude: f32,
     /// 本拍定高是否真的在接管油门
     pub alt_hold_active: bool,
+    /// 混叠前的油门分量（0.0~1.0）：attitude 环最终下发的油门。
+    /// #43 八审验收：失联等待场景须逐拍检查"实际下发油门"，不能拿
+    /// motors[0]（混叠后含姿态校正）冒充。
+    pub throttle: f32,
     /// 本拍水平位置环是否真的在接管姿态
     pub pos_hold_active: bool,
 }
@@ -123,11 +127,16 @@ pub struct ControlLoop<M: Mixer = QuadMixer> {
     /// 高度而 engage）。退出自主阶段必须关掉，不能把"自动开的定高"
     /// 留给飞手接管——飞手接管时的高度环应是飞手自己选择的。
     rth_alt_auto: bool,
-    /// #43：est 失效沿的 vz 快照（量程沿重新捕获判据，见 step 内注释；
-    /// Some=当前处于失效期，None=读数有效或从未有效）。
-    reacq_vz_at_loss: Option<f32>,
-    /// #43：上一拍 alt_est.valid（失效沿检测用）。
-    prev_alt_est_valid: bool,
+    /// #43：量程沿救援脉冲对状态机。0=无救援；1=下沉相（油门 −offset）；
+    /// 2=刹车相（油门 +offset）。相时长 CFG_LOSTLINK_REACQ_PULSE_SEC，
+    /// 对数上限 CFG_LOSTLINK_REACQ_MAX_PULSES，读数恢复即清零。
+    /// 时序驱动不依赖 est 退出（est 在失效期落后真实高度，按 est
+    /// 退出会把救援变成压土机——八审复现 5.81s 落地）。
+    reacq_phase: u8,
+    /// 当前相剩余时间（s）。
+    reacq_t_left: f32,
+    /// 已完成的脉冲对数。
+    reacq_pulses: u8,
     /// #43：无定高时的自主悬停油门。进入等待时从当前实际油门起步
     /// （不突跳），随后每拍向 CFG_HOVER_THROTTLE 缓慢收敛——固定
     /// 0.50 在巡航油门 0.6 起失联的场景里切入即凭空降 0.1 注入
@@ -175,8 +184,9 @@ impl<M: Mixer> ControlLoop<M> {
             blind_vz: crate::altitude::BlindVz::new(),
             alt_hold_run_t: 0.0,
             rth_alt_auto: false,
-            reacq_vz_at_loss: None,
-            prev_alt_est_valid: false,
+            reacq_phase: 0,
+            reacq_t_left: 0.0,
+            reacq_pulses: 0,
             rth_hover_thr: crate::config::CFG_HOVER_THROTTLE,
         }
     }
@@ -241,17 +251,12 @@ impl<M: Mixer> ControlLoop<M> {
             None => 0.0,
         };
         self.alt_est.update(input.tof_mm, a_vert, dt);
-        /* 量程沿重新捕获（c-wind 23:55 口径的 s1 修复）：失效沿快照
-         * 失效时刻的 vz 观测——失效后 alt_est.vz 会向 0 衰减，届时
-         * 无法再区分"悬死在量程外"（vz≈0，需下沉救援）与"带着交接
-         * 爬升速度飞出量程"（vz 大，下沉偏置会把飞机压到地上）。 */
-        if self.reacq_vz_at_loss.is_none() && !self.alt_est.valid && self.prev_alt_est_valid {
-            self.reacq_vz_at_loss = Some(self.alt_est.vz);
+        /* 读数恢复即清空救援状态（脉冲对时序机见 LostLinkWait 分支） */
+        if self.alt_est.valid && self.reacq_phase != 0 {
+            self.reacq_phase = 0;
+            self.reacq_t_left = 0.0;
+            self.reacq_pulses = 0;
         }
-        if self.alt_est.valid {
-            self.reacq_vz_at_loss = None;
-        }
-        self.prev_alt_est_valid = self.alt_est.valid;
         /* 盲 vz 维护（七审整改版）：伺服已撤，估计器仅作观测保留。
          * 飞行相关状态持续积分维护；地面/降落触地后 vz 已知为 0。 */
         if self.flight.state == FlightState::Flying
@@ -427,23 +432,14 @@ impl<M: Mixer> ControlLoop<M> {
                     }
                     alt_hold_active = true;
                     self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
-                } else if self.rth_alt_auto
-                    && self.alt_est.z > crate::config::CFG_LOSTLINK_REACQ_Z_MIN
-                    && self.reacq_vz_at_loss.map(|v| v.abs() < crate::config::CFG_LOSTLINK_REACQ_VZ_MAX).unwrap_or(false)
-                {
-                    /* 等待期内曾由读数自动锁高、现瞬时失效（最常见是
-                     * 刹停超调飘出 ToF 量程上限）——不是"全程无读数"
-                     * 工况，不能就此悬死在量程外永远读不回来。动作 =
-                     * 悬停估计油门减一个小偏置，产生轻微下沉回到量程
-                     * 内，读数一恢复 alt_est.valid 即回上方定高分支重新
-                     * 锁住。不编造高度、不加估计器、不转降落；rth_alt_auto
-                     * 为 false（进等待时就没有读数）不进此分支，仍是
-                     * 纯定油门（c-wind 拍板口径）。z 门限把"读数源消失"
-                     * （飞有等无：z 还在低空就被掐断，此时带着交接爬升
-                     * 速度，下沉偏置只会把飞机压到地上）与"超量程沿"
-                     * （z≈4m+，很快沉回来）区分开。 */
-                    self.hover_throttle_estimate(dt, a_vert)
-                        - crate::config::CFG_LOSTLINK_REACQ_THR_OFFSET
+                } else if self.reacq_active(
+                    self.rth_alt_auto,
+                ) {
+                    /* 量程沿救援（脉冲对，见 config 注释）：进行中的对
+                     * 按时序走完（净零动量）；没有进行中的对且 z_est
+                     * 仍在量程上方、对数未用完则起新对。est 失效期
+                     * 落后真实高度，退出判据绝不依赖 est。 */
+                    self.hover_throttle_estimate(dt, a_vert) + self.reacq_bias(dt)
                 } else {
                     self.hover_throttle_estimate(dt, a_vert)
                 };
@@ -492,14 +488,10 @@ impl<M: Mixer> ControlLoop<M> {
                             }
                             alt_hold_active = true;
                             self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
-                        } else if self.rth_alt_auto
-                            && self.alt_est.z > crate::config::CFG_LOSTLINK_REACQ_Z_MIN
-                            && self.reacq_vz_at_loss.map(|v| v.abs() < crate::config::CFG_LOSTLINK_REACQ_VZ_MAX).unwrap_or(false)
-                        {
-                            /* 同 LostLinkWait：曾锁高、瞬时失效 → 轻微
-                             * 下沉回量程重新捕获（返航中 ToF 量程沿同理）。 */
-                            self.hover_throttle_estimate(dt, a_vert)
-                                - crate::config::CFG_LOSTLINK_REACQ_THR_OFFSET
+                        } else if self.reacq_active(self.rth_alt_auto) {
+                            /* 同 LostLinkWait：量程沿救援脉冲对（返航中
+                             * ToF 量程沿同理，时序驱动净零动量）。 */
+                            self.hover_throttle_estimate(dt, a_vert) + self.reacq_bias(dt)
                         } else {
                             self.hover_throttle_estimate(dt, a_vert)
                         };
@@ -585,6 +577,43 @@ impl<M: Mixer> ControlLoop<M> {
             altitude: self.alt_est.z,
             alt_hold_active,
             pos_hold_active,
+            /* 混叠前的油门分量（八审验收项：场景须检查实际下发油门；
+             * motors 是混叠后的单电机值，含姿态校正，不是油门本身） */
+            throttle: self.att_ctrl.throttle(),
+        }
+    }
+
+    /// 量程沿救援是否可用/继续：有进行中的脉冲对则必须走完（净零
+    /// 动量原则）；否则要求曾锁高 + est 仍在量程上方 + 对数未用完。
+    fn reacq_active(&self, rth_alt_auto: bool) -> bool {
+        self.reacq_phase != 0
+            || (rth_alt_auto
+                && self.alt_est.z > crate::config::CFG_LOSTLINK_REACQ_Z_MIN
+                && self.reacq_pulses < crate::config::CFG_LOSTLINK_REACQ_MAX_PULSES)
+    }
+
+    /// 推进救援脉冲对状态机一步，返回本拍油门偏置：
+    /// 下沉相 −offset → 刹车相 +offset → 对结束（回 0，起新对时再进
+    /// 下沉相）。相切换纯按时钟，不依赖失效期不可信的 est。
+    fn reacq_bias(&mut self, dt: f32) -> f32 {
+        if self.reacq_phase == 0 {
+            self.reacq_phase = 1;
+            self.reacq_t_left = crate::config::CFG_LOSTLINK_REACQ_PULSE_SEC;
+        }
+        let offset = crate::config::CFG_LOSTLINK_REACQ_THR_OFFSET;
+        self.reacq_t_left -= dt;
+        if self.reacq_phase == 1 {
+            if self.reacq_t_left <= 0.0 {
+                self.reacq_phase = 2;
+                self.reacq_t_left = crate::config::CFG_LOSTLINK_REACQ_PULSE_SEC;
+            }
+            -offset
+        } else {
+            if self.reacq_t_left <= 0.0 {
+                self.reacq_phase = 0;
+                self.reacq_pulses += 1;
+            }
+            offset
         }
     }
 
@@ -1126,14 +1155,14 @@ mod tests {
         );
     }
 
-    /// #43 七审 s1 修复（c-wind 23:55 口径）：量程沿重新捕获。
-    /// 构造：等待期有读数（定高自动锁高 rth_alt_auto=true）→ 刹停
-    /// 超调飘出 ToF 量程（模拟：tof_mm 从 Some 变 None 且 est.z 高于
-    /// 量程上限）→ 悬死在量程外（vz≈0）。断言：油门在悬停估计基础上
-    /// 减 CFG_LOSTLINK_REACQ_THR_OFFSET（下沉救援），读数恢复（tof
-    /// 回 Some）后回定高接管。
+    /// #43 八审整改（c-wind 评论 7750999956）：量程沿救援=脉冲对。
+    /// 构造：等待期有读数（定高自动锁高）→ est 抬到量程外撤读数
+    /// （模拟刹停超调飘出量程沿，悬死 vz≈0）。断言：油门序列 =
+    /// 悬停估计 −offset（下沉 1s）→ +offset（刹车 1s）→ 回悬停估计；
+    /// 时序驱动（不依赖失效期不可信的 est）；对数用完后油门恒定
+    /// （不再持续减油门——八审复现里持续减油门+est 落后=5.81s 落地）。
     #[test]
-    fn lostlink_reacq_sinks_when_hovering_out_of_range() {
+    fn lostlink_reacq_pulse_pair_net_zero() {
         let mut c = ControlLoop::new();
         fly(&mut c);
         let lost = |tof: Option<u16>| TickInput {
@@ -1159,42 +1188,96 @@ mod tests {
             let _ = c.step(lost(None), DT);
         }
         assert!(!c.alt_est.valid, "超量程 0.4s 后应判失效");
-        let out = c.step(lost(None), DT);
-        let thr_reacq = out.motors[0];
-        // 对照：低空失效（z 低于量程门限）不下沉——纯定油门
-        let mut c2 = ControlLoop::new();
-        fly(&mut c2);
-        for _ in 0..(frames as usize) {
-            let _ = c2.step(lost(Some(2000)), DT);
-        }
-        // 直接撤读数（z=2m 附近，低于门限）：读数源消失，不是量程沿
-        for _ in 0..((crate::altitude::TOF_TIMEOUT_S + 0.1) / DT) as usize {
-            let _ = c2.step(lost(None), DT);
-        }
-        let out2 = c2.step(lost(None), DT);
-        let thr_plain = out2.motors[0];
+        // 下沉相：油门 = 悬停估计 − offset
+        let out_sink = c.step(lost(None), DT);
+        let off = crate::config::CFG_LOSTLINK_REACQ_THR_OFFSET;
         assert!(
-            thr_reacq < thr_plain - crate::config::CFG_LOSTLINK_REACQ_THR_OFFSET * 0.5,
-            "量程沿悬死必须下沉（thr {:.4}）而低空失效保持定油门（thr {:.4}）",
-            thr_reacq,
-            thr_plain
+            (out_sink.motors[0] - (crate::config::CFG_HOVER_THROTTLE - off)).abs() < 1e-6,
+            "下沉相油门必须=悬停估计−offset: got {:.4}",
+            out_sink.motors[0]
         );
-        // 读数恢复 → est valid → 回定高接管（不再持续下沉）
+        // 走完下沉相 1s → 刹车相 +offset
+        for _ in 0..((crate::config::CFG_LOSTLINK_REACQ_PULSE_SEC - DT) / DT) as usize {
+            let _ = c.step(lost(None), DT);
+        }
+        let out_brake = c.step(lost(None), DT);
+        assert!(
+            (out_brake.motors[0] - (crate::config::CFG_HOVER_THROTTLE + off)).abs() < 1e-6,
+            "刹车相油门必须=悬停估计+offset（净零动量）: got {:.4}",
+            out_brake.motors[0]
+        );
+        // 走完刹车相 → 回纯定油门（对结束，起新对前先回悬停估计）
+        for _ in 0..((crate::config::CFG_LOSTLINK_REACQ_PULSE_SEC - DT) / DT) as usize {
+            let _ = c.step(lost(None), DT);
+        }
+        let out_rest = c.step(lost(None), DT);
+        // 对数未用完时立即起新对（下沉相）——脉冲对循环直到读数恢复
+        // 或对数用尽；这里对 2 开始，仍是 −offset
+        assert!(
+            (out_rest.motors[0] - (crate::config::CFG_HOVER_THROTTLE - off)).abs() < 1e-6,
+            "对结束后若 est 仍高于量程应起新对（下沉相）: got {:.4}",
+            out_rest.motors[0]
+        );
+        // 读数恢复 → est valid → 回定高接管，救援状态清零
         for _ in 0..((crate::altitude::TOF_TIMEOUT_S + 0.1) / DT) as usize {
             let _ = c.step(lost(Some(3500)), DT);
         }
         assert!(c.alt_est.valid, "回到量程内读数必须恢复");
+        assert!(c.alt_hold.enabled, "读数恢复后必须回定高锁高");
+        // 读数再撤：z_est 已回量程内（<4.0 门限）→ 不得再起救援
+        c.alt_est.z = 3.8;
+        for _ in 0..((crate::altitude::TOF_TIMEOUT_S + 0.1) / DT) as usize {
+            let _ = c.step(lost(None), DT);
+        }
+        let out_plain = c.step(lost(None), DT);
         assert!(
-            c.alt_hold.enabled,
-            "读数恢复后必须回定高锁高"
+            (out_plain.motors[0] - crate::config::CFG_HOVER_THROTTLE).abs() < 1e-6,
+            "z_est 回到量程内后失效不得再起救援（纯定油门）: got {:.4}",
+            out_plain.motors[0]
         );
     }
 
-    /// 带大垂直速度飞出量程（阻尼关交接爬升的量程沿失效）**不得**
-    /// 下沉救援——est 失效期间 vz 不可观测，下沉偏置无法适时收回，
-    /// 会把飞机压到地上。该工况回纯定油门（爬升如实记录不判失败）。
+    /// 对数用尽（CFG_LOSTLINK_REACQ_MAX_PULSES）后必须停手：读数一直
+    /// 不恢复时救援不得无限下沉（八审：读数失效后不再恢复不得落地）。
     #[test]
-    fn lostlink_reacq_disabled_with_high_vz() {
+    fn lostlink_reacq_stops_after_max_pulses() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let lost = TickInput {
+            sample: Some(level_sample()),
+            rc: fly_pose(),
+            remote_valid: false,
+            battery_raw: Some(bat_ok()),
+            tof_mm: None,
+            pos: None,
+        };
+        let frames =
+            (crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1) / DT;
+        for _ in 0..(frames as usize) {
+            let _ = c.step(
+                TickInput { tof_mm: Some(2000), ..lost },
+                DT,
+            );
+        }
+        c.alt_est.z = 4.4;
+        c.alt_est.vz = 0.0;
+        // 跑远超 3 对的时长（3 对 = 6s，跑 60s）
+        for _ in 0..(60.0 / DT) as usize {
+            let _ = c.step(lost, DT);
+        }
+        let out = c.step(lost, DT);
+        assert!(
+            (out.motors[0] - crate::config::CFG_HOVER_THROTTLE).abs() < 1e-6,
+            "对数用尽后必须保持纯定油门（不再下沉）: got {:.4}",
+            out.motors[0]
+        );
+        assert_eq!(c.state(), FlightState::LostLinkWait, "全程保持等待");
+    }
+
+    /// 低空读数消失（est 冻结值低于量程门限，如"飞有等无"工况）不得
+    /// 起救援——任何系统性油门偏置都会单向改变其动量。
+    #[test]
+    fn lostlink_reacq_not_started_below_range_gate() {
         let mut c = ControlLoop::new();
         fly(&mut c);
         let lost = |tof: Option<u16>| TickInput {
@@ -1210,20 +1293,15 @@ mod tests {
         for _ in 0..(frames as usize) {
             let _ = c.step(lost(Some(2000)), DT);
         }
-        // 失效沿带 +3m/s 爬升速度（模拟阻尼关交接爬出量程）
-        c.alt_est.z = 4.5;
-        c.alt_est.vz = 3.0;
+        // 直接撤读数（z_est=2m 附近，低于门限）：读数源消失，不是量程沿
         for _ in 0..((crate::altitude::TOF_TIMEOUT_S + 0.1) / DT) as usize {
             let _ = c.step(lost(None), DT);
         }
-        let out = c.step(lost(None), DT);
-        // 对照定油门：不得出现下沉偏置
-        let plain = crate::config::CFG_HOVER_THROTTLE;
+        let out2 = c.step(lost(None), DT);
         assert!(
-            (out.motors[0] - plain).abs() < 1e-6,
-            "带速度失效必须保持纯定油门（got {:.4}, plain {:.4}）",
-            out.motors[0],
-            plain
+            (out2.motors[0] - crate::config::CFG_HOVER_THROTTLE).abs() < 1e-6,
+            "低空失效必须保持纯定油门: got {:.4}",
+            out2.motors[0]
         );
     }
 

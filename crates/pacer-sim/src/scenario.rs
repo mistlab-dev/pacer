@@ -664,6 +664,10 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
     // c-wind 23:55 口径：无读数等待=纯定油门，油门必须是进入等待时
     // 已确定的悬停油门（进入自主阶段沿锁定后不再变）。
     let thr_locked = r.ctrl.hover_thr_est();
+    // 八审（评论 7750999956 第 2 条）：必须检查**实际下发油门**，
+    // 不能只看 hover_thr_est——量程沿救援期间实际油门会偏离
+    // （下沉相 −offset / 刹车相 +offset），场景必须能看出来。
+    let off = pacer_core::config::CFG_LOSTLINK_REACQ_THR_OFFSET;
     r.pos_on = false;
     // 等待 360s（c-wind 五/六审实验时长），逐拍跟踪峰/谷/落地时刻
     let secs = 360.0;
@@ -673,6 +677,9 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
     let mut climbed = false;
     let mut climb_at: Option<u32> = None;
     let mut thr_drifted = false;
+    let mut thr_min = f32::MAX;
+    let mut thr_max = f32::MIN;
+    let mut thr_checked = false;
     let n = (secs / 0.0025) as u32;
     for k in 0..n {
         r.tick(fly_pose(), false, bat_ok());
@@ -692,21 +699,46 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
         if landed_at.is_none() && alt <= 0.02 {
             landed_at = Some(k);
         }
-        // 定油门必须保持不变（无读数工况的验收项；有读数工况等待期
-        // 走定高闭环，hover_thr_est 不被引用，同断言无害）
-        if (r.ctrl.hover_thr_est() - thr_locked).abs() > 1e-6 {
-            thr_drifted = true;
+        // 实际下发油门逐拍检查（混叠前油门分量 out.throttle；motors
+        // 是混叠后单电机值含姿态校正，不是油门本身——八审第 2 条）。
+        // 口径（c-wind 原话）："没有高度读数、并且没有处于允许的短暂
+        // 回捕时，实际油门应保持进入等待时的悬停油门"——
+        //   est 无效且非救援 → 必须 = 悬停估计；
+        //   救援窗口 → 允许 ±offset（下沉/刹车相）；
+        //   est 有效 → 定高闭环自由调节（刹停段油门打到底属正常），
+        //   不在本条检查范围。
+        if !r.ctrl.alt_est.valid {
+            thr_checked = true;
+            let thr = r.last.throttle;
+            if thr < thr_min {
+                thr_min = thr;
+            }
+            if thr > thr_max {
+                thr_max = thr;
+            }
+            let near = |v: f32, ref_: f32| (v - ref_).abs() < 1e-6;
+            let allowed = near(thr, thr_locked)
+                || near(thr, thr_locked - off)
+                || near(thr, thr_locked + off);
+            if !allowed {
+                thr_drifted = true;
+            }
         }
     }
     let end_alt = r.plant.altitude;
     let still_waiting = r.last.state == FlightState::LostLinkWait;
     let end_valid = r.ctrl.alt_est.valid;
     let t = |k: u32| format!("{:.0}s", k as f32 * 0.0025);
+    let thr_range = if thr_checked {
+        format!("[{:.3},{:.3}]", thr_min, thr_max)
+    } else {
+        "全程定高闭环".into()
+    };
     // c-wind 23:55（评论 2）验收口径：
     //  - 所有工况：不落地 + 全程保持 LostLinkWait（不降落不转慢降）
-    //    + 油门保持进入时确定的悬停油门；
+    //    + 实际下发油门只允许悬停估计或救援脉冲对 ±offset；
     //  - 有读数工况：由定高锁住——末态读数必须有效（瞬时超量程可
-    //    下沉重新捕获，不许停在 4m 以上读不回来），且不持续爬升；
+    //    脉冲对下沉重新捕获，不许停在 4m 以上读不回来），且不持续爬升；
     //  - 无读数工况：爬升**如实记录不判失败**（阻尼关信息论不可观，
     //    c-wind 已认可，等高度传感器接入后再保证）。
     let ok = entered_wait
@@ -717,10 +749,10 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
     (
         ok,
         format!(
-            "进等待{:.2}m 峰{:.2} 谷{:.2} 末{:.2}m 末读数有效={} 油门锁定{:.3}漂移={} 落地={} 爬升>2.5m={} 全程等待={}{}",
+            "进等待{:.2}m 峰{:.2} 谷{:.2} 末{:.2}m 末读数有效={} 无读数段实际油门{}锁定{:.3}漂移={} 落地={} 爬升>2.5m={} 全程等待={}{}",
             wait_alt, peak, valley, end_alt,
             end_valid,
-            thr_locked, thr_drifted,
+            thr_range, thr_locked, thr_drifted,
             landed_at.map(|k| format!("是@{}", t(k))).unwrap_or_else(|| "否".into()),
             climb_at.map(|k| format!("是@{}", t(k))).unwrap_or_else(|| "否".into()),
             still_waiting,
