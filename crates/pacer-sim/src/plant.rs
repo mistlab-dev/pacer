@@ -56,6 +56,8 @@ pub struct Plant {
     pub motors: [f32; pacer_core::mixer::MOTOR_CH_MAX],
     /// 外部竖直加速度（m/s²）—— 阵风、被人托一把，靠加速度计能看见
     pub dist_az: f32,
+    /// 临时诊断（跑完删）：置 true 时 IMU 噪声为零
+    pub noise_zero: bool,
     /// 上一拍竖直方向线加速度（m/s²，向上为正），用来给加速度计回灌
     pub az_lin: f32,
     /// 水平位置（m，世界系 NED 平面）与水平速度（m/s）——#17
@@ -224,14 +226,14 @@ pub fn synth_sample(plant: &Plant, t_us: u64, noise: &mut Noise) -> pacer_core::
     accel.x += ah_x_b;
     accel.y += ah_y_b;
     let gyro = pacer_core::Vec3::new(
-        plant.roll_rate + 0.1 * noise.next_f32(),
-        plant.pitch_rate + 0.1 * noise.next_f32(),
-        plant.yaw_rate + 0.1 * noise.next_f32(),
+        plant.roll_rate + if plant.noise_zero { 0.0 } else { 0.1 * noise.next_f32() },
+        plant.pitch_rate + if plant.noise_zero { 0.0 } else { 0.1 * noise.next_f32() },
+        plant.yaw_rate + if plant.noise_zero { 0.0 } else { 0.1 * noise.next_f32() },
     );
     let accel = pacer_core::Vec3::new(
-        accel.x + 0.05 * noise.next_f32(),
-        accel.y + 0.05 * noise.next_f32(),
-        accel.z + 0.05 * noise.next_f32(),
+        accel.x + if plant.noise_zero { 0.0 } else { 0.05 * noise.next_f32() },
+        accel.y + if plant.noise_zero { 0.0 } else { 0.05 * noise.next_f32() },
+        accel.z + if plant.noise_zero { 0.0 } else { 0.05 * noise.next_f32() },
     );
 
     pacer_core::ImuSample {

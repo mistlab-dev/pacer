@@ -174,6 +174,25 @@ pub const CFG_LOSTLINK_WAIT_SEC: f32 = 5.0;
 pub const CFG_NO_TOF_SERVO_KP: f32 = 0.35;
 /// 伺服积分增益（见上）
 pub const CFG_NO_TOF_SERVO_KI: f32 = 0.25;
+/// #43 六审：无高度读数等待期刹停段时长（s）。此段盲 vz 仍有交接
+/// 锚点、积分误差可忽略，用伺服把交接残余速度压到 0；超时后冻结
+/// 油门转定油门开环（长积分不可用——噪声随机游走 σ∝√t）。
+/// （已由 CFG_NO_TOF_BRAKE_MAX_SEC + SETTLED_TICKS 条件判据取代）
+pub const CFG_NO_TOF_BRAKE_SEC: f32 = 2.0;
+/// #43 六审：刹停收尾判据——盲 vz 连续这么多拍 |vz|<0.01 视为停稳
+/// （400Hz 下 40 拍=0.1s）。固定时长刹车会在速度穿越零点附近随机
+/// 冻结（实测关阻尼残速 −0.14m/s 被永久冻结 → 匀速吃掉高度）。
+pub const CFG_NO_TOF_BRAKE_SETTLED_TICKS: u32 = 40;
+/// #43 六审：刹停段最短时长（s）——交接时 vz≈0（已悬停）工况
+/// settled 判据瞬间满足，I 项还没把油门误差修到位就冻结（实测
+/// thr 偏 0.06 → a=+1.2m/s² 爬飞）。最短 3s 让 I 项完成油门微调。
+pub const CFG_NO_TOF_BRAKE_MIN_SEC: f32 = 3.0;
+/// #43 六审：settled 达成后的锁定确认窗（s）——等 I 项把油门误差
+/// 收敛到位再冻结（过早冻结=带着未收敛 I 的中途值爬/坠）。
+pub const CFG_NO_TOF_LOCK_CONFIRM_SEC: f32 = 1.0;
+/// #43 六审：刹停段最长时长（s）兜底——初始残速大或盲估计失效时
+/// 不无限刹（刹停失败也转定油门，至少不制造新的爬升）。
+pub const CFG_NO_TOF_BRAKE_MAX_SEC: f32 = 15.0;
 
 /// #15：返航水平位置控制的倾斜限角。返航是自动飞行，飞手不可见杆量，
 /// 倾角上限比手动自稳更保守（与 CFG_POS_TILT_MAX_DEG 同级取小）。

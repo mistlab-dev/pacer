@@ -20,6 +20,8 @@ pub const TOF_MAX_MM: u16 = 4000;
 pub const TOF_OUTLIER_M: f32 = 1.0;
 /// 连续丢帧多久判失效（s）
 pub const TOF_TIMEOUT_S: f32 = 0.3;
+/// #43 六审：ToF 差分速度窗口（s）——两帧有效 ToF 间隔超过此窗则
+/// 不再更新差分速度（太旧差分噪声大）。
 
 /// 竖直加速度限幅（m/s²）：正常飞行（含起降冲击）不会超过这个量级，
 /// 超过基本是螺旋桨振动的毛刺直通积分，限掉防止 vz 被毛刺打飞。
@@ -287,13 +289,21 @@ pub struct BlindVz {
     a_lpf: f32,
     /// 低通是否已初始化（首帧锚定，防从 0 爬）
     lpf_init: bool,
+    /// 低通系数（临时诊断可配，跑完删回 const；默认 0.04）
+    pub beta: f32,
+    /// 锚定后 raw 直积窗剩余拍数（起飞/交接锚点后动态大、低通滞后
+    /// 会造成 τ·Δa 的积分损失——实测起飞 ramp 损失 0.12m/s 永久
+    /// 污染盲 vz。锚定后 2s 内 β=1 直积（2s 随机游走 σ=0.0035m/s
+    /// 可忽略），窗后恢复默认 β）。
+    fast_ticks: u32,
 }
 
 /// a_vert 低通截止对应的每拍系数（一阶 IIR，400Hz 下 β=0.08 ≈ 5Hz
 /// 截止）：螺旋桨振动远高于此被压掉，机体竖直动态（<2Hz）保留。
 /// β 越小积分随机游走越慢（σ_vz ≈ σ_a·√(dt/β) 有界），但相位滞后
 /// 越大——伺服增益必须与之匹配。
-const BLIND_A_LPF_BETA: f32 = 0.04;
+/// 临时诊断（跑完删）：β 提为字段级可配（默认 0.04 不变），供实验 bin 切换
+pub const BLIND_A_LPF_BETA_DEFAULT: f32 = 0.04;
 /// 盲 vz 限幅（m/s）：积分漂移的最终防线。真实等待期 vz 不会超过
 /// 巡航爬升量级（<3 m/s），估计值超限即认为漂移失控。
 const BLIND_VZ_LIMIT: f32 = 4.0;
@@ -307,23 +317,60 @@ impl BlindVz {
     /// 低通先行：原始 a_vert 每拍 ±0.05 m/s² 噪声直通积分 = 随机游走
     /// 无界；低通后噪声被压掉，随机游走有界。
     pub fn update(&mut self, a_vert: f32, dt: f32) {
-        let a = clampf(a_vert, -A_VERT_LIMIT, A_VERT_LIMIT);
+        // 刹停段（raw 直积）不加限幅：真实刹车减速度可达 2g（>8m/s²），
+        // 限幅会把盲积分少算一截（实测低估 0.06m/s），限幅只在大噪声
+        // 低通模式下防毛刺。
+        let lim = if self.beta >= 1.0 { 4.0 * A_VERT_LIMIT } else { A_VERT_LIMIT };
+        let a = clampf(a_vert, -lim, lim);
         if !self.lpf_init {
             self.a_lpf = a;
             self.lpf_init = true;
         } else {
-            self.a_lpf += (a - self.a_lpf) * BLIND_A_LPF_BETA;
+            let beta = if self.fast_ticks > 0 { 1.0 } else { self.beta };
+            self.a_lpf += (a - self.a_lpf) * beta;
+        }
+        if self.fast_ticks > 0 {
+            self.fast_ticks -= 1;
         }
         self.vz += self.a_lpf * dt;
         self.vz = clampf(self.vz, -BLIND_VZ_LIMIT, BLIND_VZ_LIMIT);
     }
 
     /// 锚定：当前真实 vz 已知（起飞离地瞬间 vz≈0、触地 vz=0）。
-    /// 低通状态同时清零——锚定后 a_lpf 里的旧值不再可信。
+    /// 低通**重新首帧锚定**（lpf_init=false）：下一拍 a_lpf=a 直接
+    /// 赋值无起步滞后。设 a_lpf=0 会让起飞段积分损失 a·τ≈0.06m/s
+    /// 的速度（0.98m/s² × 62ms），交接时残差永久污染盲 vz。
     pub fn anchor(&mut self, vz_now: f32) {
         self.vz = vz_now;
         self.a_lpf = 0.0;
-        self.lpf_init = true;
+        self.lpf_init = false;
+        // 锚定后 2s raw 直积窗（400Hz×2s=800 拍）：锚点常落在动态大
+        // 的时刻（起飞油门跳变/失联交接），低通起步滞后造成 τ·Δa
+        // 积分损失（实测 0.12m/s）；窗内 σ 随机游走 0.0035m/s 可忽略。
+        self.fast_ticks = 800;
+    }
+
+    /// 超前估计（#43 六审刹停段用）：低通对 a 的相位滞后在稳态下
+    /// 等价于 vz 估计滞后 τ·a，τ=1/(β·f_s)。vz_now ≈ vz + a_lpf·τ。
+    /// 稳态时 a_lpf≈a_raw，用它补偿"减速过程中冻结油门"留下的残速
+    /// （实测关阻尼旋翼无阻尼时残速 −0.143m/s 会把高度匀速吃掉）。
+    pub fn vz_lead(&self) -> f32 {
+        let fs = 400.0; // 控制节拍（与 A_LPF 系数口径一致）
+        let tau = 1.0 / (self.beta.max(0.001) * fs);
+        clampf(
+            self.vz + self.a_lpf * tau,
+            -BLIND_VZ_LIMIT,
+            BLIND_VZ_LIMIT,
+        )
+    }
+
+    /// 视野打开/关闭 a 低通（#43 六审刹停段用）：刹停是剧烈减速过程，
+    /// 低通（β=0.04，τ≈62ms）在减速段有积分滞后——实测冻结时刻真实
+    /// vz=−0.14m/s 而盲估计 −0.008（0.13 偏差，关阻尼下被永久冻结→
+    /// 匀速吃掉高度）。刹停段 1.5s 内关低通直积：随机游走
+    /// σ_v=σ_a·√(dt·T)≈0.003m/s 可忽略，滞后归零。
+    pub fn set_raw_integrate(&mut self, on: bool) {
+        self.beta = if on { 1.0 } else { BLIND_A_LPF_BETA_DEFAULT };
     }
 
     /// 重置（落地/上电）：速度归零、低通状态清除，下拍重新锚定。
@@ -334,7 +381,7 @@ impl BlindVz {
 
 impl Default for BlindVz {
     fn default() -> Self {
-        BlindVz { vz: 0.0, a_lpf: 0.0, lpf_init: false }
+        BlindVz { vz: 0.0, a_lpf: 0.0, lpf_init: false, beta: BLIND_A_LPF_BETA_DEFAULT, fast_ticks: 0 }
     }
 }
 
