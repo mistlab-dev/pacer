@@ -336,6 +336,14 @@ impl BlindVz {
         self.vz = clampf(self.vz, -BLIND_VZ_LIMIT, BLIND_VZ_LIMIT);
     }
 
+    /// 软锚定（每拍维护用）：只覆盖 vz，**不动低通状态**（a_lpf/
+    /// lpf_init/fast_ticks 保留）——硬锚每拍重置 fast 窗会让 β=1 直积
+    /// 永续重启、噪声直灌积分；软锚下盲 vz 跟随观测，积分状态保持
+    /// 连续，交接（ToF 失效）后从连续的积分状态自然接管。
+    pub fn anchor_soft(&mut self, vz_now: f32) {
+        self.vz = clampf(vz_now, -BLIND_VZ_LIMIT, BLIND_VZ_LIMIT);
+    }
+
     /// 锚定：当前真实 vz 已知（起飞离地瞬间 vz≈0、触地 vz=0）。
     /// 低通**重新首帧锚定**（lpf_init=false）：下一拍 a_lpf=a 直接
     /// 赋值无起步滞后。设 a_lpf=0 会让起飞段积分损失 a·τ≈0.06m/s

@@ -250,19 +250,30 @@ impl<M: Mixer> ControlLoop<M> {
             None => 0.0,
         };
         self.alt_est.update(input.tof_mm, a_vert, dt);
-        /* #43 四审：盲 vz 每拍维护。ToF 有效时以融合估计锚定/修正
-         * （ToF 的 vz 是有观测的，直接锚定消除积分漂移）；ToF 失效
-         * 后纯积分（这正是盲估计的用途——真机无 ToF 全程纯积分）。 */
-        if self.alt_est.valid {
-            // 锚定 + 低通状态清零，无漂移；刹停计时复位（下次失联
-            // 重新走刹停→定油门流程）
-            self.blind_vz.anchor(self.alt_est.vz);
-            self.no_tof_brake_t = 0.0;
-        } else if self.flight.state == FlightState::Flying
+        /* 盲 vz 维护（#43 六审整改版）：ToF 有效期**软锚定** est.vz
+         * ——只覆盖 vz 不动低通状态。误差预算（wait_case 工况实测）：
+         *   · est.vz 软锚：交接沿 −0.07（est 修正环稳态滞后，K_VZ 修正
+         *     项在匀加速段收敛慢）→ 伺服刹停收敛过程中 I 项部分吸收，
+         *     阻尼关 3/8@285s（六审宽限线内）
+         *   · 纯积分 β=0.04：交接沿 +0.30（低通相位滞后 a·τ≈0.15 +
+         *     fast 窗边界 + BLIND_VZ_LIMIT 饱和段误差）→ 伺服压过头
+         *     −0.3 恒速掉高，0/8@8s 落地，更差
+         *   · 纯积分 β=0.2：滞后小但伺服增益失配 → 欠阻尼发散 110m
+         *     爬飞（β 与伺服 KP/KI 匹配不可分调，五审 β 扫描已证）
+         * 取软锚 est.vz。ToF 失效后纯积分（无ToF 工况全程此路径，
+         * 交接沿 +0.015 误差下 8/8 存活）。 */
+        if self.flight.state == FlightState::Flying
             || self.flight.state == FlightState::LostLinkWait
             || self.flight.state == FlightState::Rth
         {
-            self.blind_vz.update(a_vert, dt);
+            if self.alt_est.valid {
+                self.blind_vz.update(a_vert, dt);
+                self.blind_vz.anchor_soft(self.alt_est.vz);
+                // 刹停计时复位（下次失联重新走刹停→定油门流程）
+                self.no_tof_brake_t = 0.0;
+            } else {
+                self.blind_vz.update(a_vert, dt);
+            }
         } else {
             // 地面/降落触地后 vz 已知为 0（或非飞行状态），锚定
             self.blind_vz.anchor(0.0);
@@ -605,17 +616,9 @@ impl<M: Mixer> ControlLoop<M> {
         // 0.6），从杆量起步正是验收实测持续爬升的来源。
         if !self.rth_hover_engaged {
             self.rth_hover_engaged = true;
-            // 交接锚点：仅当高度估计仍有效（ToF 最后 0.3s 内）才用
-            // alt_est.vz 锚定盲 vz——且只在大偏差时锚：滤波 vz 带
-            // K_VZ 滞后（实测偏 −0.07~−0.22），小偏差时锚它反而把
-            // 更准的盲 vz（fast 窗 raw 直积 σ≈0.003）替换成滞后期
-            // 望值，残差 −0.1 被伺服放大成爬升（有ToF 阻尼关 2/8
-            // 实证）。0.3 阈值=滤波滞后的 2~3 倍，真漂移远超此值。
-            if self.alt_est.valid
-                && (self.alt_est.vz - self.blind_vz.vz).abs() > 0.3
-            {
-                self.blind_vz.anchor(self.alt_est.vz);
-            }
+            // 交接锚点：不再用 alt_est.vz 锚定——ToF 有效期间盲 vz 已
+            // 由慢速限幅校正跟踪（见 tick 内维护逻辑），此处锚定反而
+            // 把带 K_VZ 滞后的滤波期望值写进积分历史（残爬根因）。
             // thr_ema 只在定高闭环里收敛（EMA τ=2s）：定高工作 <1s 的
             // 残值是巡航瞬态（实测锁高 0.3s → 残 0.507 → 阻尼关爬 8m），
             // 不可信则用标称悬停油门。
