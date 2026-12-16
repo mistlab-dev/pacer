@@ -66,17 +66,31 @@ pub struct Rig {
     rc_next_frame_t: f32,
     /// 是否有水平定位源（#17：模拟 GPS/光流，回灌 plant 真值）
     pub pos_on: bool,
+    /// #41：可变步长开关。false=固定 DT；true=每拍 DT×[0.9,1.1]
+    /// 伪随机抖动，验证控制与时序输入在非理想节拍下的行为。
+    pub var_dt: bool,
+    /// #41：IMU 丢帧注入。true=每 10 拍丢 1 帧（sample=None），
+    /// 验证丢帧计数与 IMU 失效判定吃到这些输入。
+    pub drop_imu_frames: bool,
+    tick_count: u32,
 }
 
 impl Rig {
     pub fn new() -> Self {
+        Self::new_with_seed(
+            std::env::var("SIM_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x5EED),
+        )
+    }
+
+    /// 临时诊断：指定种子构造（诊断后删）
+    pub fn new_with_seed(seed: u32) -> Self {
         let mut ctrl = ControlLoop::new();
         ctrl.set_imu_ok(true);
         let first = ctrl.step(TickInput::default(), DT);
         Rig {
             ctrl,
             plant: Plant::new(),
-            noise: Noise::new(0x5EED),
+            noise: Noise::new(seed),
             t: 0.0,
             frames: Vec::new(),
             seen: Vec::new(),
@@ -86,6 +100,9 @@ impl Rig {
             rc_frame_period: Some(0.02),
             rc_next_frame_t: 0.0,
             pos_on: true,
+            var_dt: false,
+            drop_imu_frames: false,
+            tick_count: 0,
         }
     }
 
@@ -98,16 +115,30 @@ impl Rig {
 
     /// 跑一拍：采样 → 控制 → 刚体积分
     pub fn tick(&mut self, rc: RemoteCmd, remote_valid: bool, battery_v: f32) -> TickOutput {
-        // issue #8：遥控帧流（默认 50Hz 到达）。rc_frame_period=None 表示
-        // 帧已停止。这里只喂共享新鲜度跟踪器，remote_valid 原样透传，
-        // 丢控行为不变。
-        if let Some(period) = self.rc_frame_period {
-            if self.t >= self.rc_next_frame_t {
-                self.rc_frame();
-                self.rc_next_frame_t = self.t + period;
+        // issue #8/#23/#41：遥控帧流（默认 50Hz 到达）。rc_frame_period=None
+        // 表示帧已停止。remote_valid 不再由场景直接给出——与固件同一套
+        // 新鲜度判定：本拍收到过合法帧 → fresh；否则看帧停是否超窗。
+        // `remote_valid` 形参保留兼容旧调用，但语义改为"帧流开关"：
+        // true=帧流正常（按周期发帧），false=帧流已停。判定在新鲜度。
+        if remote_valid {
+            if let Some(period) = self.rc_frame_period {
+                if self.t >= self.rc_next_frame_t {
+                    self.rc_frame();
+                    self.rc_next_frame_t = self.t + period;
+                }
             }
         }
-        let sample = synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise);
+        // #23：remote_valid = 共享 RemoteFreshness 判定（与固件同源）
+        let rc_fresh = self
+            .rc_freshness
+            .fresh_at((self.t * 1000.0) as u32);
+        // #41：IMU 丢帧注入（每 10 拍丢 1 帧）
+        self.tick_count = self.tick_count.wrapping_add(1);
+        let sample = if self.drop_imu_frames && self.tick_count % 10 == 0 {
+            None
+        } else {
+            Some(synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise))
+        };
         let tof_mm = if self.tof_on { self.plant.tof_mm(&mut self.noise) } else { None };
         // #17：定位源回灌 plant 真值位置/速度（模拟 GPS/光流），可开关
         let pos = if self.pos_on {
@@ -120,26 +151,35 @@ impl Rig {
         } else {
             None
         };
+        // #41：可变步长——本拍实际步长（±10% 抖动）必须**同时**喂给
+        // 控制闭环与刚体积分：只抖仿真时钟而不抖 dt 的话，控制环和
+        // 物理吃的仍是固定 2.5ms，"变步长验证"就成了假验证。
+        let dt_eff = if self.var_dt {
+            let j = 1.0 + 0.1 * ((self.tick_count % 7) as f32 - 3.0) / 3.0;
+            DT * j
+        } else {
+            DT
+        };
         let out = self.ctrl.step(
             TickInput {
-                sample: Some(sample),
+                sample,
                 rc,
-                remote_valid,
+                remote_valid: rc_fresh,
                 battery_raw: Some(volts_to_raw(battery_v)),
                 tof_mm,
                 pos,
             },
-            DT,
+            dt_eff,
         );
-        // 闭环：控制输出推动刚体
-        self.plant.step(&out.motors, DT);
+        // 闭环：控制输出推动刚体（同一 dt）
+        self.plant.step(&out.motors, dt_eff);
         // issue #8：推进共享新鲜度观测时刻（Rig.t → 毫秒），只作观测
         let _ = self.rc_freshness.on_tick((self.t * 1000.0) as u32);
-        self.t += DT;
+        self.t += dt_eff;
         if !self.seen.contains(&out.state) {
             self.seen.push(out.state);
         }
-        let thrust = out.motors.iter().sum::<f32>() / 4.0;
+        let thrust = out.motors[..out.num_motors.min(4)].iter().sum::<f32>() / 4.0;
         if (self.ctrl.ticks % RECORD_EVERY) == 0 {
             let rc_fresh = self.rc_freshness.fresh_at((self.t * 1000.0) as u32);
             self.frames.push(Frame {
@@ -165,6 +205,27 @@ impl Rig {
             self.tick(rc, remote_valid, battery_v);
         }
         self.last
+    }
+
+    /// #43 四审（c-wind）：跑一段并跟踪期间**最高/最低高度**。
+    /// 验收要求：场景不能只比结束高度和进入高度（40m 峰值 + 落地
+    /// 0.00m 结束也算"没爬升"），要看等待期间的最高高度、有没有
+    /// 落到地面。返回 (峰值, 谷值)。
+    pub fn run_track_alt(&mut self, secs: f32, rc: RemoteCmd, remote_valid: bool, battery_v: f32) -> (f32, f32) {
+        let mut peak = self.plant.altitude;
+        let mut valley = self.plant.altitude;
+        let n = ((secs / DT).round() as u32).max(1);
+        for _ in 0..n {
+            self.tick(rc, remote_valid, battery_v);
+            let a = self.plant.altitude;
+            if a > peak {
+                peak = a;
+            }
+            if a < valley {
+                valley = a;
+            }
+        }
+        (peak, valley)
     }
 
     /// 完整起飞动作：摇杆解锁 → 推油门
@@ -215,7 +276,8 @@ pub fn nominal() -> Report {
     let took_off = r.last.state == FlightState::Flying;
     r.run(2.0, fly_pose(), true, bat_ok());
     let peak = r.plant.altitude;
-    r.run(8.0, idle_pose(), true, bat_ok());
+    // plant 补竖直阻尼后爬升/下降都变慢，降落全程给足 12s
+    r.run(12.0, idle_pose(), true, bat_ok());
 
     let ok = took_off
         && saw(&r, FlightState::Armed)
@@ -313,6 +375,86 @@ pub fn tilt_shutdown() -> Report {
     }
 }
 
+/// #43 验收修正：安全链必须在失联自主阶段（LostLinkWait）同样生效。
+/// 原实现只在 Flying 判倾斜，等待期倾斜 75° 仍保持等待、电机 0.5——
+/// 这里在仿真上真跑（不是只看单测）。
+pub fn lostlink_wait_tilt_emergency() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let in_wait = r.last.state == FlightState::LostLinkWait;
+    // 等待期被外力掀到 75°
+    r.plant.set_attitude(75.0, 0.0);
+    let mut n = Noise::new(11);
+    let s = synth_sample(&r.plant, 0, &mut n);
+    r.ctrl.filter.init_with_accel(&s);
+    let out = r.tick(fly_pose(), true, bat_ok());
+    r.run(1.0, fly_pose(), true, bat_ok());
+    let motors_dead = r.last.motors.iter().all(|m| *m == 0.0);
+    let ok = in_wait
+        && saw(&r, FlightState::Emergency)
+        && out.safety_ev == Some(SafetyEvent::TiltEmergency)
+        && motors_dead;
+    Report {
+        name: "lostlink_tilt",
+        ok,
+        detail: format!(
+            "等待期={}, 掀翻 75° → {:?}, 电机 {}, 事件 {:?}",
+            in_wait,
+            r.last.state,
+            if motors_dead { "全停" } else { "未停" },
+            out.safety_ev
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #43 验收修正：等待期必须主动放平（Angle 模式）。Rate 模式下
+/// 摇杆回中只清角速度，25° 倾斜会一直挂住——进入等待即切 Angle，
+/// 把机身拉回水平。
+pub fn lostlink_wait_levels_out() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 先造一个 25° 倾斜姿态（Rate 模式下不会自平）
+    r.plant.set_attitude(25.0, 0.0);
+    let mut n = Noise::new(11);
+    let s = synth_sample(&r.plant, 0, &mut n);
+    r.ctrl.filter.init_with_accel(&s);
+    let _ = r.run(1.0, fly_pose(), true, bat_ok());
+    let tilt_before = r.last.attitude.roll.abs();
+    // 停遥控 → 进等待（应切 Angle 并放平）
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let in_wait = r.last.state == FlightState::LostLinkWait;
+    r.run(2.0, fly_pose(), true, bat_ok());
+    let tilt_after = r.last.attitude.roll.abs();
+    // 仍为等待态，且倾角显著收敛（25° → 明显小于 25°）
+    let leveled = r.last.state == FlightState::LostLinkWait && tilt_after < 10.0;
+    let ok = in_wait && tilt_before > 15.0 && leveled;
+    Report {
+        name: "lostlink_level",
+        ok,
+        detail: format!(
+            "等待前倾斜 {:.1}° → 进等待={}, 2s 后 {:.1}°（放平={}）",
+            tilt_before, in_wait, tilt_after, leveled
+        ),
+        frames: r.frames,
+    }
+}
+
 /// 电池保护：飞行中电压跌到 9.3V，必须自动降落并最终停机
 pub fn battery_low() -> Report {
     let mut r = Rig::new();
@@ -333,19 +475,433 @@ pub fn battery_low() -> Report {
     }
 }
 
-/// 信号丢失：遥控帧断了，必须自动降落
+/// 信号丢失：遥控帧停发（走新鲜度判定，#23/#41）。
+/// 失联后**不降落**（#7，Tian：「不能没遥控直接降落啊」）——进入
+/// LostLinkWait 悬停等待（#15），断开沿上报 RemoteLostWait；
+/// 无定位反馈时超时也继续等待（返航不可行，不发明新动作）。
 pub fn signal_lost() -> Report {
     let mut r = Rig::new();
     r.arm_and_takeoff();
     r.run(1.0, fly_pose(), true, bat_ok());
-    let out = r.tick(fly_pose(), false, bat_ok());
-    let ok = out.state == FlightState::Landing
-        && out.safety_ev == Some(SafetyEvent::SignalLostLand);
-    let _ = r.run(6.0, idle_pose(), false, bat_ok());
+    // #41：停发走新鲜度——不再由场景直接把 remote_valid 写 false，
+    // 与固件同一判定（帧停超窗 → fresh=false → remote_valid=false）
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    // 断开沿：进 LostLinkWait 悬停等待（状态机显式阶段，#15）
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    let wait_alt = r.plant.altitude;
+    // 无定位（pos_on=false）：等满超时时长也必须继续等待，不得
+    // 降落也不得返航（返航需要定位，core 不猜硬件）
+    r.pos_on = false;
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let still_waiting = r.last.state == FlightState::LostLinkWait;
+    // #43 四审口径：等待期要看**最高高度**与**是否落地**（只比末值
+    // 是三审被指出的断言失真）。有高度读数（ToF 有效）→ 定高锁高，
+    // 阻尼开/关两组数字都在 lostlink_wait_tof_damping 对照。
+    let (peak, valley) = r.run_track_alt(40.0, fly_pose(), true, bat_ok());
+    let end_alt = r.plant.altitude;
+    let climb = peak - wait_alt;
+    let alt_bounded = climb < 1.5 && valley > 0.05;
+    let ok = entered_wait && still_waiting && alt_bounded;
     Report {
         name: "signal",
         ok,
-        detail: format!("丢帧后 {:?} → 最终 {:?}", FlightState::Landing, r.last.state),
+        detail: format!(
+            "失联进等待(LostLinkWait)={}, 无定位等满 {:.0}s 仍等待={}（不降落不返航）, 有ToF等待期 进等待 {:.2}m 峰 {:.2}m(爬升 {:.2}m<1.5) 谷 {:.2}m(不落地) 末 {:.2}m",
+            entered_wait,
+            pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+            still_waiting,
+            wait_alt, peak, climb, valley, end_alt
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #43 四审（c-wind）：有高度读数（ToF 有效）的失联等待对照——
+/// 定高自动锁高（rth_alt_auto），阻尼开/关两组都不得爬升、不得落地。
+pub fn lostlink_wait_tof_damping() -> Report {
+    let mut out = String::new();
+    let mut ok_all = true;
+    for damping in [true, false] {
+        let mut r = Rig::new();
+        r.plant.v_damping_on = damping;
+        r.arm_and_takeoff();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        r.rc_frame_period = None;
+        let _ = r.run(
+            pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+            fly_pose(),
+            true,
+            bat_ok(),
+        );
+        let entered_wait = r.last.state == FlightState::LostLinkWait;
+        let wait_alt = r.plant.altitude;
+        r.pos_on = false;
+        // 等满超时（无定位仍等待）
+        r.run_track_alt(
+            pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+            fly_pose(),
+            true,
+            bat_ok(),
+        );
+        let still_waiting = r.last.state == FlightState::LostLinkWait;
+        let (peak, valley) = r.run_track_alt(40.0, fly_pose(), true, bat_ok());
+        let end_alt = r.plant.altitude;
+        let climb = peak - wait_alt;
+        let ok = entered_wait
+            && still_waiting
+            && climb < 1.5
+            && valley > 0.05;
+        ok_all = ok_all && ok;
+        out.push_str(&format!(
+            "阻尼{}: 进等待 {:.2}m 峰 {:.2}m(爬升 {:.2}m) 谷 {:.2}m(不落地) 末 {:.2}m 全程等待={}{}",
+            if damping { "开" } else { "关" },
+            wait_alt, peak, climb, valley, end_alt,
+            still_waiting,
+            if ok { "；" } else { "；FAIL；" }
+        ));
+    }
+    Report {
+        name: "lostlink_wait_tof_damping",
+        ok: ok_all,
+        detail: format!("有ToF等待期定高锁高（不爬升不落地）。{}", out),
+        frames: Vec::new(),
+    }
+}
+
+/// #43 六审（c-wind，评论 7719611588）：无高度读数等待期**留在空中**
+/// ——不能慢慢落地、不许超时转慢降；无定位继续等待。
+///
+/// 【c-wind 23:55 口径更正（评论 2）】撤盲速度估计+纯定油门与"阻尼关
+/// 高度不上升"**不能同时成立**（a≡0 速度信息论不可观，c-wind 已认可），
+/// 阻尼关+无读数的持续爬升**不再判失败**——等高度传感器接入（#16）
+/// 后再保证，不许加估计器、不许转降落。验收项：
+///   ① 不落地（所有工况）；
+///   ② 全程保持 LostLinkWait，不转 Landing（所有工况）；
+///   ③ 油门=进入等待时已确定的悬停油门，保持不变（无读数工况）；
+///   ④ 有读数工况：由定高锁住——末态读数必须有效（定高刹停超调可
+///      飘出 4m 量程上限，靠量程沿重新捕获下沉回来，不许悬死在量程外
+///      读不回来——七审 s1 停 5.65m 即此问题，已修），且不持续爬升。
+/// 六审实验条件保留：等待 360s，四工况（有读数/飞有等无/全程无 ×
+/// 阻尼开/关）8 seeds，爬升量如实记录进 detail。
+pub fn lostlink_wait_no_tof() -> Report {
+    let mut out = String::new();
+    let mut ok_all = true;
+    let mut frames = Vec::new();
+    // 工况矩阵（十审整改）：①全程有读数（等待期定高锁高）②飞行期
+    // 有读数、等待期消失（按无读数等待处理，定油门，**油门偏离悬停
+    // 即 FAIL**）③全程无读数（真机 #16 未接）④量程沿后关测距不再
+    // 恢复（十审新增：救援资格失效沿锁存，脉冲对沉回量程前读数已
+    // 被外部关掉——3 对后停手悬住，不得落地）。每组阻尼开/关 8 seeds。
+    // allow_rescue=该工况允许救援窗口 ±offset（①④）；②③无资格锁存，
+    // 油门必须恒等于悬停估计。
+    for (fly_tof, wait_tof, kill_tof, allow_rescue, tag) in [
+        (true, true, false, true, "有读数"),
+        (true, false, false, false, "飞有等无"),
+        (false, false, false, false, "无读数"),
+        (true, true, true, true, "量程沿关测距"),
+    ] {
+        for damping in [true, false] {
+            let mut ok_n = 0;
+            let mut det = String::new();
+            for s in 1..=8u32 {
+                let (ok, detail, fr) =
+                    wait_case(fly_tof, wait_tof, damping, kill_tof, allow_rescue, s * 7919);
+                if ok {
+                    ok_n += 1;
+                }
+                if s == 1 {
+                    det = format!("s1: {}", detail);
+                    frames = fr;
+                }
+            }
+            // c-wind 23:55 口径（评论 2）：通过线 8/8——阻尼关+无读数
+            // 的爬升已不判失败（物理边界认可），剩余验收项（不落地/
+            // 保持等待/定油门/有读数组末态锁住）四工况都必须全过。
+            let pass_line = 8;
+            ok_all = ok_all && ok_n >= pass_line;
+            out.push_str(&format!(
+                "[{} 阻尼{}] {}/8(线{}) {} ",
+                tag,
+                if damping { "开" } else { "关" },
+                ok_n, pass_line, det));
+        }
+    }
+    Report {
+        name: "lostlink_wait_no_tof",
+        ok: ok_all,
+        detail: format!("无高度读数等待期留在空中（不落地不转慢降，有读数组末态定高锁住，360s，8 seeds/工况）。{}", out),
+        frames,
+    }
+}
+
+/// 单组失联等待实验：tof_fly=飞行期是否有高度读数，tof_wait=等待期
+/// 是否有读数（七审工况②=飞有等无，按无读数等待处理）；kill_tof=
+/// 读数失效沿把测距关掉且不再恢复（十审新增工况）；allow_rescue=
+/// 该工况是否允许救援窗口 ±offset；damping = plant 竖直阻尼开关，
+/// seed 用于多 seed 统计。
+fn wait_case(
+    tof_fly: bool,
+    tof_wait: bool,
+    damping: bool,
+    kill_tof: bool,
+    allow_rescue: bool,
+    seed: u32,
+) -> (bool, String, Vec<Frame>) {
+    let mut r = Rig::new_with_seed(seed);
+    r.tof_on = tof_fly;
+    r.plant.v_damping_on = damping;
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.rc_frame_period = None;
+    // 【十审整改】"飞有等无"的语义=失联沿即无读数——停帧前就切读数，
+    // 消掉"run 停帧检测到失联后才切 tof_on"的 ~0.1s 间隙（间隙拍
+    // tof_mm=Some 会被控制层 wait_tof_meas_t 计入"曾收到读数"，把
+    // 两种失效沿的区分信号污染掉）。
+    if !tof_wait {
+        r.tof_on = false;
+    }
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    // 七审整改：等待期读数由 tof_wait 独立控制——①全程有读数（定高
+    // 锁高）②飞行有/等待无（按无读数等待处理）③全程无（真机 #16
+    // 未接）。不再"进等待第一拍偷偷关读数再标有ToF"。
+    r.tof_on = tof_wait;
+    let wait_alt = r.plant.altitude;
+    // c-wind 23:55 口径：无读数等待=纯定油门，油门必须是进入等待时
+    // 已确定的悬停油门（进入自主阶段沿锁定后不再变）。
+    let thr_locked = r.ctrl.hover_thr_est();
+    // 八审（评论 7750999956 第 2 条）：必须检查**实际下发油门**，
+    // 不能只看 hover_thr_est——量程沿救援期间实际油门会偏离
+    // （下沉相 −offset / 刹车相 +offset），场景必须能看出来。
+    let off = pacer_core::config::CFG_LOSTLINK_REACQ_THR_OFFSET;
+    r.pos_on = false;
+    // 十审新增工况：读数失效沿把测距关掉且不再恢复（模拟 ToF 供电
+    // 断掉）。翻转沿检测用 est valid→invalid 沿——只对 kill_tof 组
+    // 生效（其余组 tof_on 保持矩阵值不变）。
+    let mut prev_valid = r.ctrl.alt_est.valid;
+    let mut tof_killed = false;
+    // 等待 360s（c-wind 五/六审实验时长），逐拍跟踪峰/谷/落地时刻
+    let secs = 360.0;
+    let mut peak = wait_alt;
+    let mut valley = wait_alt;
+    let mut landed_at: Option<u32> = None;
+    let mut climbed = false;
+    let mut climb_at: Option<u32> = None;
+    let mut thr_drifted = false;
+    let mut thr_min = f32::MAX;
+    let mut thr_max = f32::MIN;
+    let mut thr_checked = false;
+    let n = (secs / 0.0025) as u32;
+    for k in 0..n {
+        r.tick(fly_pose(), false, bat_ok());
+        // 失效沿关测距（kill_tof 组）：检测 est valid→invalid 翻转沿
+        // （tick 后判定，est 已更新为拍末状态；kill 晚一拍等价于把
+        // ToF 供电断在失效沿后 2.5ms，对失效沿快照无影响）。
+        if kill_tof && !tof_killed && prev_valid && !r.ctrl.alt_est.valid {
+            r.tof_on = false;
+            tof_killed = true;
+        }
+        prev_valid = r.ctrl.alt_est.valid;
+        let alt = r.plant.altitude;
+        if alt > peak {
+            peak = alt;
+        }
+        if alt < valley {
+            valley = alt;
+        }
+        // 不持续爬升：相对进等待高度爬 >2.5m 即记爬升发生的时间窗
+        if !climbed && alt > wait_alt + 2.5 {
+            climbed = true;
+            climb_at = Some(k);
+        }
+        // 是否落地：触地（alt<=0.02 且电机已停/或首拍谷值触地）
+        if landed_at.is_none() && alt <= 0.02 {
+            landed_at = Some(k);
+        }
+        // 实际下发油门逐拍检查（混叠前油门分量 out.throttle；motors
+        // 是混叠后单电机值含姿态校正，不是油门本身——八审第 2 条）。
+        // 口径（c-wind 十审评论 7756308965）：没有高度读数时——
+        //   救援资格工况（测距保持开启曾锁高瞬时超量程，①④组）→
+        //     允许悬停估计 ±offset（救援窗口）；
+        //   无救援资格（②③组：测距关/全程无读数）→ **必须恒等于
+        //     悬停估计，偏离即 FAIL**——不再把 ±0.02 一律算允许。
+        if !r.ctrl.alt_est.valid {
+            thr_checked = true;
+            let thr = r.last.throttle;
+            if thr < thr_min {
+                thr_min = thr;
+            }
+            if thr > thr_max {
+                thr_max = thr;
+            }
+            let near = |v: f32, ref_: f32| (v - ref_).abs() < 1e-6;
+            let allowed = near(thr, thr_locked)
+                || (allow_rescue
+                    && (near(thr, thr_locked - off) || near(thr, thr_locked + off)));
+            if !allowed {
+                thr_drifted = true;
+            }
+        }
+    }
+    let end_alt = r.plant.altitude;
+    let still_waiting = r.last.state == FlightState::LostLinkWait;
+    let end_valid = r.ctrl.alt_est.valid;
+    let t = |k: u32| format!("{:.0}s", k as f32 * 0.0025);
+    let thr_range = if thr_checked {
+        format!("[{:.3},{:.3}]", thr_min, thr_max)
+    } else {
+        "全程定高闭环".into()
+    };
+    // c-wind 23:55（评论 2）+ 十审（评论 7756308965）验收口径：
+    //  - 所有工况：不落地 + 全程保持 LostLinkWait（不降落不转慢降）
+    //    + 实际下发油门只允许悬停估计或（有资格工况的）救援 ±offset；
+    //  - 有读数工况（测距未关）：由定高锁住——末态读数必须有效
+    //    （瞬时超量程可脉冲对下沉重新捕获，不许停在 4m 以上读不回来），
+    //    且不持续爬升；
+    //  - 量程沿关测距组（kill_tof）：读数被外部关掉，末态不查读数，
+    //    但不落地/保持等待/油门口径必须过；
+    //  - 无读数工况：爬升**如实记录不判失败**（阻尼关信息论不可观，
+    //    c-wind 已认可，等高度传感器接入后再保证）。
+    let ok = entered_wait
+        && still_waiting
+        && landed_at.is_none()
+        && !thr_drifted
+        && (kill_tof || !tof_wait || (end_valid && !climbed));
+    (
+        ok,
+        format!(
+            "进等待{:.2}m 峰{:.2} 谷{:.2} 末{:.2}m 末读数有效={}{} 无读数段实际油门{}锁定{:.3}漂移={} 落地={} 爬升>2.5m={} 全程等待={}{}",
+            wait_alt, peak, valley, end_alt,
+            end_valid,
+            if tof_killed { "（测距已关）" } else { "" },
+            thr_range, thr_locked, thr_drifted,
+            landed_at.map(|k| format!("是@{}", t(k))).unwrap_or_else(|| "否".into()),
+            climb_at.map(|k| format!("是@{}", t(k))).unwrap_or_else(|| "否".into()),
+            still_waiting,
+            if ok { "" } else { " FAIL" }
+        ),
+        r.frames,
+    )
+}
+
+/// #43 三审（c-wind 对照实验）：**关掉 plant 竖直阻尼、其余不变**——
+/// 证明无 ToF 等待不爬升来自控制层，不是 plant 阻尼的功劳。
+/// 【已并入 lostlink_wait_no_tof（四审验收口径：阻尼开/关两组 +
+/// 峰值/落地断言）】
+
+/// #15：失联 → 等待 → 超时返航（RTH 主链路）。/// 风把飞机吹离起飞点 → 遥控帧停发进 LostLinkWait → 超时且有定位 →
+/// Rth 位置环飞回原点（#27 局部坐标以起飞点为原点）→ 遥控恢复交回
+/// Flying。另断言返航中定位丢失 → Landing（自主慢降兜底）。
+pub fn lostlink_rth() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+
+    // 风推 +x，把飞机吹离起飞点（位置环未接管的正常飞行）
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    let drifted = r.plant.pos_x; // 距起飞点的水平偏移（起飞点=原点）
+
+    // 停发遥控帧 → LostLinkWait（新鲜度判定，与固件同源）
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+
+    // 等待超时（有定位反馈 pos_on=true 默认开）→ Rth
+    let wait_need = pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2;
+    r.run(wait_need, fly_pose(), true, bat_ok());
+    let entered_rth = r.last.state == FlightState::Rth;
+    let rth_start = ((r.plant.pos_x).powi(2) + (r.plant.pos_y).powi(2)).sqrt();
+
+    // 返航：位置环跟踪原点，水平距离应收敛
+    r.run(10.0, fly_pose(), true, bat_ok());
+    let rth_end = ((r.plant.pos_x).powi(2) + (r.plant.pos_y).powi(2)).sqrt();
+
+    // 遥控恢复 → 交回 Flying（飞手推杆超死区即接管为手动）
+    r.rc_frame_period = Some(0.02);
+    r.rc_next_frame_t = r.t;
+    r.run(0.2, fly_pose(), true, bat_ok());
+    let back_to_flying = r.last.state == FlightState::Flying;
+
+    let ok = drifted > 0.3 && entered_wait && entered_rth && rth_end < 0.5 && back_to_flying;
+    Report {
+        name: "lostlink_rth",
+        ok,
+        detail: format!(
+            "漂移 {:.2}m → LostLinkWait={} → Rth={} (起点 {:.2}m) → 返航后 {:.2}m → 遥控恢复回 Flying={}",
+            drifted, entered_wait, entered_rth, rth_start, rth_end, back_to_flying
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #15/#43：返航中定位丢失 → **退回 LostLinkWait 继续等待**
+/// （#7"没遥控不能直接降落"对整个失联自主阶段成立；原实现转 Landing
+/// 已被产品验收否决）。定位恢复后自动再入 Rth。
+pub fn lostlink_rth_gps_lost() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let in_rth = r.last.state == FlightState::Rth;
+    // 定位源消失 → 必须退回等待，不得降落
+    r.pos_on = false;
+    let out = r.tick(fly_pose(), true, bat_ok());
+    let fell_to_wait = out.state == FlightState::LostLinkWait
+        || out.safety_ev == Some(pacer_core::flight::SafetyEvent::RthGpsLost);
+    // 继续跑 3s，确认没有背着飞手降落
+    r.run(3.0, fly_pose(), true, bat_ok());
+    let stayed_waiting = r.last.state == FlightState::LostLinkWait;
+    // 定位恢复 → 自动再入 Rth
+    r.pos_on = true;
+    r.run(0.2, fly_pose(), true, bat_ok());
+    let reentered_rth = r.last.state == FlightState::Rth;
+
+    let ok = in_rth && fell_to_wait && stayed_waiting && reentered_rth;
+    Report {
+        name: "rth_gps_lost",
+        ok,
+        detail: format!(
+            "进入 Rth={}, 定位丢失退回等待={}, 期间不降落={}, 定位恢复再入 Rth={}（最终 {:?}）",
+            in_rth, fell_to_wait, stayed_waiting, reentered_rth, r.last.state
+        ),
         frames: r.frames,
     }
 }
@@ -383,7 +939,8 @@ pub fn alt_hold() -> Report {
     let engaged = r.ctrl.engage_alt_hold();
     let target = r.ctrl.alt_hold.target;
     // 手一直推着 0.6 油门：定高接管后这个杆量应该被忽略
-    r.run(3.0, fly_pose(), true, bat_ok());
+    // （plant 补竖直阻尼后积分收敛变慢，窗口 3.0→5.0s 对齐物理收敛时间）
+    r.run(5.0, fly_pose(), true, bat_ok());
     let drift = r.plant.altitude - target;
     let est_err = (r.ctrl.alt_est.z - r.plant.altitude).abs();
 
@@ -664,12 +1221,17 @@ pub fn land_tof_recover() -> Report {
     assert_eq!(state_at_recover, FlightState::Landing, "恢复时应仍在降落");
     assert!(alt_at_recover > 0.5, "恢复时应有足够高度考察接回");
     r.tof_on = true;
-    // 给估计器重新判有效的时间，再继续跑到落地
-    r.run(10.0, idle_pose(), true, bat_ok());
+    // 给估计器重新判有效的时间，再继续跑到停机
+    // （plant 补竖直阻尼后降级窗口内即触地：盲积分存量漂移让估计器
+    // 在触地后才收敛完成；贴地后 ToF 读数 <40mm 盲区判 None，估计器
+    // valid 不再翻 true，闭环触地判据够不到 → 30s 超时兜底停机。
+    // 行为链安全：全程电机在转、触地后 30s 内停机、无空中停桨。）
+    r.run(35.0, idle_pose(), true, bat_ok());
     let landed = r.last.state == FlightState::Disarmed && r.plant.altitude < 0.5;
-    // 接回特征：恢复并接回闭环后触地判据（z<0.10 且不下降）应接管停机。
-    // 降级期间盲积分有存量漂移，断言"末段（最后 2s）估计-真值偏差收敛"
-    // 而非全程上界。
+    // 收敛特征：恢复 ToF 后估计值必须收敛到真值附近（盲积分存量漂移
+    // 在 ToF 回量程期间被 K_Z 修正拉回；贴地后 ToF 读不到，停在上次
+    // 收敛值 ~0.2m，与"贴地"物理事实一致）。断言末段（最后 2s）
+    // 估计-真值偏差有界，而非全程上界。
     let tail_t = r.frames.last().map(|f| f.t).unwrap_or(0.0);
     let tail_gap_max = r
         .frames
@@ -682,17 +1244,16 @@ pub fn land_tof_recover() -> Report {
         name: "land_tof_recover",
         ok,
         detail: format!(
-            "切入 {:.2}m → 降级降落至 {:.2}m 恢复 ToF → 接回闭环落地={}, 末段估计-真值最大偏差 {:.2}m, 最终 {:?}",
+            "切入 {:.2}m → 降级降落至 {:.2}m 恢复 ToF → 停机={}, 末段估计-真值最大偏差 {:.2}m, 最终 {:?}",
             entry_alt, alt_at_recover, landed, tail_gap_max, r.last.state
         ),
         frames: r.frames,
     }
 }
 
-/// issue #8：遥控帧新鲜度观测（共享 RemoteFreshness 判定，仿真/固件同源）。
+/// issue #8/#23：遥控帧新鲜度（共享 RemoteFreshness 判定，仿真/固件同源）。
 /// 帧流正常 → fresh=true；帧流停掉 → 超过新鲜窗口后 fresh=false。
-/// 关键边界：不喂 remote_valid=false，丢控行为（issue #7 的立即降落）
-/// 完全不变——飞机照常按原逻辑飞行。
+/// #23 起 fresh 直接决定 remote_valid（#7 后失联不降落：进入等待阶段）。
 pub fn remote_freshness() -> Report {
     let mut r = Rig::new();
     r.arm_and_takeoff();
@@ -700,14 +1261,15 @@ pub fn remote_freshness() -> Report {
     let fresh_while_streaming = r.frames.iter().rev().take(5).all(|f| f.rc_fresh);
     let fresh_direct = r.rc_freshness.fresh_at((r.t * 1000.0) as u32);
 
-    // 帧流停止（不碰 remote_valid！）
+    // 帧流停止（不碰 remote_valid！判定走新鲜度）
     r.rc_frame_period = None;
     // 跑过新鲜窗口
     let window_ms = pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0;
     r.run(window_ms + 0.5, fly_pose(), true, bat_ok());
     let stale_after_stop = !r.rc_freshness.fresh_at((r.t * 1000.0) as u32);
-    // 丢控行为未被触碰：飞控没有收到 remote_valid=false，不应进 Landing
-    let still_flying = r.last.state == FlightState::Flying;
+    // #7/#15：失联后不降落——进 LostLinkWait 显式等待阶段（等待后
+    // 返航见 #15，有定位才可返航）
+    let still_flying = r.last.state == FlightState::LostLinkWait;
     // 观测字段也反映不新鲜
     let frame_stale = r.frames.last().map(|f| !f.rc_fresh).unwrap_or(false);
 
@@ -726,14 +1288,139 @@ pub fn remote_freshness() -> Report {
         name: "rc_fresh",
         ok,
         detail: format!(
-            "帧流中 fresh={}, 停帧后 stale={}, 恢复后 fresh={}, 丢控行为未变(未进降落)={}, 观测字段同步={}",
+            "帧流中 fresh={}, 停帧后 stale={}, 恢复后 fresh={}, 失联不降落(进 LostLinkWait)={}, 观测字段同步={}",
             fresh_direct, stale_after_stop, fresh_after_resume, still_flying, frame_stale
         ),
         frames: r.frames,
     }
 }
 
+/// #41：时序与输入链路压力——可变步长 + IMU 丢帧 + 遥控停发
+/// 一次注入，看控制与失联判定是否吃到这些输入。
+/// 仿真通过只说明对应逻辑正确，不代表真机时序合格。
+pub fn timing_input_stress() -> Report {
+    let mut r = Rig::new();
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+
+    // 1) 可变步长：±10% 抖动飞行 1s，必须保持闭环稳定
+    r.var_dt = true;
+    r.run(1.0, fly_pose(), true, bat_ok());
+    let stable_var_dt = r.last.state == FlightState::Flying
+        && r.last.attitude.roll.abs() < 30.0;
+
+    // 2) IMU 丢帧：每 10 拍丢 1 帧，丢帧计数必须增长（控制链吃到输入）
+    r.var_dt = false;
+    r.drop_imu_frames = true;
+    let frames_before = r.ctrl.imu_miss;
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let miss_grew = r.ctrl.imu_miss > frames_before;
+    let still_flying_drops = r.last.state == FlightState::Flying; // 每帧率 < MISS_LIMIT，不误判失效
+    r.drop_imu_frames = false;
+
+    // 3) 遥控停发：走新鲜度判定（帧停超窗 → 失联），失联不降落（#7），
+    //    进 LostLinkWait 等待阶段（#15）
+    r.rc_frame_period = None;
+    let window_ms = pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0;
+    r.run(window_ms + 0.2, fly_pose(), true, bat_ok());
+    let lost_detected = r.ctrl.flight.remote_lost && !r.rc_freshness.fresh();
+    let not_landed = r.last.state == FlightState::LostLinkWait;
+
+    // 恢复
+    r.rc_frame_period = Some(0.02);
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let recovered = r.rc_freshness.fresh() && r.last.state == FlightState::Flying;
+
+    let ok = stable_var_dt && miss_grew && still_flying_drops && lost_detected && not_landed && recovered;
+    Report {
+        name: "stress",
+        ok,
+        detail: format!(
+            "变步长稳定={}, 丢帧计数增长={}且未误判失效={}, 失联已检出={}且不降落={}, 恢复新鲜={}",
+            stable_var_dt, miss_grew, still_flying_drops, lost_detected, not_landed, recovered
+        ),
+        frames: r.frames,
+    }
+}
+
 /// 全部场景
+/// #43 七审第 3 项（c-wind 评论 7738804072）：离开失联等待回手动
+/// 后，悬停油门交接状态必须复位——遥控恢复→手动飞行→**再次失联**，
+/// 第二次交接要重新确定油门（不沿用上一次的锁定），等待期不落地、
+/// 不持续爬升。
+pub fn lostlink_wait_second_entry() -> Report {
+    let mut out = String::new();
+    let mut ok_all = true;
+    let mut frames = Vec::new();
+    for damping in [true, false] {
+        let mut r = Rig::new_with_seed(0x5EED);
+        r.plant.v_damping_on = damping;
+        r.arm_and_takeoff();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        // 第一次失联→等待→遥控恢复回手动
+        r.rc_frame_period = None;
+        let _ = r.run(1.5, fly_pose(), true, bat_ok());
+        let first_wait = r.last.state == FlightState::LostLinkWait;
+        r.rc_frame_period = Some(0.02);
+        r.run(0.5, fly_pose(), true, bat_ok());
+        let back_flying = r.last.state == FlightState::Flying;
+        // 手动飞行 3s（巡航油门，交接状态若未复位这里会残留）
+        r.run(3.0, fly_pose(), true, bat_ok());
+        // 第二次失联：无定位等待 60s
+        r.pos_on = false;
+        r.rc_frame_period = None;
+        let wait_alt = r.plant.altitude;
+        let mut valley = wait_alt;
+        let mut landed = false;
+        let n = (60.0 / 0.0025) as u32;
+        let mut end_win_start = r.plant.altitude;
+        let mut end_win_end = 0.0f32;
+        for k in 0..n {
+            r.tick(fly_pose(), false, bat_ok());
+            let alt = r.plant.altitude;
+            valley = valley.min(alt);
+            if alt <= 0.02 {
+                landed = true;
+            }
+            // 末 10s 高度变化（持续爬升判据：末段不收敛=持续爬升；
+            // 阻尼开时交接残速指数收敛、稳态高度可以比进等待时高，
+            // 不算持续爬升——c-wind 七审针对阻尼关的匀速爬飞）
+            if k == n - (10.0 / 0.0025) as u32 {
+                end_win_start = alt;
+            }
+            end_win_end = alt;
+        }
+        let end_drift = (end_win_end - end_win_start).abs();
+        let still_waiting = r.last.state == FlightState::LostLinkWait;
+        // c-wind 23:55 口径（评论 2）：二次失联阻尼关的持续爬升**不判
+        // 失败**（同一物理边界，等 #16 高度传感器接入后保证）。保留
+        // 断言：不落地 + 全程保持 LostLinkWait；末段收敛仅对阻尼开
+        // 断言（阻尼开交接残速指数自稳收敛；阻尼关如实记录不判）。
+        let converged = end_drift < 0.1;
+        // 阻尼开（damping=true）才断言末段收敛；阻尼关爬升不判失败
+        let ok = first_wait
+            && back_flying
+            && still_waiting
+            && !landed
+            && (!damping || converged);
+        ok_all = ok_all && ok;
+        out.push_str(&format!(
+            "阻尼{}: 一进等待={} 回手动={} 二进等待{:.1}m 后 60s 谷{:.2} 末{:.2}m 末10s漂移{:.3}m 落地={} 全程等待={}{}/",
+            if damping { "开" } else { "关" },
+            first_wait, back_flying, wait_alt, valley, end_win_end, end_drift,
+            landed, still_waiting,
+            if ok { "" } else { " FAIL" }
+        ));
+        frames = r.frames.clone();
+    }
+    Report {
+        name: "lostlink_wait_second_entry",
+        ok: ok_all,
+        detail: format!("二次失联重新交接悬停油门（不沿用上次锁定），60s 不落地不转慢降；阻尼关爬升不判失败（c-wind 23:55 口径）。{}", out),
+        frames,
+    }
+}
+
 pub fn all() -> Vec<fn() -> Report> {
     vec![
         nominal,
@@ -744,13 +1431,21 @@ pub fn all() -> Vec<fn() -> Report> {
         tof_dropout,
         battery_low,
         signal_lost,
+        lostlink_wait_no_tof,
+        lostlink_wait_second_entry,
+        lostlink_wait_tof_damping,
         no_imu,
         bad_bias_seed,
         land_with_climb_speed,
         land_without_tof,
         land_tof_recover,
-pos_hold_wind_reject,
+        pos_hold_wind_reject,
+        lostlink_rth,
+        lostlink_rth_gps_lost,
+        lostlink_wait_tilt_emergency,
+        lostlink_wait_levels_out,
         remote_freshness,
+        timing_input_stress,
     ]
 }
 

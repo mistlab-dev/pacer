@@ -9,7 +9,7 @@ Rust 编写的四旋翼飞控固件：算法层抽成 no_std 纯逻辑库 `pacer
 
 | 项目 | 配置 |
 |---|---|
-| MCU | STM32H743VI @ 256 MHz（HSI + PLL），APB 64 MHz |
+| MCU | STM32H743（**板型未确认**：README 曾写 VI、真机诊断记录为 LXB743ZI-P1/STM32H743ZIT6，以哪块板为准待确认，见 issue #31。确认前不要按任何一种写法定新传感器引脚）@ 256 MHz（HSI + PLL），APB 64 MHz |
 | IMU | ICM20948，I2C1 PB6/PB7 @ 400 kHz，AD0=0 → `0x68` |
 | ESC | TIM1 四通道 50 Hz，1000–2000 μs：CH1 FL/PA8、CH2 FR/PE11、CH3 RL/PE13、CH4 RR/PE14 |
 | 遥控 | USART3 PD8/PD9 @ 115200（19 B 帧，`0xAA55`） |
@@ -23,7 +23,7 @@ Rust 编写的四旋翼飞控固件：算法层抽成 no_std 纯逻辑库 `pacer
 |---|---|
 | 算法核心 | `crates/pacer-core` — `no_std` 纯逻辑，宿主机 `cargo test` 覆盖 |
 | 仿真 | `crates/pacer-sim` — 刚体模型 + IMU 合成 + 场景脚本，PC 上跑真闭环 |
-| 固件 | `firmware` — `cortex-m-rt` 入口，400 Hz 主循环，每拍调用 `ControlLoop::step` |
+| 固件 | `firmware` — RTIC 任务，TIM2 400Hz 中断驱动（`ctrl_tick`），每拍调用 `ControlLoop::step` |
 | HAL | `stm32h7xx-hal` 0.16（embedded-hal 0.2） |
 | 目标 | `thumbv7em-none-eabihf`（H743 双精度 FPU） |
 
@@ -37,7 +37,7 @@ crates/pacer-core/src/
   cli.rs         574  CLI 命令解析（help/status/pid/mode/motor/telem/imu/config/bias/calib…）
   cmd_frame.rs   174  无线命令帧解析（0xAA5A）
   config.rs      108  全部运行时常量
-  control.rs     551  400 Hz 单拍闭环：IMU→滤波→高度→状态机→安全链→姿态→混控（含 9 项单测）
+  control.rs     551  400 Hz 单拍闭环：IMU→滤波→高度→状态机→安全链→姿态→分配层（含 9 项单测）
   filter.rs      322  Madgwick + 互补滤波（三轴归一化，倾斜姿态不塌陷）
   flight.rs      347  飞行状态机 + 安全链
   icm20948.rs    461  ICM20948/AK09916 驱动（bank 感知，mock I2C 单测）
@@ -45,13 +45,13 @@ crates/pacer-core/src/
   math_util.rs   103  数学工具
   motor.rs       136  油门 → 脉宽映射 / arm 门控
   pid.rs         133  通用 PID（抗积分饱和、输出限幅、D 项低通）
-  quad_mixer.rs  160  X 型四旋翼混控
+  quad_mixer.rs  160  X 型四旋翼分配实现（#35 后机型分配接口见 mixer.rs）
   remote_fsm.rs  259  遥控帧状态机（19 B，含重同步）
   telemetry.rs   144  20 B 二进制遥测帧编解码
 
 crates/pacer-sim/src/
   plant.rs       172  简化刚体：三轴角运动 + 电机推力滞后 + 一维高度 + ToF 模型 + 确定性噪声
-  scenario.rs    433  九个场景（标称/自稳/手动对照/倾斜急停/定高/ToF 掉线/低压/丢信号/无 IMU）
+  scenario.rs    433  场景脚本（标称/自稳/手动对照/倾斜急停/定高/ToF 掉线/低压/失联等待返航/无 IMU 等）
   main.rs             CLI：跑场景、打表、给 PASS/FAIL
 
 firmware/
@@ -61,12 +61,16 @@ firmware/
 
 ## 功能
 
-- 时钟 256 MHz、DWT 精确计时、IWDG 500 ms 看门狗（主循环每拍喂狗，阻塞延时里也喂，调试 halt 时由 DBGMCU 冻结）、状态 LED
+- 时钟 256 MHz、DWT 精确计时、IWDG 500 ms 看门狗（控制中断每拍喂狗，阻塞延时里也喂，调试 halt 时由 DBGMCU 冻结）、状态 LED
+- **控制由 TIM2 更新中断 + RTIC 任务（`ctrl_tick`）驱动**（不再忙等主循环）
+- USART1 发送经缓冲队列，控制拍内只做非阻塞 drain（#29）；CLI/状态/MAVLink 三路都保留
 - ICM20948 全量驱动（寄存器/bank 切换/磁力计/零偏校准），I2C 总线扫描
 - Madgwick 姿态解算（400 Hz），互补滤波可选
 - 四路 ESC PWM（50 Hz）+ ADC 电池采样与分级告警
 - 遥控帧与无线命令帧双解析器，均带重同步与 CRC/异或校验
-- 飞行状态机与安全链：倾斜急停、低压降落、丢信号降落、摇杆解锁、起飞油门渐变、自动降落触地
+- 飞行状态机与安全链：倾斜急停、低压降落、摇杆解锁、起飞油门渐变、自动降落触地；
+  失联后不直接降落（#7/#9），先悬停等待（时长暂定，见 CFG_LOSTLINK_WAIT_SEC，#15），
+  超时且有定位则自动返航，无定位继续等待
 - 串级 PID 姿态控制 + X 型混控 + 解锁门控输出；Rate（手动）/ Angle（自稳）双模式，
   **上电默认 Rate**，要自稳先 `mode angle`
 - CLI 完整命令集（`pid set` / `mode` / `config` / `bias` / `calib` / `telem` / `scan` / `dump` …）
@@ -77,10 +81,10 @@ firmware/
 
 ## 待办
 
-- 控制环从 `main` 忙等循环改为硬定时中断（TIM2 400 Hz）驱动，串口/LED/电池拆低优先级任务
+- ~~控制环从 `main` 忙等循环改为硬定时中断（TIM2 400 Hz）驱动~~ **已完成**（RTIC `ctrl_tick`）；把串口/LED/电池拆出控制中断任务**仍未做**（#28/#29，串口发送已改队列化，LED/电池/CLI 还在控制任务里）
 - 接 ToF 传感器（VL53L1X，I2C1 `0x29`，与 IMU 共挂）：算法和仿真已就绪，固件侧只差把 `tof_mm` 填上实测值、加一个开关
 - 光流定点（PMW3901，仅 SPI）：接上才能真正室内定点悬停，当前只到定高
-- USART DMA 收发、气压计、SD 卡黑匣子、GPS / MAVLink、CI
+- USART DMA 收发、气压计、SD 卡黑匣子（最小 RAM 飞行记录已实现：CLI `log`）、GPS / MAVLink、CI
 
 ## 构建与测试
 
@@ -125,6 +129,8 @@ thumb 目标链接），本机构建请带上 `--target` 或用 `--exclude pacer
 ## 安全
 
 - 未解锁时四路 PWM 锁死 1000 μs，不输出功率
-- 信号丢失 → 通道回中并进入自动降落，超时后 PWM 回 1000 μs
+- 信号丢失 → 不直接降落（#7/#9）；先悬停等待（等待时长暂定，见
+  CFG_LOSTLINK_WAIT_SEC，#15），遥控帧停止由新鲜度判定发现（与仿真
+  同一套）。等待超时且有定位则自动返航，无定位继续等待。
 - 倾斜超 60° 触发急停；电池低于 9.6 V 强制降落
 - 装机首飞前必须完成联调：先验 IMU，再验遥控，最后上桨

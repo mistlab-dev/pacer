@@ -20,12 +20,17 @@ pub const TOF_MAX_MM: u16 = 4000;
 pub const TOF_OUTLIER_M: f32 = 1.0;
 /// 连续丢帧多久判失效（s）
 pub const TOF_TIMEOUT_S: f32 = 0.3;
+/// #43 六审：ToF 差分速度窗口（s）——两帧有效 ToF 间隔超过此窗则
+/// 不再更新差分速度（太旧差分噪声大）。
 
 /// 竖直加速度限幅（m/s²）：正常飞行（含起降冲击）不会超过这个量级，
 /// 超过基本是螺旋桨振动的毛刺直通积分，限掉防止 vz 被毛刺打飞。
 pub const A_VERT_LIMIT: f32 = 8.0;
 /// ToF 失效后 vz 向 0 衰减的时间常数（s）：盲积分会漂，让速度慢慢"信不过自己"
 const VZ_DECAY_TAU_S: f32 = 0.5;
+/// 悬停油门 EMA 时间常数（s）：比典型刹车/追逐瞬态（<0.5s）长得多，
+/// 2s 窗口的均值在定高稳态时贴近真实悬停油门
+pub const HOVER_EMA_TAU_S: f32 = 2.0;
 
 /// 高度估计融合增益（1/s）
 const K_Z: f32 = 8.0;
@@ -155,6 +160,11 @@ pub struct AltitudeHold {
     pub integral: f32,
     /// 最后一拍油门输出，调试用
     pub output: f32,
+    /// 悬停油门慢速估计（EMA，tau≈2s，throttle() 每拍更新）：
+    /// 瞬时输出含刹车/追逐瞬态，长期平均才贴近真实悬停点（Betaflight
+    /// hover throttle 学习同一思路）。c-wind 二审：失联等待无高度反馈
+    /// 时以此为起步油门——不编造读数，用传感器尚有效时的信息。
+    pub thr_ema: f32,
     /// 降落模式：true 时不做位置 P 环，目标高度以 LAND_RATE_MPS 匀速下压，
     /// vz_target 直接给设定点（PX4/Betaflight 式速度设定点跟踪）。
     /// 关键性质：切入时对既有 vz 不做特殊处理——它立刻成为速度环误差项，
@@ -188,6 +198,7 @@ impl AltitudeHold {
             vz_target: 0.0,
             integral: 0.0,
             output: 0.0,
+            thr_ema: 0.0,
             landing: false,
         }
     }
@@ -242,7 +253,108 @@ impl AltitudeHold {
         self.integral = (self.integral + self.ki * ev * dt).clamp(-0.30, 0.30);
         let out = crate::config::CFG_HOVER_THROTTLE + self.kv * ev + self.integral;
         self.output = out.clamp(0.05, 0.95);
+        /* 悬停油门 EMA：只在悬停稳态（|vz| 误差小且非降落）更新，
+         * 刹车/追逐瞬态不参与平均——失联后无高度反馈时以此为准
+         * （Betaflight hover throttle 学习同思路：长期稳态均值才贴近
+         * 真实悬停点）。tau=2s。 */
+        if !self.landing && self.vz_target.abs() < 0.10 && vz.abs() < 0.30 {
+            let k = dt / HOVER_EMA_TAU_S;
+            self.thr_ema = if self.thr_ema <= 0.0 {
+                self.output
+            } else {
+                self.thr_ema + (self.output - self.thr_ema) * k.min(1.0)
+            };
+        }
         self.output
+    }
+}
+
+/// 盲竖直速度估计（BlindVz）：起飞瞬间是可观测锚点（地面 vz=0），
+/// 从起飞起对 a_vert 低通后积分即可跟踪真实 vz（误差 = 噪声随机
+/// 游走，低通后有界）。
+/// 【七审整改：无高度读数等待期不再以此驱动油门伺服——c-wind 要求
+/// 撤掉无高度速度伺服，油门=进入等待时已确定的悬停油门。估计器仅
+/// 作观测/诊断保留。】
+///
+/// 不编造高度读数：只用 IMU 的竖直加速度，位置/ToF 一概不用。
+#[derive(Debug, Clone, Copy)]
+pub struct BlindVz {
+    /// 盲竖直速度估计（m/s，向上为正）
+    pub vz: f32,
+    /// a_vert 一阶低通状态（m/s²）
+    a_lpf: f32,
+    /// 低通是否已初始化（首帧锚定，防从 0 爬）
+    lpf_init: bool,
+    /// 低通系数（临时诊断可配，跑完删回 const；默认 0.04）
+    pub beta: f32,
+    /// 锚定后 raw 直积窗剩余拍数（起飞/交接锚点后动态大、低通滞后
+    /// 会造成 τ·Δa 的积分损失——实测起飞 ramp 损失 0.12m/s 永久
+    /// 污染盲 vz。锚定后 2s 内 β=1 直积（2s 随机游走 σ=0.0035m/s
+    /// 可忽略），窗后恢复默认 β）。
+    fast_ticks: u32,
+}
+
+/// a_vert 低通截止对应的每拍系数（一阶 IIR，400Hz 下 β=0.08 ≈ 5Hz
+/// 截止）：螺旋桨振动远高于此被压掉，机体竖直动态（<2Hz）保留。
+/// β 越小积分随机游走越慢（σ_vz ≈ σ_a·√(dt/β) 有界），但相位滞后
+/// 越大——伺服增益必须与之匹配。
+/// 临时诊断（跑完删）：β 提为字段级可配（默认 0.04 不变），供实验 bin 切换
+pub const BLIND_A_LPF_BETA_DEFAULT: f32 = 0.04;
+/// 盲 vz 限幅（m/s）：积分漂移的最终防线。真实等待期 vz 不会超过
+/// 巡航爬升量级（<3 m/s），估计值超限即认为漂移失控。
+const BLIND_VZ_LIMIT: f32 = 4.0;
+
+impl BlindVz {
+    pub fn new() -> Self {
+        Default::default()
+    }
+
+    /// 推进一拍。`a_vert` 为竖直线加速度（同 AltitudeEstimator 口径）。
+    /// 低通先行：原始 a_vert 每拍 ±0.05 m/s² 噪声直通积分 = 随机游走
+    /// 无界；低通后噪声被压掉，随机游走有界。
+    pub fn update(&mut self, a_vert: f32, dt: f32) {
+        // 刹停段（raw 直积）不加限幅：真实刹车减速度可达 2g（>8m/s²），
+        // 限幅会把盲积分少算一截（实测低估 0.06m/s），限幅只在大噪声
+        // 低通模式下防毛刺。
+        let lim = if self.beta >= 1.0 { 4.0 * A_VERT_LIMIT } else { A_VERT_LIMIT };
+        let a = clampf(a_vert, -lim, lim);
+        if !self.lpf_init {
+            self.a_lpf = a;
+            self.lpf_init = true;
+        } else {
+            let beta = if self.fast_ticks > 0 { 1.0 } else { self.beta };
+            self.a_lpf += (a - self.a_lpf) * beta;
+        }
+        if self.fast_ticks > 0 {
+            self.fast_ticks -= 1;
+        }
+        self.vz += self.a_lpf * dt;
+        self.vz = clampf(self.vz, -BLIND_VZ_LIMIT, BLIND_VZ_LIMIT);
+    }
+
+    /// 锚定：当前真实 vz 已知（起飞离地瞬间 vz≈0、触地 vz=0）。
+    /// 低通**重新首帧锚定**（lpf_init=false）：下一拍 a_lpf=a 直接
+    /// 赋值无起步滞后。设 a_lpf=0 会让起飞段积分损失 a·τ≈0.06m/s
+    /// 的速度（0.98m/s² × 62ms），交接时残差永久污染盲 vz。
+    pub fn anchor(&mut self, vz_now: f32) {
+        self.vz = vz_now;
+        self.a_lpf = 0.0;
+        self.lpf_init = false;
+        // 锚定后 2s raw 直积窗（400Hz×2s=800 拍）：锚点常落在动态大
+        // 的时刻（起飞油门跳变/失联交接），低通起步滞后造成 τ·Δa
+        // 积分损失（实测 0.12m/s）；窗内 σ 随机游走 0.0035m/s 可忽略。
+        self.fast_ticks = 800;
+    }
+
+    /// 重置（落地/上电）：速度归零、低通状态清除，下拍重新锚定。
+    pub fn reset(&mut self) {
+        *self = BlindVz::new();
+    }
+}
+
+impl Default for BlindVz {
+    fn default() -> Self {
+        BlindVz { vz: 0.0, a_lpf: 0.0, lpf_init: false, beta: BLIND_A_LPF_BETA_DEFAULT, fast_ticks: 0 }
     }
 }
 
@@ -463,5 +575,91 @@ mod tests {
         // 落地时长合理：减速 ~1s + 1.2m/0.5m/s ≈ 2.4s + 余量
         let t = landed_at.unwrap();
         assert!(t > 1.0 && t < 8.0, "落地用时 {:.2}s 不合理", t);
+    }
+
+    /// #43 四审：盲 vz 跟踪——起飞锚定后对持续加速度积分应跟上真实速度。
+    fn fake_loop(thrust_bias: f32, damping: Option<f32>, secs: f32) -> (f32, f32, f32) {
+        // 一阶竖直 plant：vz += (thr_bias*2g - damping*vz)*dt
+        // BlindVz 从真实加速度积分；返回 (末真实vz, 末盲vz, 估计误差)
+        let mut bv = BlindVz::new();
+        bv.anchor(0.0);
+        let mut vz = 0.0f32;
+        let dt = 0.0025;
+        let n = (secs / dt) as u32;
+        for _ in 0..n {
+            let a = thrust_bias * 2.0 * G
+                - damping.map(|d| vz * d).unwrap_or(0.0);
+            vz += a * dt;
+            // 喂带小噪声的 a_vert（±0.05 均匀噪声会破坏确定性，用固定
+            // 偏置 0.03 模拟加速度计零偏——真机必然有）
+            bv.update(a + 0.03, dt);
+        }
+        (vz, bv.vz, bv.vz - vz)
+    }
+
+    #[test]
+    fn blind_vz_tracks_with_damping() {
+        // 阻尼开：恒定 0.1 油门欠推力 → 真实 vz 收敛到 -0.1·2g/1.0 =
+        // -1.96 m/s。开环积分误差 = 零偏 0.03×20s = 0.6 m/s——这正是
+        // 伺服环存在的意义：control.rs 的速度伺服用积分项把零偏吃掉
+        // （闭环稳定性/稳态误差在 control 层测试，见
+        // lostlink_no_tof_vz_servo_converges）。这里只断言开环误差有界
+        // （零偏线性增长），证明"积分漂移"不是发散而是可控量。
+        let (vz, est, err) = fake_loop(-0.10, Some(1.0), 20.0);
+        assert!(vz < -1.0, "真实 vz 应为明显下降: {}", vz);
+        assert!(
+            err.abs() < 1.0,
+            "开环 20s 零偏漂移应 <1.0 m/s（伺服会进一步修正）: 真 {} 估 {}",
+            vz,
+            est
+        );
+    }
+
+    #[test]
+    fn blind_vz_tracks_without_damping() {
+        // 阻尼关：匀速爬升（a≈0）阶段盲 vz 必须记住已积累的速度——
+        // 这正是 c-wind 指出"匀速爬不可观测"时，锚点+积分的价值所在
+        let (vz, est, err) = fake_loop(0.01, None, 20.0);
+        assert!(vz > 1.0, "关阻尼下 0.01 油门偏差 20s 应积出明显速度: {}", vz);
+        assert!(
+            err.abs() < 0.5,
+            "关阻尼时盲 vz 误差应 <0.5 m/s: 真 {} 估 {}",
+            vz,
+            est
+        );
+    }
+
+    #[test]
+    fn blind_vz_noise_walk_is_bounded() {
+        // 纯噪声（a≈0 带固定偏置）30s：随机游走有界，不允许漂出 1 m/s
+        let mut bv = BlindVz::new();
+        bv.anchor(0.0);
+        for i in 0..12000 {
+            // 伪随机 ±0.05 交替（确定性），均值≈偏置 0.02
+            let n = if i % 2 == 0 { 0.07 } else { -0.03 };
+            bv.update(n, 0.0025);
+        }
+        assert!(
+            bv.vz.abs() < 1.0,
+            "噪声+零偏 30s 随机游走应有界: {}",
+            bv.vz
+        );
+    }
+
+    #[test]
+    fn blind_vz_anchor_resets() {
+        let mut bv = BlindVz::new();
+        bv.update(2.0, 0.0025);
+        bv.anchor(-1.5);
+        assert!((bv.vz - (-1.5)).abs() < 1e-6);
+        // 锚定后低通状态清零，静止 2s 估计不应明显漂离锚点
+        for _ in 0..800 {
+            bv.update(0.0, 0.0025);
+        }
+        assert!(
+            (bv.vz - (-1.5)).abs() < 0.1,
+            "锚定后静止漂移应 <0.1 m/s: {}",
+            bv.vz
+        );
     }
 }

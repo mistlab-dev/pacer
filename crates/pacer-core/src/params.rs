@@ -206,6 +206,84 @@ impl Params {
         }
     }
 
+    /// #25（c-wind 二审）：把 15 个增益项 set 成默认值（其余项不动）。
+    /// `reset` 落盘时用——非增益项（hover_thr 等）保留已保存值。
+    pub fn reset_gains_to_defaults(&mut self) {
+        let d = Self::defaults();
+        for (idx, ..) in GAIN_MAP {
+            if let Some(v) = d.get(idx) {
+                let _ = self.set(idx, v);
+            }
+        }
+    }
+
+    /// #25（c-wind 二审）：从控制器现值把 15 个增益项抄进表里
+    /// （其余项不动）。`set pid` 落盘时用——增益=内存现值，
+    /// 非增益项保留已保存值。
+    pub fn copy_gains_from_attitude(&mut self, ac: &crate::attitude::AttitudeCtrl) {
+        for (idx, axis, rate_mode, param) in GAIN_MAP {
+            if let Some((kp, ki, kd)) = ac.rate_gains(axis, rate_mode) {
+                let v = match param {
+                    crate::cli::PidParam::Kp => kp,
+                    crate::cli::PidParam::Ki => ki,
+                    crate::cli::PidParam::Kd => kd,
+                };
+                let _ = self.set(idx, v); // 控制器现值必然在区间内
+            }
+        }
+    }
+
+    /// Flash 工作任务用：从另一张表把 15 个增益项抄进本表
+    /// （其余项不动）。CLI 分支在 400Hz 中断里把控制器现值抄进
+    /// 请求 payload（Params 表），worker 落盘时以已保存记录为基底、
+    /// 覆盖这份增益快照——中断与 worker 解耦，worker 不需要碰控制器。
+    pub fn copy_gains_from(&mut self, src: &Params) {
+        for (idx, ..) in GAIN_MAP {
+            if let Some(v) = src.get(idx) {
+                let _ = self.set(idx, v); // 快照来自合法表，必然在区间内
+            }
+        }
+    }
+
+    /// #25/#43：把悬停油门（thr.hover）写进混控器。
+    /// `config set hover_thr` 落盘与上电载入持久化记录后调用——
+    /// 只改混控器不落盘（旧实现）会在下次上电回到默认值。
+    pub fn apply_hover(&self, mixer: &mut impl crate::mixer::Mixer) {
+        if let Some(v) = self.get(IDX_HOVER_THROTTLE) {
+            mixer.set_hover_throttle(v);
+        }
+    }
+
+    /// #25：(轴, 是否速率环, kp/ki/kd) → 参数表索引。
+    /// yaw 没有角度环 → None。
+    pub fn gain_index(
+        axis: crate::cli::Axis,
+        rate_mode: bool,
+        param: crate::cli::PidParam,
+    ) -> Option<usize> {
+        GAIN_MAP
+            .iter()
+            .find(|(_, a, rm, p)| *a == axis && *rm == rate_mode && *p == param)
+            .map(|(idx, _, _, _)| *idx)
+    }
+
+    /// #25：从当前控制器增益读回一份 Params（其余项取默认值），
+    /// 使 `set pid` 走参数表时不会把别的轴意外改回默认。
+    pub fn from_attitude(ac: &crate::attitude::AttitudeCtrl) -> Self {
+        let mut p = Self::defaults();
+        for (idx, axis, rate_mode, param) in GAIN_MAP {
+            if let Some((kp, ki, kd)) = ac.rate_gains(axis, rate_mode) {
+                let v = match param {
+                    crate::cli::PidParam::Kp => kp,
+                    crate::cli::PidParam::Ki => ki,
+                    crate::cli::PidParam::Kd => kd,
+                };
+                let _ = p.set(idx, v); // 控制器现值必然在区间内
+            }
+        }
+        p
+    }
+
     /// 序列化：magic(4) + version(1) + count(1) + reserved(2) + 24×f32(96) + crc32(4)
     /// 全部小端。CRC 覆盖前 104 字节（CRC 自身除外）。
     pub fn encode(&self) -> [u8; PARAM_RECORD_SIZE] {
@@ -391,6 +469,25 @@ mod tests {
         assert_eq!(Params::decode(&buf), Some(p));
         // 默认值也要能过一遍编解码
         assert_eq!(Params::decode(&Params::defaults().encode()), Some(Params::defaults()));
+    }
+
+    /// Flash 工作任务路径：以已保存记录为基底，copy_gains_from 覆盖增益
+    /// 快照——非增益项（hover_thr）必须保留基底值，不被快照写回默认。
+    #[test]
+    fn copy_gains_from_keeps_non_gain_fields() {
+        let mut base = Params::defaults();
+        base.set(IDX_HOVER_THROTTLE, 0.43).unwrap();
+        // 快照：改了一个增益 + hover_thr 变成别的值（快照不应携带
+        // 非增益项——CLI 分支只抄增益）
+        let mut snap = Params::defaults();
+        snap.set(IDX_RATE_ROLL_KP, 0.77).unwrap();
+        snap.set(IDX_HOVER_THROTTLE, 0.60).unwrap();
+        base.copy_gains_from(&snap);
+        assert_eq!(base.get(IDX_RATE_ROLL_KP), Some(0.77));
+        // hover_thr 来自基底（0.43），不是快照的 0.60 也不是默认
+        assert_eq!(base.get(IDX_HOVER_THROTTLE), Some(0.43));
+        // 其余增益=快照默认值（快照是 defaults+一处改动）
+        assert_eq!(base.get(IDX_RATE_PITCH_KP), Params::defaults().get(IDX_RATE_PITCH_KP));
     }
 
     #[test]

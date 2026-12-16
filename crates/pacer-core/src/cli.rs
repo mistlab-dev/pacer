@@ -74,6 +74,10 @@ pub enum CliCmd {
     Alt {
         action: AltAction,
     },
+    /// #39：确认异常复位（清除解锁锁），命令字 "confirm"
+    Confirm,
+    /// #40：导出并清空最小飞行记录（RAM 环形缓冲），命令字 "log"
+    Log,
     Unknown(heapless::String<24>),
 }
 
@@ -171,6 +175,10 @@ pub fn parse(line: &str) -> Option<CliCmd> {
             })
         }
         "reset" => Some(CliCmd::ResetPid),
+        // #39：异常复位后确认解锁资格
+        "confirm" => Some(CliCmd::Confirm),
+        // #40：导出最小飞行记录
+        "log" => Some(CliCmd::Log),
         "mode" => {
             if argv.len() < 2 {
                 Some(CliCmd::Mode { rate: None })
@@ -538,6 +546,8 @@ mod tests {
     fn misc_cmds() {
         assert_eq!(parse("dump"), Some(CliCmd::Dump));
         assert_eq!(parse("reset"), Some(CliCmd::ResetPid));
+        assert_eq!(parse("confirm"), Some(CliCmd::Confirm));
+        assert_eq!(parse("log"), Some(CliCmd::Log));
         assert_eq!(parse("pid"), Some(CliCmd::Pid));
         assert_eq!(parse("imu"), Some(CliCmd::Imu));
         assert_eq!(parse("sysinfo"), Some(CliCmd::Sysinfo));
