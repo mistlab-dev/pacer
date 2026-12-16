@@ -180,14 +180,18 @@ struct LogEntry {
 /* ---- #39：复位原因持久化记录 ----
  * 16B：magic("PRST") + version + 原因码 + 异常标志 + CRC32。
  * 存放位置与零偏、参数记录都不同，互不覆盖：
- *   dual-bank → bank1 扇区 0（该配置下 bank1 不放其他记录）；
+ *   dual-bank → bank2 扇区 2（0x08140000；扇区 0 零偏、扇区 1 参数）；
  *   单 bank    → 无空闲扇区可用（零偏 15 / 参数 14 已占），
  *                退化为只在串口打印原因，不持久化、不拦截解锁。
+ * ⚠️ 不能放 bank1：bank1 是程序区（prod 镜像实测用到 0x08024be0，
+ * 扇区 0 含向量表），擦 bank1 扇区 0 = 擦掉正在运行的固件
+ * （issue #45 指出，原实现放 bank1 扇区 0 属数据损坏级 bug）。
+ * bank2 扇区 2 已从链接分配中排除（memory.x），程序涨上来也不会覆盖。
  * 上次是看门狗/窗口看门狗复位（异常复位）→ 本次启动禁止解锁，
  * 直到地面确认（#39：锁同时从持久化记录恢复——正常上电也不解除，
  * 唯一出口是地面 `confirm`，它把记录改写为"已确认"）。 */
-const RST_OFFSET_DUAL: usize = 0x0;
-const RST_SECTOR_DUAL: u8 = 0; // bank1 扇区 0
+const RST_OFFSET_DUAL: usize = 0x4_0000; // bank2 扇区 2
+const RST_SECTOR_DUAL: u8 = 2;
 
 /* 原因码（ResetReason → u8）与编码/解码/更新规则在 pacer-core::rst_store */
 
@@ -200,7 +204,7 @@ fn rst_code_prev_confirmed() -> u8 {
 /// 组请求并低优先级 idle 任务擦写，扇区擦除在控制拍间隙执行。
 /// 增益以 **Params 表快照** 传递（CLI 分支抄控制器现值），worker 不需要
 /// 碰控制器；hover_thr 用 `set_by_name` 名字寻址。flash 句柄在 Shared
-/// 的 `bias_bank` / `rst_bank` 里（worker lock 使用），不随请求移动。
+/// 的 `bias_bank` 等资源里（worker lock 使用），不随请求移动。
 /// （FlashReq 本体定义在 mod app 内——RTIC Shared 字段要求可见性一致。）
 
 
@@ -583,7 +587,7 @@ mod app {
     /// 做内存应用并组请求，由低优先级 idle 任务擦写，扇区擦除在控制拍间隙
     /// 执行。增益以 **Params 表快照** 传递（CLI 分支抄控制器现值），worker
     /// 不需要碰控制器；hover_thr 用 `set_by_name` 名字寻址。flash 句柄在
-    /// Shared 的 `bias_bank` / `rst_bank` 里（idle lock 使用），不随请求移动。
+    /// Shared 的 `bias_bank` 等资源里（idle lock 使用），不随请求移动。
     #[derive(Debug)]
     pub enum FlashReq {
         /// set pid：覆盖 15 项增益快照（非增益项保留基底）
@@ -614,10 +618,12 @@ mod app {
         /// idle 落盘参数要用，放 Shared。
         param_off: usize,
         param_sec: u8,
-        /// #39：bank1 flash（复位记录所在）。confirm 时由 CLI 分支移交
-        /// Shared（搬出 Local），idle 任务持锁擦写后放回。单 bank
-        /// 配置（记录无法持久化）时为 None，confirm 只清内存锁。
-        rst_bank: Option<stm32h7xx_hal::flash::LockedFlashBank>,
+        /// #39：复位记录是否可持久化（dual-bank）。confirm 时由 idle
+        /// 任务经 bias_bank（同一 bank2 句柄）擦写 bank2 扇区 2。
+        /// 单 bank 配置（记录无法持久化）时为 false，confirm 只清内存锁。
+        /// issue #45 更正：原 rst_bank 句柄（bank1）已废弃——bank1 是
+        /// 程序区，擦扇区 0 会擦掉正在运行的固件。
+        rst_persist: bool,
     }
 
     // ---- 控制任务独占的状态 (单任务, 无需锁) ----
@@ -778,17 +784,18 @@ mod app {
     cli_tx.write_blocking( if imu_ok { "1\r\n" } else { "0\r\n" });
 
     // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ----
-    // #39 审查修复：dual-bank 时复位原因记录写 **bank1** 扇区 0——
-    // 零偏记录在 bank2 扇区 0，若像原实现那样拿 bias_bank 擦扇区 0，
-    // 每次上电都会把 IMU 零偏擦掉（数据损坏）。bank1 的归属用
-    // Option::take 显式建模：单 bank 配置下它交给 bias_bank，
-    // dual-bank 下留给复位记录专用，两个分支互不覆盖。
+    // #39 审查修复 + issue #45 更正：复位原因记录放 **bank2 扇区 2**
+    // （0x08140000）——bank1 是程序区（prod 镜像实测用到 0x08024be0，
+    // 扇区 0 含向量表），原实现擦 bank1 扇区 0 = 擦掉正在运行的固件。
+    // bank2 句柄同时服务零偏（扇区 0）/ 参数（扇区 1）/ 复位记录
+    // （扇区 2），三个扇区互不覆盖。rst_persist 只在 dual-bank 时为
+    // true；单 bank 下 bank2
+    // 不存在，复位记录无法持久化，rst_persist=false。
     let (bank1, bank2) = dp.FLASH.split();
-    let mut bank1_opt = Some(bank1);
     let has_bank2 = bank2.is_some();
     let (mut bias_bank, bias_off, bias_sec) = match bank2 {
         Some(b) => (b, BIAS_OFFSET_DUAL, BIAS_SECTOR_DUAL),
-        None => (bank1_opt.take().unwrap(), BIAS_OFFSET_SINGLE, BIAS_SECTOR_SINGLE),
+        None => (bank1, BIAS_OFFSET_SINGLE, BIAS_SECTOR_SINGLE),
     };
     cli_tx.write_blocking( "STAGE3: FLASH split OK\r\n");
 
@@ -821,8 +828,8 @@ mod app {
     // #39（#43 验收修正）：记录同时用于解锁锁——prev 异常且未 confirm
     // （记录仍带 abnormal=1）→ 本次启动保持锁。
     let mut rst_prev_rec: Option<(u8, bool)> = None;
-    if let Some(rst_bank) = bank1_opt.as_ref() {
-        let data = rst_bank.read_all();
+    if has_bank2 {
+        let data = bias_bank.read_all();
         if RST_OFFSET_DUAL + RSTREC_SIZE <= data.len() {
             let mut buf = [0u8; RSTREC_SIZE];
             buf.copy_from_slice(&data[RST_OFFSET_DUAL..RST_OFFSET_DUAL + RSTREC_SIZE]);
@@ -853,12 +860,15 @@ mod app {
             }
         }
     }
-    // 持久化：dual-bank 时复位记录放 bank1 扇区 0（bank1_opt 仍在手，
-    // 与零偏 bank2 扇区 0 / 参数 bank2 扇区 1 互不覆盖）；单 bank 无
-    // 空闲扇区（bias 15 / params 14 已占）→ 只打印不持久化。
-    // #39（#43 验收修正）：写完后 bank1 继续交给 ctrl_tick——`confirm`
-    // 解锁确认要更新持久化记录（写"已确认"），否则锁只看本次启动
-    // 原因，异常复位后正常上电即可绕过。
+    // 持久化：dual-bank 时复位记录放 bank2 扇区 2（0x08140000，与零偏
+    // 扇区 0 / 参数扇区 1 互不覆盖，且不在程序区）；单 bank 无空闲扇区
+    // （bias 15 / params 14 已占）→ 只打印不持久化。
+    // issue #45 更正：原实现写 bank1 扇区 0 = 程序区，每次上电擦掉
+    // 向量表和正在运行的固件，属数据损坏级 bug。
+    // #39（#43 验收修正）：写完后 bank2 句柄复制一份进 Shared 的
+    // rst_persist（句柄即 bias_bank，同一 bank2）——`confirm` 要更新
+    // 持久化记录（写"已确认"），
+    // 否则锁只看本次启动原因，异常复位后正常上电即可绕过。
     // #39（c-wind 三审）：写入规则——**记录反映最近一次复位，但未
     // 确认的异常记录不可被冲掉**。原实现"只在上次记录为空/无效时
     // 才写"，漏洞：上次是正常记录 + 本次看门狗复位 → 本次启动锁住
@@ -873,10 +883,10 @@ mod app {
     // 之后记录恢复"每次上电更新"）。 */
     let rst_rec: [u8; RSTREC_SIZE] =
         rst_next_record(rst_prev_rec, rst_code, rst_was_abnormal);
-    if let Some(rst_bank) = bank1_opt.as_mut() {
+    if has_bank2 {
         iwdg_slow();
         {
-            let mut un = rst_bank.unlocked();
+            let mut un = bias_bank.unlocked();
             let _ = un.erase_sector(RST_SECTOR_DUAL);
             let _ = un.program(RST_OFFSET_DUAL, rst_rec.iter());
         }
@@ -1032,7 +1042,7 @@ mod app {
             bias_bank: Some(bias_bank),
             param_off,
             param_sec,
-            rst_bank: bank1_opt,
+            rst_persist: has_bank2,
         },
         Local {
             led,
@@ -1079,7 +1089,7 @@ mod app {
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_off, bias_sec,
         imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_bank], binds = TIM2, priority = 1)]
+        log_export_idx], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -2146,7 +2156,7 @@ mod app {
      * = 已保存记录（#25：非增益项不被写回默认）。
      * 惰性触发：每圈循环轮询 flash_req，无请求即空转（WFI 由编译器
      * 插入 loop 尾）——参数落盘是地面低频动作，轮询开销可忽略。 */
-    #[idle(shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_bank])]
+    #[idle(shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist])]
     fn idle(mut ctx: idle::Context) -> ! {
         loop {
             // 取走请求（None 即无事可做，本圈空转）
@@ -2202,24 +2212,31 @@ mod app {
                     })
                 }
                 FlashReq::ConfirmReset => {
-                    // 复位记录改写为"已确认"（abnormal=0）。单 bank 配置下
-                    // rst_bank=None（无空闲扇区），持久化做不到 → 返回 false，
-                    // 但内存锁已由 CLI 分支解除（与旧 RAM-only 行为一致）。
-                    ctx.shared.rst_bank.lock(|b| {
-                        b.as_mut().map(|bank| {
-                            iwdg_slow();
-                            let ok = {
-                                let mut un = bank.unlocked();
-                                let e = un.erase_sector(RST_SECTOR_DUAL);
-                                let p = un.program(
-                                    RST_OFFSET_DUAL,
-                                    rst_encode(rst_code_prev_confirmed(), false).iter(),
-                                );
-                                e.is_ok() && p.is_ok()
-                            };
-                            iwdg_restore();
-                            ok
-                        }).unwrap_or(false)
+                    // 复位记录改写为"已确认"（abnormal=0）。记录在 bank2
+                    // 扇区 2（issue #45 更正：不能放 bank1 程序区）。单 bank
+                    // 配置下 rst_persist=false（无空闲扇区），持久化做不到
+                    // → 返回 false，但内存锁已由 CLI 分支解除（与旧
+                    // RAM-only 行为一致）。
+                    ctx.shared.rst_persist.lock(|persist| {
+                        if !*persist {
+                            return false;
+                        }
+                        ctx.shared.bias_bank.lock(|b| {
+                            b.as_mut().map(|bank| {
+                                iwdg_slow();
+                                let ok = {
+                                    let mut un = bank.unlocked();
+                                    let e = un.erase_sector(RST_SECTOR_DUAL);
+                                    let p = un.program(
+                                        RST_OFFSET_DUAL,
+                                        rst_encode(rst_code_prev_confirmed(), false).iter(),
+                                    );
+                                    e.is_ok() && p.is_ok()
+                                };
+                                iwdg_restore();
+                                ok
+                            }).unwrap_or(false)
+                        })
                     })
                 }
             };
