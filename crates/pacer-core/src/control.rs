@@ -137,6 +137,31 @@ pub struct ControlLoop<M: Mixer = QuadMixer> {
     reacq_t_left: f32,
     /// 已完成的脉冲对数。
     reacq_pulses: u8,
+    /// est 有效性上一拍值（检测有效→失效翻转沿用）。
+    reacq_prev_valid: bool,
+    /// 【十审整改】救援资格锁存：**只在 est 有效→失效的翻转沿做一次
+    /// 快照判定**（曾由读数锁高 + 失效沿 z 仍在量程上限之上 + 对数
+    /// 未用完）。失效期不再重判——失效后 est 的 vz/z 仍按 a_vert 盲
+    /// 积分继续前进（vz τ=0.5s 衰减但 z 继续累加），"飞有等无"工况
+    /// z_est 会从 3.87m 盲漂过 4.0m 把旧门控骗开（九审 2 复现：油门
+    /// 到过 0.480/0.520）。测距关/低空失效的翻转沿 z<量程上限，
+    /// 锁存 false，失效期永远不起救援、油门恒定。
+    reacq_eligible: bool,
+    /// 【十审整改】首对启动前的回稳相待跑标志：失效沿常撞上定高满
+    /// 刹车（油门贴怠速下限），电机推力一阶滞后爬回悬停期间直接压
+    /// 油门会把净零动量对砸出 ≈−0.28m/s 的系统性下沉速度（九审 1
+    /// 复现 6/8 落地）。回稳相锁悬停油门纯时序 0.5s，电机物理回稳
+    /// 后再进下沉相。c-wind 十审（评论 7756308965）认可此步。
+    reacq_stabilize: bool,
+    /// 【十审整改】自主阶段收到有效读数的累计时长（s）："曾经用读数
+    /// 锁高"的量化——量程沿工况进等待后读数一直有效（锁高收敛段，
+    /// ≥0.2s），失效沿出现在超调跨出量程上限之后；"飞有等无"工况
+    /// 进等待沿即无读数（翻转沿发生在 TOF 超时窗 0.3s 末，期间
+    /// est 尚未失效但**从未收到读数**，累计=0）。失效沿快照要求此
+    /// 值超过 CFG_LOSTLINK_REACQ_MIN_MEAS_SEC——注意 est 有效时长
+    /// 区分不了两者（两组失效沿都发生在 TOF 超时窗末、est 有效时长
+    /// 都是 ~0.3s），只有"是否收到过读数"才可区分。
+    wait_tof_meas_t: f32,
     /// #43：无定高时的自主悬停油门。进入等待时从当前实际油门起步
     /// （不突跳），随后每拍向 CFG_HOVER_THROTTLE 缓慢收敛——固定
     /// 0.50 在巡航油门 0.6 起失联的场景里切入即凭空降 0.1 注入
@@ -187,6 +212,10 @@ impl<M: Mixer> ControlLoop<M> {
             reacq_phase: 0,
             reacq_t_left: 0.0,
             reacq_pulses: 0,
+            reacq_prev_valid: false,
+            reacq_eligible: false,
+            reacq_stabilize: false,
+            wait_tof_meas_t: 0.0,
             rth_hover_thr: crate::config::CFG_HOVER_THROTTLE,
         }
     }
@@ -251,11 +280,41 @@ impl<M: Mixer> ControlLoop<M> {
             None => 0.0,
         };
         self.alt_est.update(input.tof_mm, a_vert, dt);
-        /* 读数恢复即清空救援状态（脉冲对时序机见 LostLinkWait 分支） */
-        if self.alt_est.valid && self.reacq_phase != 0 {
+        /* 【十审整改】救援资格只在 est 有效→失效的翻转沿做快照锁存：
+         * 翻转沿本身意味着测距此前一直开着（valid=true 必有读数），
+         * 快照里再查「曾由读数锁高 + 失效沿 z 仍在量程上限之上 +
+         * 对数未用完」。翻转沿之后失效期**绝不重判**——失效期 est
+         * 盲积分会继续漂移，按它重判会被骗开（九审 2）。读数恢复
+         * 即全清（脉冲对时序机见 LostLinkWait 分支）。 */
+        let est_valid_now = self.alt_est.valid;
+        /* 自主阶段累计"收到有效读数"的时长（"曾经用读数锁高"的量化，
+         * 见字段注释）；离开自主阶段清零（见下方复位块）。 */
+        if input.tof_mm.is_some()
+            && (self.flight.state == FlightState::LostLinkWait
+                || self.flight.state == FlightState::Rth)
+        {
+            self.wait_tof_meas_t += dt;
+        }
+        if self.reacq_prev_valid && !est_valid_now {
+            self.reacq_eligible = self.rth_alt_auto
+                && self.alt_est.z > crate::config::CFG_LOSTLINK_REACQ_Z_MIN
+                && self.wait_tof_meas_t
+                    > crate::config::CFG_LOSTLINK_REACQ_MIN_MEAS_SEC;
+            self.reacq_stabilize = self.reacq_eligible;
+        }
+        self.reacq_prev_valid = est_valid_now;
+        if est_valid_now
+            && (self.reacq_phase != 0
+                || self.reacq_eligible
+                || self.reacq_stabilize
+                || self.reacq_pulses > 0)
+        {
             self.reacq_phase = 0;
             self.reacq_t_left = 0.0;
             self.reacq_pulses = 0;
+            self.reacq_eligible = false;
+            self.reacq_stabilize = false;
+            self.wait_tof_meas_t = 0.0;
         }
         /* 盲 vz 维护（七审整改版）：伺服已撤，估计器仅作观测保留。
          * 飞行相关状态持续积分维护；地面/降落触地后 vz 已知为 0。 */
@@ -432,9 +491,7 @@ impl<M: Mixer> ControlLoop<M> {
                     }
                     alt_hold_active = true;
                     self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
-                } else if self.reacq_active(
-                    self.rth_alt_auto,
-                ) {
+                } else if self.reacq_active() {
                     /* 量程沿救援（脉冲对，见 config 注释）：进行中的对
                      * 按时序走完（净零动量）；没有进行中的对且 z_est
                      * 仍在量程上方、对数未用完则起新对。est 失效期
@@ -488,7 +545,7 @@ impl<M: Mixer> ControlLoop<M> {
                             }
                             alt_hold_active = true;
                             self.alt_hold.throttle(self.alt_est.z, self.alt_est.vz, dt)
-                        } else if self.reacq_active(self.rth_alt_auto) {
+                        } else if self.reacq_active() {
                             /* 同 LostLinkWait：量程沿救援脉冲对（返航中
                              * ToF 量程沿同理，时序驱动净零动量）。 */
                             self.hover_throttle_estimate(dt, a_vert) + self.reacq_bias(dt)
@@ -557,6 +614,8 @@ impl<M: Mixer> ControlLoop<M> {
         {
             self.rth_hover_engaged = false;
             self.alt_hold_run_t = 0.0;
+            self.wait_tof_meas_t = 0.0;
+            self.reacq_prev_valid = false;
             if self.rth_alt_auto {
                 self.rth_alt_auto = false;
                 self.alt_hold.disengage();
@@ -583,37 +642,59 @@ impl<M: Mixer> ControlLoop<M> {
         }
     }
 
-    /// 量程沿救援是否可用/继续：有进行中的脉冲对则必须走完（净零
-    /// 动量原则）；否则要求曾锁高 + est 仍在量程上方 + 对数未用完。
-    fn reacq_active(&self, rth_alt_auto: bool) -> bool {
+    /// 量程沿救援是否可用/继续：资格已在失效沿锁存（reacq_eligible，
+    /// 失效期不重判），有进行中的相/回稳待跑则必须走完（净零动量
+    /// 原则），否则要求资格锁存有效 + 对数未用完。读数恢复全清。
+    fn reacq_active(&self) -> bool {
         self.reacq_phase != 0
-            || (rth_alt_auto
-                && self.alt_est.z > crate::config::CFG_LOSTLINK_REACQ_Z_MIN
+            || self.reacq_stabilize
+            || (self.reacq_eligible
                 && self.reacq_pulses < crate::config::CFG_LOSTLINK_REACQ_MAX_PULSES)
     }
 
     /// 推进救援脉冲对状态机一步，返回本拍油门偏置：
-    /// 下沉相 −offset → 刹车相 +offset → 对结束（回 0，起新对时再进
-    /// 下沉相）。相切换纯按时钟，不依赖失效期不可信的 est。
+    /// 首对前回稳相（0 偏置，锁悬停油门）→ 下沉相 −offset → 刹车相
+    /// +offset → 对结束（回 0，起新对时再进下沉相——对间电机已在
+    /// 悬停油门附近，无需再回稳）。相切换纯按时钟，不依赖失效期
+    /// 不可信的 est。
     fn reacq_bias(&mut self, dt: f32) -> f32 {
-        if self.reacq_phase == 0 {
-            self.reacq_phase = 1;
-            self.reacq_t_left = crate::config::CFG_LOSTLINK_REACQ_PULSE_SEC;
-        }
         let offset = crate::config::CFG_LOSTLINK_REACQ_THR_OFFSET;
-        self.reacq_t_left -= dt;
-        if self.reacq_phase == 1 {
-            if self.reacq_t_left <= 0.0 {
-                self.reacq_phase = 2;
+        if self.reacq_phase == 0 {
+            if self.reacq_stabilize {
+                self.reacq_phase = 3;
+                self.reacq_t_left = crate::config::CFG_LOSTLINK_REACQ_STABILIZE_SEC;
+            } else {
+                self.reacq_phase = 1;
                 self.reacq_t_left = crate::config::CFG_LOSTLINK_REACQ_PULSE_SEC;
             }
-            -offset
-        } else {
-            if self.reacq_t_left <= 0.0 {
-                self.reacq_phase = 0;
-                self.reacq_pulses += 1;
+        }
+        self.reacq_t_left -= dt;
+        match self.reacq_phase {
+            /* 回稳相：0 偏置锁悬停油门，等电机从定高刹车态物理爬回
+             * 悬停推力（一阶滞后 τ≈40ms，0.5s 远超 10τ），再进下沉
+             * 相。不看 est，纯时序。 */
+            3 => {
+                if self.reacq_t_left <= 0.0 {
+                    self.reacq_phase = 1;
+                    self.reacq_t_left = crate::config::CFG_LOSTLINK_REACQ_PULSE_SEC;
+                    self.reacq_stabilize = false;
+                }
+                0.0
             }
-            offset
+            1 => {
+                if self.reacq_t_left <= 0.0 {
+                    self.reacq_phase = 2;
+                    self.reacq_t_left = crate::config::CFG_LOSTLINK_REACQ_BRAKE_SEC;
+                }
+                -offset
+            }
+            _ => {
+                if self.reacq_t_left <= 0.0 {
+                    self.reacq_phase = 0;
+                    self.reacq_pulses += 1;
+                }
+                offset
+            }
         }
     }
 
@@ -1175,7 +1256,9 @@ mod tests {
         };
         let frames =
             (crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1) / DT;
-        // 先带读数进等待（定高自动锁高）
+        // 先带读数进等待（定高自动锁高）；再多留 1s，使等待期 est
+        // 累计有效时长超过 CFG_LOSTLINK_REACQ_MIN_LOCK_SEC（真实量程
+        // 沿工况锁高收敛段远超此值；"飞有等无"工况 ≤0.3s 不合格）。
         for _ in 0..(frames as usize) {
             let _ = c.step(lost(Some(2000)), DT);
         }
@@ -1188,9 +1271,21 @@ mod tests {
             let _ = c.step(lost(None), DT);
         }
         assert!(!c.alt_est.valid, "超量程 0.4s 后应判失效");
-        // 下沉相：油门 = 悬停估计 − offset
-        let out_sink = c.step(lost(None), DT);
         let off = crate::config::CFG_LOSTLINK_REACQ_THR_OFFSET;
+        // 【十审整改】首对启动前先进回稳相（0 偏置锁悬停油门）：失效
+        // 沿撞定高满刹车态时电机推力还在怠速，直接压油门会把净零对
+        // 砸出系统性下沉速度。
+        let out_stab = c.step(lost(None), DT);
+        assert!(
+            (out_stab.motors[0] - crate::config::CFG_HOVER_THROTTLE).abs() < 1e-6,
+            "回稳相油门必须=悬停估计（无偏置）: got {:.4}",
+            out_stab.motors[0]
+        );
+        // 回稳相走完 → 下沉相：油门 = 悬停估计 − offset
+        for _ in 0..((crate::config::CFG_LOSTLINK_REACQ_STABILIZE_SEC - DT) / DT) as usize {
+            let _ = c.step(lost(None), DT);
+        }
+        let out_sink = c.step(lost(None), DT);
         assert!(
             (out_sink.motors[0] - (crate::config::CFG_HOVER_THROTTLE - off)).abs() < 1e-6,
             "下沉相油门必须=悬停估计−offset: got {:.4}",
@@ -1206,8 +1301,8 @@ mod tests {
             "刹车相油门必须=悬停估计+offset（净零动量）: got {:.4}",
             out_brake.motors[0]
         );
-        // 走完刹车相 → 回纯定油门（对结束，起新对前先回悬停估计）
-        for _ in 0..((crate::config::CFG_LOSTLINK_REACQ_PULSE_SEC - DT) / DT) as usize {
+        // 走完刹车相（1.2s）→ 回纯定油门（对结束，起新对前先回悬停估计）
+        for _ in 0..((crate::config::CFG_LOSTLINK_REACQ_BRAKE_SEC - DT) / DT) as usize {
             let _ = c.step(lost(None), DT);
         }
         let out_rest = c.step(lost(None), DT);

@@ -598,19 +598,25 @@ pub fn lostlink_wait_no_tof() -> Report {
     let mut out = String::new();
     let mut ok_all = true;
     let mut frames = Vec::new();
-    // 七审工况矩阵：①全程有读数（等待期定高锁高）②飞行期有读数、
-    // 等待期消失（七审第 3 点：按无读数等待处理，定油门）③全程无读数
-    // （真机 #16 未接）。每组阻尼开/关 8 seeds。
-    for (fly_tof, wait_tof, tag) in [
-        (true, true, "有读数"),
-        (true, false, "飞有等无"),
-        (false, false, "无读数"),
+    // 工况矩阵（十审整改）：①全程有读数（等待期定高锁高）②飞行期
+    // 有读数、等待期消失（按无读数等待处理，定油门，**油门偏离悬停
+    // 即 FAIL**）③全程无读数（真机 #16 未接）④量程沿后关测距不再
+    // 恢复（十审新增：救援资格失效沿锁存，脉冲对沉回量程前读数已
+    // 被外部关掉——3 对后停手悬住，不得落地）。每组阻尼开/关 8 seeds。
+    // allow_rescue=该工况允许救援窗口 ±offset（①④）；②③无资格锁存，
+    // 油门必须恒等于悬停估计。
+    for (fly_tof, wait_tof, kill_tof, allow_rescue, tag) in [
+        (true, true, false, true, "有读数"),
+        (true, false, false, false, "飞有等无"),
+        (false, false, false, false, "无读数"),
+        (true, true, true, true, "量程沿关测距"),
     ] {
         for damping in [true, false] {
             let mut ok_n = 0;
             let mut det = String::new();
             for s in 1..=8u32 {
-                let (ok, detail, fr) = wait_case(fly_tof, wait_tof, damping, s * 7919);
+                let (ok, detail, fr) =
+                    wait_case(fly_tof, wait_tof, damping, kill_tof, allow_rescue, s * 7919);
                 if ok {
                     ok_n += 1;
                 }
@@ -640,15 +646,31 @@ pub fn lostlink_wait_no_tof() -> Report {
 }
 
 /// 单组失联等待实验：tof_fly=飞行期是否有高度读数，tof_wait=等待期
-/// 是否有读数（七审工况②=飞有等无，按无读数等待处理）；damping =
-/// plant 竖直阻尼开关，seed 用于多 seed 统计。
-fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, String, Vec<Frame>) {
+/// 是否有读数（七审工况②=飞有等无，按无读数等待处理）；kill_tof=
+/// 读数失效沿把测距关掉且不再恢复（十审新增工况）；allow_rescue=
+/// 该工况是否允许救援窗口 ±offset；damping = plant 竖直阻尼开关，
+/// seed 用于多 seed 统计。
+fn wait_case(
+    tof_fly: bool,
+    tof_wait: bool,
+    damping: bool,
+    kill_tof: bool,
+    allow_rescue: bool,
+    seed: u32,
+) -> (bool, String, Vec<Frame>) {
     let mut r = Rig::new_with_seed(seed);
     r.tof_on = tof_fly;
     r.plant.v_damping_on = damping;
     r.arm_and_takeoff();
     r.run(1.0, fly_pose(), true, bat_ok());
     r.rc_frame_period = None;
+    // 【十审整改】"飞有等无"的语义=失联沿即无读数——停帧前就切读数，
+    // 消掉"run 停帧检测到失联后才切 tof_on"的 ~0.1s 间隙（间隙拍
+    // tof_mm=Some 会被控制层 wait_tof_meas_t 计入"曾收到读数"，把
+    // 两种失效沿的区分信号污染掉）。
+    if !tof_wait {
+        r.tof_on = false;
+    }
     let _ = r.run(
         pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
         fly_pose(),
@@ -669,6 +691,11 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
     // （下沉相 −offset / 刹车相 +offset），场景必须能看出来。
     let off = pacer_core::config::CFG_LOSTLINK_REACQ_THR_OFFSET;
     r.pos_on = false;
+    // 十审新增工况：读数失效沿把测距关掉且不再恢复（模拟 ToF 供电
+    // 断掉）。翻转沿检测用 est valid→invalid 沿——只对 kill_tof 组
+    // 生效（其余组 tof_on 保持矩阵值不变）。
+    let mut prev_valid = r.ctrl.alt_est.valid;
+    let mut tof_killed = false;
     // 等待 360s（c-wind 五/六审实验时长），逐拍跟踪峰/谷/落地时刻
     let secs = 360.0;
     let mut peak = wait_alt;
@@ -683,6 +710,14 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
     let n = (secs / 0.0025) as u32;
     for k in 0..n {
         r.tick(fly_pose(), false, bat_ok());
+        // 失效沿关测距（kill_tof 组）：检测 est valid→invalid 翻转沿
+        // （tick 后判定，est 已更新为拍末状态；kill 晚一拍等价于把
+        // ToF 供电断在失效沿后 2.5ms，对失效沿快照无影响）。
+        if kill_tof && !tof_killed && prev_valid && !r.ctrl.alt_est.valid {
+            r.tof_on = false;
+            tof_killed = true;
+        }
+        prev_valid = r.ctrl.alt_est.valid;
         let alt = r.plant.altitude;
         if alt > peak {
             peak = alt;
@@ -701,12 +736,11 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
         }
         // 实际下发油门逐拍检查（混叠前油门分量 out.throttle；motors
         // 是混叠后单电机值含姿态校正，不是油门本身——八审第 2 条）。
-        // 口径（c-wind 原话）："没有高度读数、并且没有处于允许的短暂
-        // 回捕时，实际油门应保持进入等待时的悬停油门"——
-        //   est 无效且非救援 → 必须 = 悬停估计；
-        //   救援窗口 → 允许 ±offset（下沉/刹车相）；
-        //   est 有效 → 定高闭环自由调节（刹停段油门打到底属正常），
-        //   不在本条检查范围。
+        // 口径（c-wind 十审评论 7756308965）：没有高度读数时——
+        //   救援资格工况（测距保持开启曾锁高瞬时超量程，①④组）→
+        //     允许悬停估计 ±offset（救援窗口）；
+        //   无救援资格（②③组：测距关/全程无读数）→ **必须恒等于
+        //     悬停估计，偏离即 FAIL**——不再把 ±0.02 一律算允许。
         if !r.ctrl.alt_est.valid {
             thr_checked = true;
             let thr = r.last.throttle;
@@ -718,8 +752,8 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
             }
             let near = |v: f32, ref_: f32| (v - ref_).abs() < 1e-6;
             let allowed = near(thr, thr_locked)
-                || near(thr, thr_locked - off)
-                || near(thr, thr_locked + off);
+                || (allow_rescue
+                    && (near(thr, thr_locked - off) || near(thr, thr_locked + off)));
             if !allowed {
                 thr_drifted = true;
             }
@@ -734,24 +768,28 @@ fn wait_case(tof_fly: bool, tof_wait: bool, damping: bool, seed: u32) -> (bool, 
     } else {
         "全程定高闭环".into()
     };
-    // c-wind 23:55（评论 2）验收口径：
+    // c-wind 23:55（评论 2）+ 十审（评论 7756308965）验收口径：
     //  - 所有工况：不落地 + 全程保持 LostLinkWait（不降落不转慢降）
-    //    + 实际下发油门只允许悬停估计或救援脉冲对 ±offset；
-    //  - 有读数工况：由定高锁住——末态读数必须有效（瞬时超量程可
-    //    脉冲对下沉重新捕获，不许停在 4m 以上读不回来），且不持续爬升；
+    //    + 实际下发油门只允许悬停估计或（有资格工况的）救援 ±offset；
+    //  - 有读数工况（测距未关）：由定高锁住——末态读数必须有效
+    //    （瞬时超量程可脉冲对下沉重新捕获，不许停在 4m 以上读不回来），
+    //    且不持续爬升；
+    //  - 量程沿关测距组（kill_tof）：读数被外部关掉，末态不查读数，
+    //    但不落地/保持等待/油门口径必须过；
     //  - 无读数工况：爬升**如实记录不判失败**（阻尼关信息论不可观，
     //    c-wind 已认可，等高度传感器接入后再保证）。
     let ok = entered_wait
         && still_waiting
         && landed_at.is_none()
         && !thr_drifted
-        && (!tof_wait || (end_valid && !climbed));
+        && (kill_tof || !tof_wait || (end_valid && !climbed));
     (
         ok,
         format!(
-            "进等待{:.2}m 峰{:.2} 谷{:.2} 末{:.2}m 末读数有效={} 无读数段实际油门{}锁定{:.3}漂移={} 落地={} 爬升>2.5m={} 全程等待={}{}",
+            "进等待{:.2}m 峰{:.2} 谷{:.2} 末{:.2}m 末读数有效={}{} 无读数段实际油门{}锁定{:.3}漂移={} 落地={} 爬升>2.5m={} 全程等待={}{}",
             wait_alt, peak, valley, end_alt,
             end_valid,
+            if tof_killed { "（测距已关）" } else { "" },
             thr_range, thr_locked, thr_drifted,
             landed_at.map(|k| format!("是@{}", t(k))).unwrap_or_else(|| "否".into()),
             climb_at.map(|k| format!("是@{}", t(k))).unwrap_or_else(|| "否".into()),
