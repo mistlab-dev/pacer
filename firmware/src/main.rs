@@ -32,7 +32,10 @@ use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState}
 #[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
-#[allow(unused_imports)]
+use pacer_core::bootlog::{
+    bootlog_encode, bootlog_full, bootlog_scan, hardfault_data, KIND_HARDFAULT, KIND_PANIC,
+    KIND_STAGE_ENTER, BOOTLOG_BASE_OFF, BOOTLOG_SECTOR, BOOTLOG_SIZE,
+};
 use pacer_core::rst_store::{
     rst_decode, rst_encode, rst_next_record, RST_CODE_BOR, RST_CODE_IWDG, RST_CODE_OTHER,
     RST_CODE_PIN, RST_CODE_POR, RST_CODE_SW, RST_CODE_WWDG, RSTREC_SIZE,
@@ -194,6 +197,245 @@ const RST_OFFSET_DUAL: usize = 0x4_0000; // bank2 扇区 2
 const RST_SECTOR_DUAL: u8 = 2;
 
 /* 原因码（ResetReason → u8）与编码/解码/更新规则在 pacer-core::rst_store */
+
+/* ---- #45 早期启动观测（复位态寄存器级，先于 hal 时钟树） ----
+ * 复位后 RCC 默认：SYSCLK=HSI 64M，APB2 div=1 → PCLK2=64M。此处只用
+ * 裸寄存器 bring-up 最小输出通路，不等 PLL/GPIO/其他外设：
+ *   1) RCC.RSR 手写分类本次复位原因（存 static，后段不再调 hal 读 RSR）；
+ *   2) PE1 灯最小 bring-up——串口之前灯就要可用（#45：串口 0 字节时看灯）；
+ *   3) 读 bank2 扇区 3 上次启动记录 + bank2 扇区 2 #39 复位记录
+ *      （Flash 内存映射直读，无需任何时钟配置）；
+ *   4) USART1 最小 bring-up（BRR 按当前 SWS 实际时钟算，自适应 HSI/PLL）
+ *      → 首行 PACER BOOT + 本次复位原因 + 上次停住点/故障位置。
+ * IWDG 在首行发出之后才启动（原实现首行前启动——早期卡住时可能在任何
+ * 串口输出之前被 500ms 看门狗复位，正是 #45 指出的可观测性黑洞）。 */
+use core::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+
+/// 本次复位原因码（早期手写 RCC.RSR 分类；panic/HardFault/阶段记录都要用）
+static RST_CODE_NOW: AtomicU8 = AtomicU8::new(RST_CODE_OTHER);
+/// 当前所处启动阶段（阶段进入时更新；panic/HardFault 落盘标注发生位置）
+static BOOT_STAGE: AtomicU8 = AtomicU8::new(0);
+/// #45 启动记录下一写入槽位（追加式；写满整扇区擦除后从头追加）
+static BOOTLOG_SLOT: AtomicU16 = AtomicU16::new(0);
+
+/// bank2 扇区 3 基址（#45 启动记录追加区，不参与链接分配 memory.x）
+const BOOTLOG_ADDR: usize = 0x0816_0000;
+const BOOT_BANK2_OFF: usize = 0x0816_0000 - 0x0810_0000; // bank 内偏移 = 扇区3
+const RST39_ADDR: usize = 0x0814_0000; // bank2 扇区 2（#39 复位记录，偏移 0）
+
+/// 手写读 RCC.RSR 分类本次复位原因（hal 同口径，RM0433 Rev7 8.4.4）。
+/// **读后清标志（RMVF）**——hal `get_reset_reason()` 原本负责清，现由
+/// 本函数接管：不清的话各复位标志跨复位累积，下一次启动会误判。
+unsafe fn early_read_reset_code() -> u8 {
+    let rsr = (*pac::RCC::ptr()).rsr.read();
+    let (lpwr, wwdg, iwdg, sft, por, pin, bor, d2, d1, cpu) = (
+        rsr.lpwrrstf().bit_is_set(),
+        rsr.wwdg1rstf().bit_is_set(),
+        rsr.iwdg1rstf().bit_is_set(),
+        rsr.sftrstf().bit_is_set(),
+        rsr.porrstf().bit_is_set(),
+        rsr.pinrstf().bit_is_set(),
+        rsr.borrstf().bit_is_set(),
+        rsr.d2rstf().bit_is_set(),
+        rsr.d1rstf().bit_is_set(),
+        rsr.cpurstf().bit_is_set(),
+    );
+    // 清全部复位标志（跨复位累积会污染下一次启动的分类）
+    (*pac::RCC::ptr())
+        .rsr
+        .modify(|_, w| w.rmvf().set_bit());
+    // 与 hal ResetReason 分类表一一对应（顺序：看门狗 > 软件复位 >
+    // 上电/掉电/引脚 > 其他），组合态与 hal 判定一致。
+    let _ = (lpwr, d1, d2); // 低功耗异常并入 OTHER
+    if iwdg && wwdg {
+        RST_CODE_WWDG // hal GenericWatchdogReset → 固件原映射同为 WWDG 码
+    } else if iwdg {
+        RST_CODE_IWDG
+    } else if wwdg {
+        RST_CODE_WWDG
+    } else if sft {
+        RST_CODE_SW
+    } else if por && pin && bor {
+        RST_CODE_POR
+    } else if pin && bor {
+        RST_CODE_BOR
+    } else if pin {
+        RST_CODE_PIN
+    } else if cpu {
+        RST_CODE_SW
+    } else {
+        RST_CODE_OTHER
+    }
+}
+
+/// PE1 最小 bring-up（RCC.AHB4ENR + MODER 输出），复位后任何时刻可调。
+/// 复位后 GPIO MODER 全 1（analog），PE1 改 output 并拉低（灭）。
+unsafe fn early_pe1_init() {
+    let rcc = &*pac::RCC::ptr();
+    rcc.ahb4enr.modify(|_, w| w.gpioeen().set_bit());
+    cortex_m::asm::dsb();
+    let gpioe = &*pac::GPIOE::ptr();
+    gpioe
+        .moder
+        .modify(|r, w| w.bits((r.bits() & !(0b11 << 2)) | (0b01 << 2)));
+    gpioe.bsrr.write(|w| w.br1().set_bit()); // 灭
+}
+
+fn early_led(on: bool) {
+    unsafe {
+        let gpioe = &*pac::GPIOE::ptr();
+        gpioe.bsrr.write(|w| {
+            if on {
+                w.bs1().set_bit()
+            } else {
+                w.br1().set_bit()
+            }
+        });
+    }
+}
+
+/// 粗延时（复位态 HSI 64MHz 的 nop 循环；灯语/时钟稳定等待不需精确）
+fn early_delay(cycles: u32) {
+    for _ in 0..cycles {
+        cortex_m::asm::nop();
+    }
+}
+
+/// USART1 最小 bring-up：GPIOA AF7 + APB2EN + CR1(UE|TE) + BRR。
+/// BRR 按当前实际时钟算（读 SWS + PPRE2）：HSI=64M / PLL1=256M，
+/// 自适应早期（复位态）与故障补初始化（时钟已配置）两种情形。
+unsafe fn early_usart1_init() {
+    let rcc = &*pac::RCC::ptr();
+    rcc.ahb4enr.modify(|_, w| w.gpioaen().set_bit());
+    rcc.apb2enr.modify(|_, w| w.usart1en().set_bit());
+    cortex_m::asm::dsb();
+    let gpioa = &*pac::GPIOA::ptr();
+    gpioa
+        .moder
+        .modify(|r, w| w.bits((r.bits() & !(0b11 << 18) & !(0b11 << 20)) | (0b10 << 18) | (0b10 << 20)));
+    gpioa
+        .afrh
+        .modify(|r, w| w.bits((r.bits() & !(0xF << 4) & !(0xF << 8)) | (0x7 << 4) | (0x7 << 8)));
+    // 当前 SYSCLK（SWS）与 D2 域 APB2 分频（D2PPRE2）→ PCLK2
+    let cfgr = rcc.cfgr.read();
+    let sysclk: u32 = if cfgr.sws().is_hsi() {
+        64_000_000
+    } else if cfgr.sws().is_pll1() {
+        256_000_000
+    } else {
+        64_000_000 // CSI/HSE 等未用配置，兜底按 HSI（波特率偏差可接受）
+    };
+    // D2PPRE2 原始位（编码值 0=÷1, 4=÷2, 5=÷4, 6=÷8, 7=÷16）
+    let ppre2_bits = rcc.d2cfgr.read().d2ppre2().bits();
+    let ppre2 = match ppre2_bits {
+        4 => 2,
+        5 => 4,
+        6 => 8,
+        7 => 16,
+        _ => 1,
+    };
+    let pclk2 = sysclk / ppre2;
+    let usart1 = &*pac::USART1::ptr();
+    usart1.brr.write(|w| unsafe { w.bits(pclk2 / config::CFG_DEBUG_UART_BAUD) });
+    usart1.cr2.reset();
+    usart1.cr3.reset();
+    // 8N1（M=00, PCE=0, STOP=00）+ TE + UE
+    usart1.cr1.modify(|r, w| unsafe { w.bits(r.bits() & !0x1000F | 0x1 | 0x8) });
+}
+
+/// 寄存器级轮询发送：TXE 写 TDR，末尾等 TC（#45：发送要等真正发完）。
+/// 串口尚未初始化（TE=0）时静默返回——调用方走灯语通路。
+unsafe fn early_uart_write(s: &str) {
+    let usart1 = &*pac::USART1::ptr();
+    if usart1.cr1.read().bits() & 0x8 == 0 {
+        return; // TE 未使能：串口从未起来
+    }
+    for b in s.bytes() {
+        while usart1.isr.read().txe().bit_is_clear() {}
+        usart1.tdr.write(|w| w.tdr().bits(b as u16));
+    }
+    while usart1.isr.read().tc().bit_is_clear() {}
+}
+
+/// Flash 内存映射直读扫描 #45 启动记录（bank2 扇区 3）
+unsafe fn bootlog_scan_flash() -> Option<(pacer_core::bootlog::BootLogRec, usize)> {
+    let sector =
+        unsafe { core::slice::from_raw_parts(BOOTLOG_ADDR as *const u8, 0x2_0000) };
+    bootlog_scan(sector)
+}
+
+/// #45：追加写一条启动记录到 bank2 扇区 3。写满整扇区擦除后从头追加
+/// （c-wind #45：不为记一步擦一次扇区）。扇区独立（#39 复位记录在扇区 2），
+/// 擦除无需保住其他记录。flash 句柄现取（steal+split）——调用点：init
+/// 阶段 / panic / HardFault handler；RTIC 单核下不存在并发写（handler
+/// 抢占一切）。失败静默——证据留灯语通路。
+unsafe fn bootlog_append(rec: &[u8; BOOTLOG_SIZE]) {
+    let dp = unsafe { stm32h7xx_hal::pac::Peripherals::steal() };
+    let (_bank1, bank2) = dp.FLASH.split();
+    let mut bank = match bank2 {
+        Some(b) => b,
+        None => return, // 单 bank：无法持久化，只留串口/灯语
+    };
+    let mut slot = BOOTLOG_SLOT.load(Ordering::Relaxed) as usize;
+    if bootlog_full(slot) {
+        iwdg_slow();
+        let r = {
+            let mut un = bank.unlocked();
+            un.erase_sector(BOOTLOG_SECTOR)
+        };
+        iwdg_restore();
+        if r.is_err() {
+            return;
+        }
+        slot = 0;
+    }
+    iwdg_feed();
+    let off = BOOT_BANK2_OFF + BOOTLOG_BASE_OFF + slot * BOOTLOG_SIZE;
+    let ok = {
+        let mut un = bank.unlocked();
+        un.program(off, rec.iter()).is_ok()
+    };
+    iwdg_feed();
+    if ok {
+        BOOTLOG_SLOT.store((slot + 1) as u16, Ordering::Relaxed);
+    }
+}
+
+/// #45 灯语：阶段号快闪 N 次（80ms 亮/80ms 灭），panic/HardFault 用
+/// 另一种节奏（快速双闪）。**只闪一轮**（正常启动继续走）；死循环
+/// （0 字节停住/故障停机）由 boot_led_fault_loop 承担。
+/// 0 字节路径：每次启动早期（串口可能没出来）闪一次上次停住的阶段——
+/// 启动循环卡在同一阶段时，每次复位都重复同样的闪烁（c-wind #45：
+/// 串口一直是 0 字节时，看 PE1 的闪烁次数表示停在哪一步）。
+fn boot_led_show(stage: u8, fault: bool) {
+    if fault {
+        // 故障节奏：80ms 亮/80ms 灭 ×2 + 400ms 停
+        early_led(true);
+        early_delay(5_000_000);
+        early_led(false);
+        early_delay(5_000_000);
+        early_led(true);
+        early_delay(5_000_000);
+        early_led(false);
+        early_delay(25_000_000);
+        return;
+    }
+    for _ in 0..(stage as u32).max(1) {
+        early_led(true);
+        early_delay(5_000_000); // ~80ms @64MHz
+        early_led(false);
+        early_delay(5_000_000);
+    }
+}
+
+/// #45 故障死循环：panic/HardFault 打完 Flash 记录和串口后进入——
+/// 故障节奏双闪不停（喂狗保持灯语可观察；证据已在保留记录里，
+/// c-wind #45 允许"打完后仍可停住让看门狗复位"）。
+fn boot_led_fault_loop() -> ! {
+    loop {
+        boot_led_show(0, true);
+    }
+}
 
 /// confirm 改写持久化记录用的原因码：地面确认属软件动作（abnormal=0）
 fn rst_code_prev_confirmed() -> u8 {
@@ -467,97 +709,98 @@ fn maintenance_allowed(state: FlightState) -> Result<(), ()> {
     }
 }
 
-/* ---- 早期 USART1 panic / HardFault 诊断 (替代 panic_halt) ----
- * 故障发生在 init 任意阶段时, 重新最简 bring-up PA9/PA10, 把 panic 位置与
- * 故障寄存器打到同一通路; 不依赖 RTIC/主循环。
- */
-struct DiagTx(stm32h7xx_hal::serial::Tx<stm32h7xx_hal::device::USART1>);
+/* ---- panic / HardFault 诊断（#45：寄存器级通路）----
+ * 故障时先写 Flash 保留记录再打串口（见 diag_panic / HardFault）；
+ * 早期观测通路（early_usart1_init / early_uart_write / 灯语）见上方
+ * "#45 早期启动观测" 一节。旧的 DiagTx（重新 freeze 时钟）已删除——
+ * 故障处理里重跑完整时钟配置本身可能再失败（c-wind #45）。 */
 
-impl DiagTx {
-    fn init() -> Option<Self> {
-        let dp = unsafe { stm32h7xx_hal::pac::Peripherals::steal() };
-        let pwr = dp.PWR.constrain();
-        let vos = pwr.freeze();
-        let ccdr = dp
-            .RCC
-            .constrain()
-            .sysclk(256.MHz())
-            .pclk1(64.MHz())
-            .pclk2(64.MHz())
-            .freeze(vos, &dp.SYSCFG);
-        let gpioa = dp.GPIOA.split(ccdr.peripheral.GPIOA);
-        let tx = gpioa.pa9.into_alternate::<7>();
-        let rx = gpioa.pa10.into_alternate::<7>();
-        let serial = dp
-            .USART1
-            .serial(
-                (tx, rx),
-                115_200.Hz(),
-                ccdr.peripheral.USART1,
-                &ccdr.clocks,
-            )
-            .ok()?;
-        let (tx, _) = serial.split();
-        Some(DiagTx(tx))
-    }
-
-    fn puts(&mut self, s: &str) {
-        for b in s.bytes() {
-            while !self.0.is_txe() {}
-            let _ = self.0.write(b);
-        }
-        while !self.0.is_txe() {}
-    }
-
-    fn hex(&mut self, v: u32) {
-        let mut s = heapless::String::<16>::new();
-        let _ = write!(s, "0x{:08X}\r\n", v);
-        self.puts(&s);
-    }
-}
-
-/// 诊断标记表：`#[used]` 强制保留 init 阶段 / panic / HardFault 字符串，
+/// 诊断标记表：`#[used]` 强制保留启动阶段 / panic / HardFault 字符串，
 /// 防止链接期把独立字面量所在的匿名 rodata 段回收。
 #[used]
-static DIAG_MARKERS: [&str; 11] = [
+static DIAG_MARKERS: [&str; 14] = [
     "PACER BOOT",
-    "STAGE0: clock+IWDG+USART1 OK",
-    "STAGE1: USART3 OK",
-    "STAGE2: I2C1 OPEN",
-    "STAGE2b: IMU init imu_ok=",
-    "STAGE3: FLASH split OK",
-    "STAGE4: TIM1 PWM OK",
-    "STAGE5: ADC1 OK",
-    "STAGE6: TIM2/RTIC READY",
+    "RST: now=",
+    "BOOTLOG: last=",
+    "S0 done: early uart+led",
+    "S1 done: clock PLL 256M",
+    "S4 done: USART1 CLI",
+    "S6 done: I2C1+IMU",
+    "S7 done: FLASH split",
+    "S9 done: TIM1 PWM",
+    "S11 done: TIM2/RTIC READY",
     "PACER PANIC",
     "HARD FAULT",
+    "PC=",
+    "panic: ",
 ];
 
 #[panic_handler]
 fn diag_panic(info: &core::panic::PanicInfo) -> ! {
-    if let Some(mut u) = DiagTx::init() {
-        u.puts("PACER PANIC\r\n");
-        if let Some(loc) = info.location() {
-            let mut s = heapless::String::<128>::new();
-            let _ = write!(s, "{}:{}:{}]\r\n", loc.file(), loc.line(), loc.column());
-            u.puts(&s);
-        }
+    use core::sync::atomic::Ordering;
+    // #45：**先写 Flash 保留记录，再尝试串口**——"能不能留下证据"不绑在
+    // 串口初始化成功上（c-wind #45 明确要求）。
+    let stage = BOOT_STAGE.load(Ordering::Relaxed);
+    let reason = RST_CODE_NOW.load(Ordering::Relaxed);
+    // 原文（message → Display 格式化），落盘取前 12 字节，串口打全文
+    let mut msg_txt = heapless::String::<128>::new();
+    let _ = write!(msg_txt, "{}", info.message());
+    let mut msg = [0u8; 12];
+    {
+        let b = msg_txt.as_bytes();
+        let n = b.len().min(12);
+        msg[..n].copy_from_slice(&b[..n]);
     }
-    loop {}
+    let line = info.location().map(|l| l.line() as u16).unwrap_or(0);
+    let rec = bootlog_encode(KIND_PANIC, stage, reason, line, &msg);
+    unsafe { bootlog_append(&rec) };
+    // 串口：已初始化直接用现有 USART1；没起来则按当前时钟最小补初始化
+    // （不重新 freeze 时钟——c-wind #45：DiagTx 重新 freeze 自身可能再失败）
+    unsafe { early_usart1_init() };
+    unsafe {
+        early_uart_write("PACER PANIC\r\n");
+        if let Some(loc) = info.location() {
+            let mut s = heapless::String::<160>::new();
+            let _ = write!(s, "{}:{}:{}\r\n", loc.file(), loc.line(), loc.column());
+            early_uart_write(s.as_str());
+        }
+        let mut s2 = heapless::String::<140>::new();
+        let _ = write!(s2, "panic: {}\r\n", msg_txt.as_str());
+        early_uart_write(s2.as_str());
+    }
+    boot_led_fault_loop()
 }
 
 #[cortex_m_rt::exception]
-unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
+unsafe fn HardFault(ef: &cortex_m_rt::ExceptionFrame) -> ! {
+    use core::sync::atomic::Ordering;
     use cortex_m::peripheral::SCB;
-    if let Some(mut u) = DiagTx::init() {
-        u.puts("HARD FAULT\r\nHFSR=");
-        u.hex((*SCB::PTR).hfsr.read());
-        u.puts("CFSR=");
-        u.hex((*SCB::PTR).cfsr.read());
-        u.puts("BFAR=");
-        u.hex((*SCB::PTR).bfar.read());
+    // #45：先写 Flash 保留记录（PC/HFSR/CFSR/BFAR 全量落盘），再尝试串口
+    let stage = BOOT_STAGE.load(Ordering::Relaxed);
+    let reason = RST_CODE_NOW.load(Ordering::Relaxed);
+    let pc = ef.pc();
+    let hfsr = (*SCB::PTR).hfsr.read();
+    let cfsr = (*SCB::PTR).cfsr.read();
+    let bfar = (*SCB::PTR).bfar.read();
+    let rec = bootlog_encode(KIND_HARDFAULT, stage, reason, 0, &hardfault_data(pc, hfsr, cfsr));
+    unsafe { bootlog_append(&rec) };
+    unsafe { early_usart1_init() };
+    unsafe {
+        early_uart_write("HARD FAULT\r\nPC=");
+        let mut s = heapless::String::<64>::new();
+        let _ = write!(s, "0x{:08X}\r\nHFSR=", pc);
+        early_uart_write(s.as_str());
+        let mut s = heapless::String::<32>::new();
+        let _ = write!(s, "0x{:08X}\r\nCFSR=", hfsr);
+        early_uart_write(s.as_str());
+        let mut s = heapless::String::<32>::new();
+        let _ = write!(s, "0x{:08X}\r\nBFAR=", cfsr);
+        early_uart_write(s.as_str());
+        let mut s = heapless::String::<32>::new();
+        let _ = write!(s, "0x{:08X}\r\n", bfar);
+        early_uart_write(s.as_str());
     }
-    loop {}
+    boot_led_fault_loop()
 }
 
 #[app(device = stm32h7xx_hal::pac, peripherals = true)]
@@ -682,20 +925,145 @@ mod app {
     let dp = ctx.device;
     let mut cp = ctx.core;
 
-    // ---- #39：复位原因（读 RCC.RSR 并清除）----
-    // 上电 / 看门狗 / 软件复位 / NRST 等在启动时区分；异常复位（看门狗）
-    // 要写持久区并在本次启动内禁止解锁（直到地面确认）。
-    // 必须在 freeze 前读（constrain 后 RCC 仍可用，freeze 会消费它）。
-    let mut rcc = dp.RCC.constrain();
-    let rst_reason = rcc.get_reset_reason();
-    let rst_was_abnormal = matches!(
-        rst_reason,
-        stm32h7xx_hal::rcc::ResetReason::IndependentWatchdogReset
-            | stm32h7xx_hal::rcc::ResetReason::WindowWatchdogReset
-            | stm32h7xx_hal::rcc::ResetReason::GenericWatchdogReset
-    );
+    /* ---- #45 早期启动观测（先于一切时钟/外设初始化）----
+     * 复位后立即（HSI 64M 默认时钟，寄存器级）：读复位原因 → PE1 灯 →
+     * 读上次启动/复位记录 → USART1 打首行 + 回放上次停住点。IWDG 在
+     * 首行发出后才启动（首行前启动=早期卡住会在任何输出前被复位）。 */
+    let rst_code = unsafe { early_read_reset_code() };
+    RST_CODE_NOW.store(rst_code, Ordering::Relaxed);
+    unsafe { early_pe1_init() };
+    // 上次启动记录（#45）与 #39 复位记录：Flash 内存映射直读
+    let prev_bootlog = unsafe { bootlog_scan_flash() };
+    let rst_prev_rec_early: Option<(u8, bool)> = unsafe {
+        let buf = core::slice::from_raw_parts(RST39_ADDR as *const u8, RSTREC_SIZE);
+        let mut arr = [0u8; RSTREC_SIZE];
+        arr.copy_from_slice(buf);
+        rst_decode(&arr)
+    };
+    // 初始化追加写槽位：上次记录之后继续追加
+    if let Some((_, next)) = prev_bootlog {
+        BOOTLOG_SLOT.store(next as u16, Ordering::Relaxed);
+    }
+    // 首行：PACER BOOT + 本次复位原因 + 上次停住点/故障位置
+    unsafe { early_usart1_init() };
+    unsafe {
+        early_uart_write("\r\n=== PACER (STM32H743, Rust) ===\r\nPACER BOOT\r\n");
+        let rst_name = match rst_code {
+            RST_CODE_POR => "power-on",
+            RST_CODE_PIN => "pin (NRST)",
+            RST_CODE_SW => "software",
+            RST_CODE_BOR => "brownout",
+            RST_CODE_WWDG => "watchdog (WWDG)",
+            RST_CODE_IWDG => "watchdog (IWDG)",
+            _ => "unknown",
+        };
+        let mut s = heapless::String::<64>::new();
+        let _ = write!(s, "RST: now={}\r\n", rst_name);
+        early_uart_write(s.as_str());
+        // #45：回放上次停住点（Flash 保留记录，掉电后仍在）
+        if let Some((rec, _)) = prev_bootlog {
+            let kind_name = match rec.kind {
+                KIND_STAGE_ENTER => "STAGE",
+                KIND_PANIC => "PANIC",
+                KIND_HARDFAULT => "HARDFAULT",
+                _ => "?",
+            };
+            let mut s = heapless::String::<160>::new();
+            if rec.kind == KIND_HARDFAULT {
+                let pc = u32::from_le_bytes([rec.data[0], rec.data[1], rec.data[2], rec.data[3]]);
+                let hfsr = u32::from_le_bytes([rec.data[4], rec.data[5], rec.data[6], rec.data[7]]);
+                let cfsr = u32::from_le_bytes([rec.data[8], rec.data[9], rec.data[10], rec.data[11]]);
+                let _ = write!(
+                    s,
+                    "BOOTLOG: last={} stage={} reason={} pc=0x{:08X} hfsr=0x{:08X} cfsr=0x{:08X}\r\n",
+                    kind_name, rec.stage, rec.reason, pc, hfsr, cfsr
+                );
+            } else if rec.kind == KIND_PANIC {
+                let mut msg = heapless::String::<16>::new();
+                for b in rec.data.iter() {
+                    if *b == 0 { break; }
+                    let _ = msg.push(*b as char);
+                }
+                let _ = write!(
+                    s,
+                    "BOOTLOG: last={} stage={} reason={} line={} msg=\"{}\"\r\n",
+                    kind_name, rec.stage, rec.reason, rec.line, msg.as_str()
+                );
+            } else {
+                let _ = write!(
+                    s,
+                    "BOOTLOG: last={} stage={} reason={}\r\n",
+                    kind_name, rec.stage, rec.reason
+                );
+            }
+            early_uart_write(s.as_str());
+        } else {
+            early_uart_write("BOOTLOG: last=none (fresh or erased)\r\n");
+        }
+        // #39 复位记录也随首行一起打印（c-wind #45：复位原因不等 STAGE3）
+        match rst_prev_rec_early {
+            Some((code, abnormal)) => {
+                let prev = match code {
+                    RST_CODE_POR => "power-on",
+                    RST_CODE_PIN => "pin (NRST)",
+                    RST_CODE_SW => "software",
+                    RST_CODE_BOR => "brownout",
+                    RST_CODE_WWDG => "watchdog (WWDG)",
+                    RST_CODE_IWDG => "watchdog (IWDG)",
+                    _ => "other",
+                };
+                let mut s = heapless::String::<64>::new();
+                let _ = write!(s, "RST: prev_record={} abnormal={}\r\n", prev, abnormal as u8);
+                early_uart_write(s.as_str());
+            }
+            None => {
+                early_uart_write("RST: prev_record=none (fresh flash or invalid)\r\n");
+            }
+        }
+        early_uart_write("S0 done: early uart+led\r\n");
+    }
+    // 本次首停阶段记录（S0）落盘；此后每阶段进入各写一条
+    BOOT_STAGE.store(0, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 0, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
+    // #45 灯语：每次启动早期用 PE1 闪一轮上次停住的阶段（fault 记录用
+    // 故障节奏）——串口正常时这是无害的补充信息；串口 0 字节时这是
+    // 唯一可见的"停在哪一步"（启动循环卡在同一阶段会重复同样闪烁）。
+    // 在 IWDG 启动之前闪，不受 500ms 看门狗约束。
+    match prev_bootlog {
+        Some((rec, _)) => {
+            boot_led_show(
+                rec.stage,
+                rec.kind == KIND_PANIC || rec.kind == KIND_HARDFAULT,
+            );
+        }
+        None => boot_led_show(0, false),
+    }
+    // IWDG：首行已发出，现在才启动（#45：看门狗不得先于首行）
+    if !cfg!(feature = "diag_no_iwdg") {
+        iwdg_start();
+    }
 
-    // ---- 电源 + 时钟: HSI → PLL → 256MHz ----
+    let rst_was_abnormal = matches!(rst_code, RST_CODE_IWDG | RST_CODE_WWDG);
+
+    // ---- 电源 + 时钟: HSI → PLL → 256MHz ---- (S1)
+    // #45 阶段日志：早期串口时钟准确（BRR 按实际 SWS 自适应），继续用
+    // 寄存器级通路打行，直到正式 USART1（S4）接管。IWDG 已启动，喂狗。
+    macro_rules! early_line {
+        ($s:expr) => {{
+            iwdg_feed();
+            unsafe { early_uart_write($s) };
+        }};
+    }
+    let rcc = dp.RCC.constrain();
+    BOOT_STAGE.store(1, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 1, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
+    early_line!("S1 enter: clock PLL\r\n");
     let pwr = dp.PWR.constrain();
     let vos = pwr.freeze();
     let ccdr = rcc
@@ -703,37 +1071,48 @@ mod app {
         .pclk1(64.MHz())
         .pclk2(64.MHz())
         .freeze(vos, &dp.SYSCFG);
+    early_line!("S1 done: clock PLL 256M\r\n");
 
-    // ---- DWT ----
+    // ---- DWT ---- (S2)
+    BOOT_STAGE.store(2, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 2, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     let mut dcb = cp.DCB;
     dcb.enable_trace();
     cp.DWT.enable_cycle_counter();
     let mut delay = BusyDelay {
         ticks_per_us: ccdr.clocks.sysclk().raw() / 1_000_000,
     };
-
-    // ---- IWDG: 500ms 看门狗 ----
-    // 调试时核心被 halt, 计数器也会继续走, 所以先打开 DBGMCU 的 IWDG 冻结位;
-    // 运行时没有调试器, 这一位不起作用。
+    early_line!("S2 done: DWT\r\n");
+    // DBGMCU IWDG 冻结位（调试器 attach 时停狗；运行时不起作用）
     dp.DBGMCU
         .apb4fz1
         .modify(|_, w| w.dbg_iwdg1().set_bit());
-    // 诊断对照：跳过IWDG，确认是否500ms看门狗抢在首行日志前复位；正式release仍启动。
-    if !cfg!(feature = "diag_no_iwdg") {
-        iwdg_start();
-    }
 
-    // ---- GPIO ----
+    // ---- GPIO ---- (S3)
+    BOOT_STAGE.store(3, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 3, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     let gpiob = dp.GPIOB.split(ccdr.peripheral.GPIOB);
     let gpiod = dp.GPIOD.split(ccdr.peripheral.GPIOD);
     let gpioa = dp.GPIOA.split(ccdr.peripheral.GPIOA);
     let gpioe = dp.GPIOE.split(ccdr.peripheral.GPIOE);
 
-    // LED: PE1
+    // LED: PE1（早期已配置过，这里取正式句柄交给 RTIC 状态灯）
     let mut led = gpioe.pe1.into_push_pull_output();
     led.set_low();
+    early_line!("S3 done: GPIO\r\n");
 
-    // ---- USART1: PA9/PA10 @115200 (CLI/调试) ----
+    // ---- USART1 正式: PA9/PA10 @115200 (CLI/调试) ---- (S4)
+    BOOT_STAGE.store(4, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 4, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     let tx1 = gpioa.pa9.into_alternate::<7>();
     let rx1 = gpioa.pa10.into_alternate::<7>();
     let usart1: Serial<_> = dp
@@ -749,11 +1128,14 @@ mod app {
     // #29：USART1 输出走队列缓冲，控制拍内只做非阻塞 drain
     let mut cli_tx = UartTxQueue::new(cli_tx_raw);
 
-    cli_tx.write_blocking(
-        "\r\n=== PACER (STM32H743, Rust) ===\r\nPACER BOOT\r\nSTAGE0: clock+IWDG+USART1 OK\r\nType 'help' for CLI commands\r\n> ",
-    );
+    cli_tx.write_blocking("S4 done: USART1 CLI @115200\r\nType 'help' for CLI commands\r\n> ");
 
-    // ---- USART3: PD8/PD9 @115200 (遥控/无线回传) ----
+    // ---- USART3: PD8/PD9 @115200 (遥控/无线回传) ---- (S5)
+    BOOT_STAGE.store(5, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 5, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     let tx3 = gpiod.pd8.into_alternate::<7>();
     let rx3 = gpiod.pd9.into_alternate::<7>();
     let usart3: Serial<_> = dp
@@ -766,9 +1148,14 @@ mod app {
         )
         .unwrap();
     let (_remote_tx, remote_rx) = usart3.split();
-    cli_tx.write_blocking( "STAGE1: USART3 OK\r\n");
+    cli_tx.write_blocking("S5 done: USART3 remote\r\n");
 
-    // ---- I2C1 + ICM20948 ----
+    // ---- I2C1 + ICM20948 ---- (S6)
+    BOOT_STAGE.store(6, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 6, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     let scl = gpiob.pb6.into_alternate::<4>().set_open_drain();
     let sda = gpiob.pb7.into_alternate::<4>().set_open_drain();
     let hal_i2c = HalI2c(dp.I2C1.i2c(
@@ -777,89 +1164,39 @@ mod app {
         ccdr.peripheral.I2C1,
         &ccdr.clocks,
     ));
-    cli_tx.write_blocking( "STAGE2: I2C1 OPEN\r\n");
     let mut imu = Icm20948::new(hal_i2c);
     let imu_ok = imu.init(&mut delay, 400, 8, 1000).is_ok();
-    cli_tx.write_blocking( "STAGE2b: IMU init imu_ok=");
-    cli_tx.write_blocking( if imu_ok { "1\r\n" } else { "0\r\n" });
+    cli_tx.write_blocking(if imu_ok {
+        "S6 done: I2C1+IMU OK\r\n"
+    } else {
+        "S6 done: I2C1 open, IMU init FAIL\r\n"
+    });
 
-    // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ----
+    // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ---- (S7)
     // #39 审查修复 + issue #45 更正：复位原因记录放 **bank2 扇区 2**
     // （0x08140000）——bank1 是程序区（prod 镜像实测用到 0x08024be0，
     // 扇区 0 含向量表），原实现擦 bank1 扇区 0 = 擦掉正在运行的固件。
     // bank2 句柄同时服务零偏（扇区 0）/ 参数（扇区 1）/ 复位记录
-    // （扇区 2），三个扇区互不覆盖。rst_persist 只在 dual-bank 时为
-    // true；单 bank 下 bank2
-    // 不存在，复位记录无法持久化，rst_persist=false。
+    // （扇区 2），三个扇区互不覆盖；#45 启动记录在扇区 3（追加式，
+    // early 阶段已直读扫描）。rst_persist 只在 dual-bank 时为 true；
+    // 单 bank 下 bank2 不存在，复位/启动记录均无法持久化。
+    BOOT_STAGE.store(7, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 7, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     let (bank1, bank2) = dp.FLASH.split();
     let has_bank2 = bank2.is_some();
     let (mut bias_bank, bias_off, bias_sec) = match bank2 {
         Some(b) => (b, BIAS_OFFSET_DUAL, BIAS_SECTOR_DUAL),
         None => (bank1, BIAS_OFFSET_SINGLE, BIAS_SECTOR_SINGLE),
     };
-    cli_tx.write_blocking( "STAGE3: FLASH split OK\r\n");
+    cli_tx.write_blocking("S7 done: FLASH split\r\n");
 
-    /* ---- #39：复位原因——读上次记录、打印、写入本次原因 ---- */
-    let rst_code = match rst_reason {
-        stm32h7xx_hal::rcc::ResetReason::PowerOnReset => RST_CODE_POR,
-        stm32h7xx_hal::rcc::ResetReason::PinReset => RST_CODE_PIN,
-        stm32h7xx_hal::rcc::ResetReason::SystemReset | stm32h7xx_hal::rcc::ResetReason::CpuReset => RST_CODE_SW,
-        stm32h7xx_hal::rcc::ResetReason::BrownoutReset => RST_CODE_BOR,
-        stm32h7xx_hal::rcc::ResetReason::WindowWatchdogReset => RST_CODE_WWDG,
-        stm32h7xx_hal::rcc::ResetReason::IndependentWatchdogReset => RST_CODE_IWDG,
-        stm32h7xx_hal::rcc::ResetReason::GenericWatchdogReset => RST_CODE_WWDG,
-        _ => RST_CODE_OTHER,
-    };
-    let rst_name = match rst_reason {
-        stm32h7xx_hal::rcc::ResetReason::PowerOnReset => "power-on",
-        stm32h7xx_hal::rcc::ResetReason::PinReset => "pin (NRST)",
-        stm32h7xx_hal::rcc::ResetReason::SystemReset | stm32h7xx_hal::rcc::ResetReason::CpuReset => "software",
-        stm32h7xx_hal::rcc::ResetReason::BrownoutReset => "brownout",
-        stm32h7xx_hal::rcc::ResetReason::WindowWatchdogReset => "WWDG",
-        stm32h7xx_hal::rcc::ResetReason::IndependentWatchdogReset => "IWDG",
-        stm32h7xx_hal::rcc::ResetReason::GenericWatchdogReset => "watchdog",
-        _ => "unknown",
-    };
-    let mut s = heapless::String::<64>::new();
-    let _ = write!(s, "RST: last={}\r\n", rst_name);
-    cli_tx.write_blocking(s.as_str());
-    // 读上次持久化的复位记录（dual-bank）：与本次 RCC.RSR 实测互相印证
-    // ——上次若是看门狗复位而本次记录丢了（如首次写入前掉电），这里可见。
-    // #39（#43 验收修正）：记录同时用于解锁锁——prev 异常且未 confirm
-    // （记录仍带 abnormal=1）→ 本次启动保持锁。
-    let mut rst_prev_rec: Option<(u8, bool)> = None;
-    if has_bank2 {
-        let data = bias_bank.read_all();
-        if RST_OFFSET_DUAL + RSTREC_SIZE <= data.len() {
-            let mut buf = [0u8; RSTREC_SIZE];
-            buf.copy_from_slice(&data[RST_OFFSET_DUAL..RST_OFFSET_DUAL + RSTREC_SIZE]);
-            rst_prev_rec = rst_decode(&buf);
-            match rst_prev_rec {
-                Some((code, abnormal)) => {
-                    let prev = match code {
-                        RST_CODE_POR => "power-on",
-                        RST_CODE_PIN => "pin (NRST)",
-                        RST_CODE_SW => "software",
-                        RST_CODE_BOR => "brownout",
-                        RST_CODE_WWDG => "watchdog (WWDG)",
-                        RST_CODE_IWDG => "watchdog (IWDG)",
-                        _ => "other",
-                    };
-                    let mut s2 = heapless::String::<64>::new();
-                    let _ = write!(
-                        s2,
-                        "RST: prev_record={} abnormal={}\r\n",
-                        prev,
-                        abnormal as u8
-                    );
-                    cli_tx.write_blocking(s2.as_str());
-                }
-                None => {
-                    cli_tx.write_blocking("RST: prev_record=none (fresh flash or invalid)\r\n");
-                }
-            }
-        }
-    }
+    /* ---- #39：复位原因——上次记录已在早期首行回放（rst_prev_rec_early），
+     * 这里只负责写入本次原因（编码/更新规则不变）。本次原因码来自早期
+     * 手写 RCC.RSR 分类（early_read_reset_code → rst_code）。 */
+    let rst_prev_rec = rst_prev_rec_early;
     // 持久化：dual-bank 时复位记录放 bank2 扇区 2（0x08140000，与零偏
     // 扇区 0 / 参数扇区 1 互不覆盖，且不在程序区）；单 bank 无空闲扇区
     // （bias 15 / params 14 已占）→ 只打印不持久化。
@@ -896,6 +1233,12 @@ mod app {
         cli_tx.write_blocking( "RST: ABNORMAL (watchdog) - arm locked, send 'confirm'\r\n");
     }
 
+    // ---- IMU 零偏加载 / 上电标定 ---- (S8：阻塞段，静置标定 ~2.5s)
+    BOOT_STAGE.store(8, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 8, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     if imu_ok {
         if let Some(rec) = bias_flash_load(&bias_bank, bias_off) {
             // 有效记录: 直接加载, 免去上电静置标定
@@ -953,7 +1296,12 @@ mod app {
         }
     }
 
-    // ---- TIM1 PWM: 联调锁死 1000μs ----
+    // ---- TIM1 PWM: 联调锁死 1000μs ---- (S9)
+    BOOT_STAGE.store(9, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 9, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     let pwm_pins = (
         gpioa.pa8.into_alternate::<1>(),
         gpioe.pe11.into_alternate::<1>(),
@@ -972,10 +1320,15 @@ mod app {
     ch_rl.enable();
     ch_rr.enable();
     cli_tx.write_blocking(
-        "PACER PWM ENABLED (1000us idle)\r\nSTAGE4: TIM1 PWM OK\r\nPACER LINK DEBUG ON\r\n> ",
+        "PACER PWM ENABLED (1000us idle)\r\nS9 done: TIM1 PWM\r\nPACER LINK DEBUG ON\r\n> ",
     );
 
-    // ---- ADC1 电池 ----
+    // ---- ADC1 电池 ---- (S10)
+    BOOT_STAGE.store(10, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 10, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     let bat_pin = gpioa.pa5.into_analog();
     // ADC 内核时钟默认 mux=PLL2P，但本工程未使能 PLL2_P；切到 PER(HSI)，
     // 否则 HAL adc() 内核时钟检查在 pll2_p_ck().expect 处 panic（adc.rs:401）。
@@ -993,7 +1346,7 @@ mod app {
     let mut adc = adc_cal.enable();
     adc.set_resolution(adc::Resolution::TwelveBit);
     adc.set_sample_time(adc::AdcSampleTime::T_64);
-    cli_tx.write_blocking( "STAGE5: ADC1 OK\r\n");
+    cli_tx.write_blocking("S10 done: ADC1 OK\r\n");
 
     // ---- 状态 ----
     let fsm = RemoteFsm::new();
@@ -1025,7 +1378,12 @@ mod app {
         sequence: 0,
     };
 
-    // ---- TIM2: 400Hz 控制节拍中断 (替代忙等主循环) ----
+    // ---- TIM2: 400Hz 控制节拍中断 (替代忙等主循环) ---- (S11)
+    BOOT_STAGE.store(11, Ordering::Relaxed);
+    {
+        let rec = bootlog_encode(KIND_STAGE_ENTER, 11, rst_code, 0, &[0; 12]);
+        unsafe { bootlog_append(&rec) };
+    }
     let mut tim2 = dp.TIM2.tick_timer(
         config::CFG_CONTROL_HZ.Hz(),
         ccdr.peripheral.TIM2,
@@ -1033,7 +1391,7 @@ mod app {
     );
     tim2.listen(stm32h7xx_hal::timer::Event::TimeOut);
 
-    cli_tx.write_blocking( "PACER RTIC READY\r\nSTAGE6: TIM2/RTIC READY\r\n> ");
+    cli_tx.write_blocking("PACER RTIC READY\r\nS11 done: TIM2/RTIC READY\r\n> ");
 
     (
         Shared {

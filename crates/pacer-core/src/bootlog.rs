@@ -1,0 +1,259 @@
+//! #45 启动记录持久化（纯逻辑，固件启动阶段写 / panic / HardFault 写）
+//!
+//! 与 #39 复位记录（rst_store，bank2 扇区 2 偏移 0）分扇区存放：
+//! 启动记录独占 bank2 扇区 3（0x08160000），扇区内**追加写入**——
+//! 不为记一步擦一次扇区（c-wind #45 更正评论）；写满后整扇区擦除
+//! （本扇区不与 #39 记录共址，擦除无需先搬移其他记录）。
+//!
+//! 记录格式 32B：magic(4) + version(1) + kind(1) + stage(1) + reason(1) +
+//! line(2) + data(12) + reserved(6) + crc32(4)。放 core 是为了格式/扫描
+//! 规则可 host 单测——固件侧只做 Flash 擦写。
+//!
+//! 用途（#45 架构更正评论）：
+//!   - 启动每进入一步写一条 kind=StageEnter（本次复位原因码随行）；
+//!   - panic / HardFault 先写 kind=Panic/HardFault（位置+原文/故障寄存器）
+//!     再尝试串口——"能不能留下证据"不绑在串口初始化成功上；
+//!   - 下一次启动打出首行后，读出最后一条有效记录，打印上次停住点、
+//!     上次复位原因和故障位置。
+
+/// 记录尺寸（字节）
+pub const BOOTLOG_SIZE: usize = 32;
+/// bank2 扇区 3 基址（0x08160000，128KB，不参与链接分配）
+pub const BOOTLOG_SECTOR: u8 = 3;
+/// 扇区内起始偏移（避开扇区头部，留调试余量）
+pub const BOOTLOG_BASE_OFF: usize = 0x40;
+/// bank2 单扇区 128KB；扇区内可用槽数（对齐 32B）
+pub const BOOTLOG_SLOTS: usize = (0x2_0000 - BOOTLOG_BASE_OFF) / BOOTLOG_SIZE;
+
+const BOOTLOG_MAGIC: u32 = 0x4754_4250; // "PBTG" LE
+const BOOTLOG_VERSION: u8 = 1;
+
+/// 记录类型
+pub const KIND_STAGE_ENTER: u8 = 1;
+pub const KIND_STAGE_DONE: u8 = 2;
+pub const KIND_PANIC: u8 = 3;
+pub const KIND_HARDFAULT: u8 = 4;
+
+/// 阶段号（与固件启动步骤对应；0 = 最早，随日志补打）
+pub const STAGE_MIN: u8 = 0;
+pub const STAGE_MAX: u8 = 11;
+
+/// 复用 #39 的复位原因码（RST_CODE_*），直接 use 转出保持单一来源
+pub use crate::rst_store::{
+    RST_CODE_BOR, RST_CODE_IWDG, RST_CODE_OTHER, RST_CODE_PIN, RST_CODE_POR, RST_CODE_SW,
+    RST_CODE_WWDG,
+};
+
+use crate::bias_store::crc32;
+
+/// 一条启动记录（解码后的语义视图）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootLogRec {
+    /// 记录类型（KIND_*）
+    pub kind: u8,
+    /// 阶段号（Panic/HardFault 时为发生时所处的阶段）
+    pub stage: u8,
+    /// 本次复位原因码（RST_CODE_*）
+    pub reason: u8,
+    /// Panic 的行号（HardFault 的 PC 全量在 data，此字段为 0）；其余为 0
+    pub line: u16,
+    /// Panic 原文前 12 字节（不足补 0）/ HardFault 的 PC(4)+HFSR(4)+CFSR(4)；
+    /// 阶段记录为 0
+    pub data: [u8; 12],
+}
+
+/// 编码一条启动记录
+pub fn bootlog_encode(kind: u8, stage: u8, reason: u8, line: u16, data: &[u8; 12]) -> [u8; BOOTLOG_SIZE] {
+    let mut buf = [0u8; BOOTLOG_SIZE];
+    buf[0..4].copy_from_slice(&BOOTLOG_MAGIC.to_le_bytes());
+    buf[4] = BOOTLOG_VERSION;
+    buf[5] = kind;
+    buf[6] = stage;
+    buf[7] = reason;
+    buf[8..10].copy_from_slice(&line.to_le_bytes());
+    buf[10..22].copy_from_slice(data);
+    // buf[22..28] reserved
+    let crc = crc32(&buf[0..28]);
+    buf[28..32].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+/// 解码一条启动记录；magic/版本/CRC/kind/stage 任一无效即 None
+pub fn bootlog_decode(buf: &[u8; BOOTLOG_SIZE]) -> Option<BootLogRec> {
+    if u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != BOOTLOG_MAGIC {
+        return None;
+    }
+    if buf[4] != BOOTLOG_VERSION {
+        return None;
+    }
+    let crc = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]);
+    if crc32(&buf[0..28]) != crc {
+        return None;
+    }
+    let kind = buf[5];
+    if !(KIND_STAGE_ENTER..=KIND_HARDFAULT).contains(&kind) {
+        return None;
+    }
+    if buf[6] > STAGE_MAX {
+        return None;
+    }
+    if buf[7] > RST_CODE_OTHER {
+        return None;
+    }
+    let mut data = [0u8; 12];
+    data.copy_from_slice(&buf[10..22]);
+    Some(BootLogRec {
+        kind,
+        stage: buf[6],
+        reason: buf[7],
+        line: u16::from_le_bytes([buf[8], buf[9]]),
+        data,
+    })
+}
+
+/// 读槽（扇区数据切片 → 对应记录字节）；越界/数据不足返回 None
+fn slot_bytes<'a>(sector: &'a [u8], slot: usize) -> Option<&'a [u8; BOOTLOG_SIZE]> {
+    let off = BOOTLOG_BASE_OFF + slot * BOOTLOG_SIZE;
+    if off + BOOTLOG_SIZE > sector.len() {
+        return None;
+    }
+    let s: &[u8; BOOTLOG_SIZE] = sector[off..off + BOOTLOG_SIZE].try_into().ok()?;
+    Some(s)
+}
+
+/// 扫描追加区：返回 (最后一条有效记录, 下一写入槽位)。
+/// 扫描从前往后找**最后一个** magic/CRC 有效槽——擦除后旧槽是 0xFF，
+/// 未写入槽也是 0xFF，天然终止；有效记录后的 0xFF 槽解码失败即跳过
+/// 直到扫完（防止中间槽损坏导致漏读后面记录）。
+/// 返回 None 表示追加区无有效记录（首次使用或全部无效）。
+pub fn bootlog_scan(sector: &[u8]) -> Option<(BootLogRec, usize)> {
+    let mut last: Option<(BootLogRec, usize)> = None;
+    for slot in 0..BOOTLOG_SLOTS {
+        if let Some(bytes) = slot_bytes(sector, slot) {
+            if let Some(rec) = bootlog_decode(bytes) {
+                last = Some((rec, slot + 1));
+            }
+        } else {
+            break;
+        }
+    }
+    last
+}
+
+/// 下一写入槽是否越界（满）——满了固件整扇区擦除后从头追加
+pub fn bootlog_full(next_slot: usize) -> bool {
+    next_slot >= BOOTLOG_SLOTS
+}
+
+/// HardFault data 打包：PC(4) + HFSR(4) + CFSR(4)
+pub fn hardfault_data(pc: u32, hfsr: u32, cfsr: u32) -> [u8; 12] {
+    let mut d = [0u8; 12];
+    d[0..4].copy_from_slice(&pc.to_le_bytes());
+    d[4..8].copy_from_slice(&hfsr.to_le_bytes());
+    d[8..12].copy_from_slice(&cfsr.to_le_bytes());
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec::Vec;
+    use std::vec;
+
+    fn stage_rec(stage: u8) -> [u8; BOOTLOG_SIZE] {
+        bootlog_encode(KIND_STAGE_ENTER, stage, RST_CODE_POR, 0, &[0; 12])
+    }
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let rec = bootlog_encode(KIND_PANIC, 3, RST_CODE_IWDG, 1234, b"unwrap on No");
+        let d = bootlog_decode(&rec).unwrap();
+        assert_eq!(d.kind, KIND_PANIC);
+        assert_eq!(d.stage, 3);
+        assert_eq!(d.reason, RST_CODE_IWDG);
+        assert_eq!(d.line, 1234);
+        assert_eq!(&d.data[..6], b"unwrap");
+    }
+
+    #[test]
+    fn decode_rejects_corruption() {
+        let mut rec = stage_rec(1);
+        rec[6] = 9; // 破坏 stage 不更新 CRC
+        assert_eq!(bootlog_decode(&rec), None);
+        rec = stage_rec(1);
+        rec[0] = 0xFF; // 破坏 magic（=擦除后的空槽形态之一）
+        assert_eq!(bootlog_decode(&rec), None);
+        // 空槽（0xFF）
+        let erased = [0xFF; BOOTLOG_SIZE];
+        assert_eq!(bootlog_decode(&erased), None);
+    }
+
+    #[test]
+    fn hardfault_data_packs_registers() {
+        let d = hardfault_data(0x0801_2345, 0x4000_0000, 0x0200_0000);
+        assert_eq!(u32::from_le_bytes([d[0], d[1], d[2], d[3]]), 0x0801_2345);
+        let rec = bootlog_encode(KIND_HARDFAULT, 2, RST_CODE_PIN, 0, &d);
+        let dd = bootlog_decode(&rec).unwrap();
+        let pc = u32::from_le_bytes([dd.data[0], dd.data[1], dd.data[2], dd.data[3]]);
+        assert_eq!(pc, 0x0801_2345);
+        let hfsr = u32::from_le_bytes([dd.data[4], dd.data[5], dd.data[6], dd.data[7]]);
+        assert_eq!(hfsr, 0x4000_0000);
+    }
+
+    /// 追加写入后扫描：取最后一条有效记录 + 下一槽位
+    #[test]
+    fn scan_finds_last_valid() {
+        let mut sector = vec![0xFFu8; 0x2_0000];
+        for s in 0..=4u8 {
+            let off = BOOTLOG_BASE_OFF + s as usize * BOOTLOG_SIZE;
+            let rec = stage_rec(s);
+            sector[off..off + BOOTLOG_SIZE].copy_from_slice(&rec);
+        }
+        let (rec, next) = bootlog_scan(&sector).unwrap();
+        assert_eq!(rec.stage, 4, "应取最后一条有效记录");
+        assert_eq!(rec.kind, KIND_STAGE_ENTER);
+        assert_eq!(next, 5, "下一写入槽位");
+    }
+
+    /// 中间槽损坏不阻断后续有效记录的读取
+    #[test]
+    fn scan_skips_corrupt_middle_slot() {
+        let mut sector = vec![0xFFu8; 0x2_0000];
+        for s in 0..=3u8 {
+            let off = BOOTLOG_BASE_OFF + s as usize * BOOTLOG_SIZE;
+            let rec = if s == 2 {
+                // 槽 2 写坏（例如擦写中掉电）：magic 撕裂
+                let mut r = stage_rec(s);
+                r[1] = 0xAB;
+                r
+            } else {
+                stage_rec(s)
+            };
+            sector[off..off + BOOTLOG_SIZE].copy_from_slice(&rec);
+        }
+        let (rec, next) = bootlog_scan(&sector).unwrap();
+        assert_eq!(rec.stage, 3);
+        assert_eq!(next, 4);
+    }
+
+    /// 空扇区（擦除态）扫描返回 None
+    #[test]
+    fn scan_empty_sector_is_none() {
+        let sector = [0xFFu8; 0x2_0000];
+        assert_eq!(bootlog_scan(&sector), None);
+    }
+
+    /// 全零（未初始化 RAM/Flash 残留）也视作无记录
+    #[test]
+    fn scan_zeroed_sector_is_none() {
+        let sector = [0u8; 0x2_0000];
+        assert_eq!(bootlog_scan(&sector), None);
+    }
+
+    /// 写满判定：下一槽位到达槽数上限即满（固件此时整扇区擦除重头追加）
+    #[test]
+    fn full_boundary() {
+        assert!(!bootlog_full(0));
+        assert!(bootlog_full(BOOTLOG_SLOTS));
+    }
+}
