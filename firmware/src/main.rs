@@ -33,7 +33,7 @@ use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState}
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
 use pacer_core::bootlog::{
-    bootlog_encode, bootlog_full, bootlog_scan, hardfault_data, KIND_HARDFAULT, KIND_PANIC,
+    bootlog_encode, bootlog_full, bootlog_next_write_slot, bootlog_scan, hardfault_data, KIND_HARDFAULT, KIND_PANIC,
     KIND_STAGE_ENTER, BOOTLOG_BASE_OFF, BOOTLOG_SECTOR, BOOTLOG_SIZE,
 };
 use pacer_core::rst_store::{
@@ -305,6 +305,13 @@ fn early_delay(cycles: u32) {
 /// BRR 按当前实际时钟算（读 SWS + PPRE2）：HSI=64M / PLL1=256M，
 /// 自适应早期（复位态）与故障补初始化（时钟已配置）两种情形。
 unsafe fn early_usart1_init() {
+    // #45：串口已经打开（UE=1）就直接复用，不重写 BRR/CR1/CR2/CR3——
+    // 故障处理里重配正在使用的串口可能打断已在移位的字节。
+    // 只有 USART1 尚未打开（故障发生在早期 bring-up 之前）才做下面的
+    // 最小初始化；这里只开 GPIOA/USART1 时钟，不碰时钟树（不 freeze）。
+    if (*pac::USART1::ptr()).cr1.read().bits() & 0x1 != 0 {
+        return;
+    }
     let rcc = &*pac::RCC::ptr();
     rcc.ahb4enr.modify(|_, w| w.gpioaen().set_bit());
     rcc.apb2enr.modify(|_, w| w.usart1en().set_bit());
@@ -357,11 +364,16 @@ unsafe fn early_uart_write(s: &str) {
     while usart1.isr.read().tc().bit_is_clear() {}
 }
 
-/// Flash 内存映射直读扫描 #45 启动记录（bank2 扇区 3）
-unsafe fn bootlog_scan_flash() -> Option<(pacer_core::bootlog::BootLogRec, usize)> {
-    let sector =
-        unsafe { core::slice::from_raw_parts(BOOTLOG_ADDR as *const u8, 0x2_0000) };
-    bootlog_scan(sector)
+/// Flash 内存映射直读 #45 启动记录扇区（bank2 扇区 3）
+fn bootlog_sector_flash() -> &'static [u8] {
+    unsafe { core::slice::from_raw_parts(BOOTLOG_ADDR as *const u8, 0x2_0000) }
+}
+
+/// 扫描上次启动记录：返回 (最后一条有效记录, 下一可写槽位)。
+/// 下一可写槽位跳过撕裂/垃圾槽（bootlog_next_write_slot）。
+unsafe fn bootlog_scan_flash() -> (Option<pacer_core::bootlog::BootLogRec>, usize) {
+    let sector = bootlog_sector_flash();
+    (bootlog_scan(sector).map(|(rec, _)| rec), bootlog_next_write_slot(sector))
 }
 
 /// #45：追加写一条启动记录到 bank2 扇区 3。写满整扇区擦除后从头追加
@@ -377,6 +389,13 @@ unsafe fn bootlog_append(rec: &[u8; BOOTLOG_SIZE]) {
         None => return, // 单 bank：无法持久化，只留串口/灯语
     };
     let mut slot = BOOTLOG_SLOT.load(Ordering::Relaxed) as usize;
+    if !bootlog_full(slot) {
+        // 目标槽必须是擦除态；否则（上次写失败/撕裂）跳到后面第一个擦除态槽
+        let next = bootlog_next_write_slot(bootlog_sector_flash());
+        if next > slot {
+            slot = next;
+        }
+    }
     if bootlog_full(slot) {
         iwdg_slow();
         let r = {
@@ -401,7 +420,7 @@ unsafe fn bootlog_append(rec: &[u8; BOOTLOG_SIZE]) {
     }
 }
 
-/// #45 灯语：阶段号快闪 N 次（80ms 亮/80ms 灭），panic/HardFault 用
+/// #45 灯语：阶段号快闪 N+1 次（80ms 亮/80ms 灭），panic/HardFault 用
 /// 另一种节奏（快速双闪）。**只闪一轮**（正常启动继续走）；死循环
 /// （0 字节停住/故障停机）由 boot_led_fault_loop 承担。
 /// 0 字节路径：每次启动早期（串口可能没出来）闪一次上次停住的阶段——
@@ -420,7 +439,8 @@ fn boot_led_show(stage: u8, fault: bool) {
         early_delay(25_000_000);
         return;
     }
-    for _ in 0..(stage as u32).max(1) {
+    // 闪 (阶段号 + 1) 次：阶段 0 闪 1 次，避免"闪 0 次"看不出来
+    for _ in 0..(stage as u32 + 1) {
         early_led(true);
         early_delay(5_000_000); // ~80ms @64MHz
         early_led(false);
@@ -933,17 +953,15 @@ mod app {
     RST_CODE_NOW.store(rst_code, Ordering::Relaxed);
     unsafe { early_pe1_init() };
     // 上次启动记录（#45）与 #39 复位记录：Flash 内存映射直读
-    let prev_bootlog = unsafe { bootlog_scan_flash() };
+    let (prev_bootlog, bootlog_next) = unsafe { bootlog_scan_flash() };
     let rst_prev_rec_early: Option<(u8, bool)> = unsafe {
         let buf = core::slice::from_raw_parts(RST39_ADDR as *const u8, RSTREC_SIZE);
         let mut arr = [0u8; RSTREC_SIZE];
         arr.copy_from_slice(buf);
         rst_decode(&arr)
     };
-    // 初始化追加写槽位：上次记录之后继续追加
-    if let Some((_, next)) = prev_bootlog {
-        BOOTLOG_SLOT.store(next as u16, Ordering::Relaxed);
-    }
+    // 初始化追加写槽位：上次记录之后继续追加（跳过撕裂槽）
+    BOOTLOG_SLOT.store(bootlog_next as u16, Ordering::Relaxed);
     // 首行：PACER BOOT + 本次复位原因 + 上次停住点/故障位置
     unsafe { early_usart1_init() };
     unsafe {
@@ -961,7 +979,8 @@ mod app {
         let _ = write!(s, "RST: now={}\r\n", rst_name);
         early_uart_write(s.as_str());
         // #45：回放上次停住点（Flash 保留记录，掉电后仍在）
-        if let Some((rec, _)) = prev_bootlog {
+        if let Some(rec) = prev_bootlog {
+            let rec = &rec;
             let kind_name = match rec.kind {
                 KIND_STAGE_ENTER => "STAGE",
                 KIND_PANIC => "PANIC",
@@ -1033,7 +1052,7 @@ mod app {
     // 唯一可见的"停在哪一步"（启动循环卡在同一阶段会重复同样闪烁）。
     // 在 IWDG 启动之前闪，不受 500ms 看门狗约束。
     match prev_bootlog {
-        Some((rec, _)) => {
+        Some(rec) => {
             boot_led_show(
                 rec.stage,
                 rec.kind == KIND_PANIC || rec.kind == KIND_HARDFAULT,
@@ -1079,6 +1098,7 @@ mod app {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 2, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    early_line!("S2 enter: DWT\r\n");
     let mut dcb = cp.DCB;
     dcb.enable_trace();
     cp.DWT.enable_cycle_counter();
@@ -1097,6 +1117,7 @@ mod app {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 3, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    early_line!("S3 enter: GPIO\r\n");
     let gpiob = dp.GPIOB.split(ccdr.peripheral.GPIOB);
     let gpiod = dp.GPIOD.split(ccdr.peripheral.GPIOD);
     let gpioa = dp.GPIOA.split(ccdr.peripheral.GPIOA);
@@ -1113,6 +1134,7 @@ mod app {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 4, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    early_line!("S4 enter: USART1 CLI\r\n");
     let tx1 = gpioa.pa9.into_alternate::<7>();
     let rx1 = gpioa.pa10.into_alternate::<7>();
     let usart1: Serial<_> = dp
@@ -1136,6 +1158,7 @@ mod app {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 5, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    cli_tx.write_blocking("S5 enter: USART3 remote\r\n");
     let tx3 = gpiod.pd8.into_alternate::<7>();
     let rx3 = gpiod.pd9.into_alternate::<7>();
     let usart3: Serial<_> = dp
@@ -1156,6 +1179,7 @@ mod app {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 6, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    cli_tx.write_blocking("S6 enter: I2C1+IMU\r\n");
     let scl = gpiob.pb6.into_alternate::<4>().set_open_drain();
     let sda = gpiob.pb7.into_alternate::<4>().set_open_drain();
     let hal_i2c = HalI2c(dp.I2C1.i2c(
@@ -1185,6 +1209,7 @@ mod app {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 7, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    cli_tx.write_blocking("S7 enter: FLASH split\r\n");
     let (bank1, bank2) = dp.FLASH.split();
     let has_bank2 = bank2.is_some();
     let (mut bias_bank, bias_off, bias_sec) = match bank2 {
@@ -1220,6 +1245,9 @@ mod app {
     // 之后记录恢复"每次上电更新"）。 */
     let rst_rec: [u8; RSTREC_SIZE] =
         rst_next_record(rst_prev_rec, rst_code, rst_was_abnormal);
+    // #45 阶段日志：#39 记录擦写（扇区擦除 ~1s）也要有进入/完成行，
+    // 否则卡在这里时最后一行停在 S7 done，看不出卡在复位记录擦写
+    cli_tx.write_blocking("#39 rst record enter\r\n");
     if has_bank2 {
         iwdg_slow();
         {
@@ -1229,6 +1257,7 @@ mod app {
         }
         iwdg_restore();
     }
+    cli_tx.write_blocking("#39 rst record done\r\n");
     if rst_was_abnormal {
         cli_tx.write_blocking( "RST: ABNORMAL (watchdog) - arm locked, send 'confirm'\r\n");
     }
@@ -1239,6 +1268,7 @@ mod app {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 8, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    cli_tx.write_blocking("S8 enter: IMU bias load/calib\r\n");
     if imu_ok {
         if let Some(rec) = bias_flash_load(&bias_bank, bias_off) {
             // 有效记录: 直接加载, 免去上电静置标定
@@ -1296,12 +1326,15 @@ mod app {
         }
     }
 
+    cli_tx.write_blocking("S8 done: IMU bias/params\r\n");
+
     // ---- TIM1 PWM: 联调锁死 1000μs ---- (S9)
     BOOT_STAGE.store(9, Ordering::Relaxed);
     {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 9, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    cli_tx.write_blocking("S9 enter: TIM1 PWM\r\n");
     let pwm_pins = (
         gpioa.pa8.into_alternate::<1>(),
         gpioe.pe11.into_alternate::<1>(),
@@ -1329,6 +1362,7 @@ mod app {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 10, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    cli_tx.write_blocking("S10 enter: ADC1 battery\r\n");
     let bat_pin = gpioa.pa5.into_analog();
     // ADC 内核时钟默认 mux=PLL2P，但本工程未使能 PLL2_P；切到 PER(HSI)，
     // 否则 HAL adc() 内核时钟检查在 pll2_p_ck().expect 处 panic（adc.rs:401）。
@@ -1384,6 +1418,7 @@ mod app {
         let rec = bootlog_encode(KIND_STAGE_ENTER, 11, rst_code, 0, &[0; 12]);
         unsafe { bootlog_append(&rec) };
     }
+    cli_tx.write_blocking("S11 enter: TIM2/RTIC\r\n");
     let mut tim2 = dp.TIM2.tick_timer(
         config::CFG_CONTROL_HZ.Hz(),
         ccdr.peripheral.TIM2,

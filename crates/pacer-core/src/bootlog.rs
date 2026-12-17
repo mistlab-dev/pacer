@@ -145,6 +145,31 @@ pub fn bootlog_full(next_slot: usize) -> bool {
     next_slot >= BOOTLOG_SLOTS
 }
 
+/// 槽是否仍为擦除态（全 0xFF，从未被编程）
+fn slot_erased(bytes: &[u8; BOOTLOG_SIZE]) -> bool {
+    bytes.iter().all(|&b| b == 0xFF)
+}
+
+/// 下一可写槽位：从最后一条有效记录之后开始，跳过所有**非擦除态**的槽
+/// （写入中掉电/复位留下的撕裂槽、垃圾槽——H7 同一 32B flash word 不能
+/// 二次编程，且带 ECC，重写会失败或触发 ECC 错误），返回第一个全 0xFF 槽。
+/// 返回 BOOTLOG_SLOTS 表示其后没有可写槽（满，需整扇区擦除）。
+/// 无有效记录时从槽 0 开始找。
+pub fn bootlog_next_write_slot(sector: &[u8]) -> usize {
+    let mut slot = match bootlog_scan(sector) {
+        Some((_, next)) => next,
+        None => 0,
+    };
+    while slot < BOOTLOG_SLOTS {
+        match slot_bytes(sector, slot) {
+            Some(bytes) if slot_erased(bytes) => return slot,
+            Some(_) => slot += 1,
+            None => break,
+        }
+    }
+    BOOTLOG_SLOTS
+}
+
 /// HardFault data 打包：PC(4) + HFSR(4) + CFSR(4)
 pub fn hardfault_data(pc: u32, hfsr: u32, cfsr: u32) -> [u8; 12] {
     let mut d = [0u8; 12];
@@ -157,7 +182,6 @@ pub fn hardfault_data(pc: u32, hfsr: u32, cfsr: u32) -> [u8; 12] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec::Vec;
     use std::vec;
 
     fn stage_rec(stage: u8) -> [u8; BOOTLOG_SIZE] {
@@ -248,6 +272,45 @@ mod tests {
     fn scan_zeroed_sector_is_none() {
         let sector = [0u8; 0x2_0000];
         assert_eq!(bootlog_scan(&sector), None);
+    }
+
+    /// 撕裂槽（写入中掉电）：下一可写槽跳过它，落到后面第一个擦除态槽
+    #[test]
+    fn next_slot_skips_torn_tail() {
+        let mut sector = vec![0xFFu8; 0x2_0000];
+        for s in 0..=2u8 {
+            let off = BOOTLOG_BASE_OFF + s as usize * BOOTLOG_SIZE;
+            sector[off..off + BOOTLOG_SIZE].copy_from_slice(&stage_rec(s));
+        }
+        // 槽 3 撕裂：部分字节已编程但 CRC 无效
+        let off3 = BOOTLOG_BASE_OFF + 3 * BOOTLOG_SIZE;
+        sector[off3] = 0x50;
+        sector[off3 + 1] = 0x42;
+        assert_eq!(bootlog_next_write_slot(&sector), 4);
+        // 正常追加：紧跟最后一条
+        sector[off3] = 0xFF;
+        sector[off3 + 1] = 0xFF;
+        assert_eq!(bootlog_next_write_slot(&sector), 3);
+    }
+
+    /// 无有效记录：擦除态 → 0；开头有垃圾槽 → 跳到第一个擦除态槽
+    #[test]
+    fn next_slot_without_valid_record() {
+        let sector = vec![0xFFu8; 0x2_0000];
+        assert_eq!(bootlog_next_write_slot(&sector), 0);
+        let mut sector = vec![0xFFu8; 0x2_0000];
+        sector[BOOTLOG_BASE_OFF] = 0x00;
+        assert_eq!(bootlog_next_write_slot(&sector), 1);
+    }
+
+    /// 末尾之后没有擦除态槽 → 返回 BOOTLOG_SLOTS（满）
+    #[test]
+    fn next_slot_full_when_no_erased_left() {
+        let mut sector = vec![0x00u8; 0x2_0000];
+        let off = BOOTLOG_BASE_OFF + 5 * BOOTLOG_SIZE;
+        sector[off..off + BOOTLOG_SIZE].copy_from_slice(&stage_rec(5));
+        assert_eq!(bootlog_next_write_slot(&sector), BOOTLOG_SLOTS);
+        assert!(bootlog_full(bootlog_next_write_slot(&sector)));
     }
 
     /// 写满判定：下一槽位到达槽数上限即满（固件此时整扇区擦除重头追加）
