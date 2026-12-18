@@ -188,7 +188,7 @@ mod tests {
 
     fn gga(lat: &str, lon: &str, quality: u8) -> heapless::String<160> {
         sentence(&format!(
-            "GPGGA,123519,{},{},{},{},W,{},08,0.9,545.4,M,46.9,M,,*",
+            "GPGGA,123519,{},{},{},{},{},08,0.9,545.4,M,46.9,M,,*",
             lat, "N", lon, "E", quality
         ))
     }
