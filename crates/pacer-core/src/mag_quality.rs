@@ -337,7 +337,7 @@ mod tests {
     fn rotation_does_not_trip_jump_check() {
         let mut q = MagQuality::new(MagQualityConfig::default());
         // 机体绕 z 转弯：水平分量方向转、模长不变
-        let mut mag = Vec3::new(300.0, 100.0, 200.0); // 模长 ~374
+        let mut mag;
         let mut last_ok = false;
         for i in 0..800 {
             let ang = (i as f32) * 0.05;
