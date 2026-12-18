@@ -155,8 +155,11 @@ impl PosBoundary {
                         self.last_frame = Some(((lp.x, lp.y), now_us));
                         let (vx, vy) = match (raw_v, self.last_pos) {
                             (Some((rvx, rvy)), Some((prev, _))) => {
-                                // EMA k = dt_frame/tau，帧距 ~0.1s, tau=0.3s → k≈1/3
-                                let k = 0.33;
+                                // EMA 平滑差分量化抖动：k 取 2/3（等效
+                                // tau≈0.15s）——太慢的平滑给速度环引入
+                                // 大滞后会打出欠阻尼振荡（CI 实测），太
+                                // 快则量化抖动直通；0.1s 帧距下 2/3 折中
+                                let k = 0.66;
                                 (prev.vx + (rvx - prev.vx) * k,
                                  prev.vy + (rvy - prev.vy) * k)
                             }
