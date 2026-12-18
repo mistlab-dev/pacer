@@ -337,8 +337,7 @@ mod tests {
     fn rotation_does_not_trip_jump_check() {
         let mut q = MagQuality::new(MagQualityConfig::default());
         // 机体绕 z 转弯：水平分量方向转、模长不变
-        let n = Vec3::new(300.0, 100.0, 200.0); // 模长 ~374
-        let mut mag = n;
+        let mut mag = Vec3::new(300.0, 100.0, 200.0); // 模长 ~374
         let mut last_ok = false;
         for i in 0..800 {
             let ang = (i as f32) * 0.05;
@@ -355,7 +354,6 @@ mod tests {
         let mut q = MagQuality::new(MagQualityConfig::default());
         let good = Vec3::new(300.0, 100.0, 200.0);
         let bad = Vec3::new(900.0, 0.0, 0.0); // 超带
-        let mut ever_accepted = false;
         // 100ms 周期：80ms 好 + 20ms 坏，循环 10s
         for _ in 0..100 {
             for _ in 0..320 {
@@ -365,7 +363,9 @@ mod tests {
                 q.push(bad, DT);
             }
         }
-        ever_accepted = q.ok();
-        assert!(!ever_accepted, "间歇干扰（坏窗 < reacquire_sec）不得进入融合");
+        assert!(
+            !q.ok(),
+            "间歇干扰（坏窗 < reacquire_sec）不得进入融合"
+        );
     }
 }
