@@ -33,7 +33,7 @@ pub const GPS_LAT0: f32 = 48.0;
 pub const GPS_LON0: f32 = 11.0;
 
 /// 构造一条带校验和的 GGA 语句（合成数据；浮点格式与 NMEA ddmm.mmmm 约定）
-pub fn gga_sentence(lat_deg: f32, lon_deg: f32, quality: u8) -> heapless::String<96> {
+pub fn gga_sentence(lat_deg: f32, lon_deg: f32, quality: u8) -> String {
     // ddmm.mmmmm：lat 2 位度、lon 3 位度
     let lat_abs = lat_deg.abs();
     let lon_abs = lon_deg.abs();
@@ -43,18 +43,12 @@ pub fn gga_sentence(lat_deg: f32, lon_deg: f32, quality: u8) -> heapless::String
     let lon_m = (lon_abs - lon_d as f32) * 60.0;
     let lat_h = if lat_deg >= 0.0 { 'N' } else { 'S' };
     let lon_h = if lon_deg >= 0.0 { 'E' } else { 'W' };
-    let mut body = heapless::String::<88>::new();
-    let _ = core::fmt::write(
-        &mut body,
-        format_args!(
-            "GPGGA,123519,{:02}{:08.5},{},{:03}{:08.5},{},{:02},08,0.9,545.4,M,46.9,M,,",
-            lat_d, lat_m, lat_h, lon_d, lon_m, lon_h, quality
-        ),
+    let body = format!(
+        "GPGGA,123519,{:02}{:08.5},{},{:03}{:08.5},{},{:02},08,0.9,545.4,M,46.9,M,,",
+        lat_d, lat_m, lat_h, lon_d, lon_m, lon_h, quality
     );
     let cs = pacer_core::gps::nmea_checksum(&body);
-    let mut s = heapless::String::<96>::new();
-    let _ = core::fmt::write(&mut s, format_args!("${}*{:02X}\r\n", body, cs));
-    s
+    format!("${}*{:02X}\r\n", body, cs)
 }
 
 /// 满电 4S（12.6V）
@@ -161,8 +155,8 @@ impl Rig {
     /// 坐标从 plant 真值位置（世界平面 m）换算：lat = LAT0 + x/111320，
     /// lon = LON0 + y/(111320·cos lat)（等距柱面近似，与 gps.rs
     /// local_pos_from_fix 同族）。
-    fn gps_bytes(&mut self) -> heapless::Vec<u8, 160> {
-        let mut out = heapless::Vec::new();
+    fn gps_bytes(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
         match self.gps_mode {
             GpsInject::Off => {}
             GpsInject::Silence => {}
@@ -173,7 +167,7 @@ impl Rig {
                     let lon = GPS_LON0
                         + self.plant.pos_y / (111_320.0 * GPS_LON0.cos());
                     let s = gga_sentence(lat, lon, 1);
-                    for &b in s.as_bytes() { let _ = out.push(b); }
+                    out.extend_from_slice(s.as_bytes());
                 }
             }
             GpsInject::ChecksumErr => {
@@ -181,12 +175,12 @@ impl Rig {
                     let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
                     let lon = GPS_LON0
                         + self.plant.pos_y / (111_320.0 * GPS_LON0.cos());
-                    let mut s = gga_sentence(lat, lon, 1).to_string();
+                    let mut s = gga_sentence(lat, lon, 1);
                     // 破坏校验和末位（把两位校验换成 "00"）
                     if let Some(star) = s.rfind('*') {
                         s.replace_range(star + 1.., "00");
                     }
-                    for &b in s.as_bytes() { let _ = out.push(b); }
+                    out.extend_from_slice(s.as_bytes());
                 }
             }
             GpsInject::InvalidFix => {
@@ -195,7 +189,7 @@ impl Rig {
                     let lon = GPS_LON0
                         + self.plant.pos_y / (111_320.0 * GPS_LON0.cos());
                     let s = gga_sentence(lat, lon, 0); // quality=0 无效定位
-                    for &b in s.as_bytes() { let _ = out.push(b); }
+                    out.extend_from_slice(s.as_bytes());
                 }
             }
         }
