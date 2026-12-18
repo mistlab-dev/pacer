@@ -1697,6 +1697,9 @@ pub fn pos_boundary() -> Report {
         r.gps_mode = GpsInject::Normal;
         r.pos_via_boundary = true;
         r.arm_and_takeoff();
+        // 位置环输出目标角，姿态环必须切 Angle 模式（Rate/acro 下
+        // ControlLoop 自动视为飞手接管）
+        r.ctrl.att_ctrl.set_mode(AttMode::Angle);
         r.run(1.0, fly_pose(), true, bat_ok());
         // 位置保持开关（固件 CLI pos on 的等价路径）
         let start = r.pos_boundary.last_pos().expect("有效定位应有位置");
@@ -1725,6 +1728,8 @@ pub fn pos_boundary() -> Report {
         r.gps_mode = GpsInject::Normal;
         r.pos_via_boundary = true;
         r.arm_and_takeoff();
+        // 位置环输出目标角，姿态环必须切 Angle 模式（同上）
+        r.ctrl.att_ctrl.set_mode(AttMode::Angle);
         r.run(1.0, fly_pose(), true, bat_ok());
         let start = r.pos_boundary.last_pos().expect("有效定位应有位置");
         r.ctrl.engage_pos_hold(start.x, start.y);
@@ -1748,7 +1753,8 @@ pub fn pos_boundary() -> Report {
     // ④ 未装定位源：边界不出位置、不开位置保持，与现网一致
     {
         let mut r = Rig::new();
-        r.pos_via_boundary = true; // 边界链路开，但 GPS 未装
+        r.pos_via_boundary = true; // 边界链路开
+        r.pos_on = false; // 未装定位源（硬件未定）
         r.arm_and_takeoff();
         r.run(1.0, fly_pose(), true, bat_ok());
         let not_installed =
