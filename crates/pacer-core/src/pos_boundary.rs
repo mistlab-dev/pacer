@@ -48,11 +48,9 @@ pub struct PosBoundary {
     cfg: PosHealthConfig,
     /// 最近可用位置（含产生时刻 μs）
     last_pos: Option<(PosVel, u64)>,
-    /// 差分速度估计的上一帧（局部坐标, 时刻）
-    last_local: Option<((f32, f32), u64)>,
-    /// 上一帧 fix 坐标（判断"是否新帧"——控制拍会反复喂同一 fix，
-    /// 只有坐标变化才算新定位帧，差分速度才推进）
-    last_fix_seen: Option<(f64, f64)>,
+    /// 上一帧测量（局部坐标, 时刻）：按时间门控去重（控制拍会反复
+    /// 喂同一 fix，帧距 < 0.05s 的喂入不算新测量帧）
+    last_frame: Option<((f32, f32), u64)>,
     /// 最近一次刷新的判定（诊断可见）
     last_status: PosStatus,
     /// 累计不可用拍数（诊断可见：定位无效/太旧/无家点）
@@ -65,8 +63,7 @@ impl PosBoundary {
             installed,
             cfg: PosHealthConfig::default(),
             last_pos: None,
-            last_local: None,
-            last_fix_seen: None,
+            last_frame: None,
             last_status: if installed { PosStatus::NoNewData } else { PosStatus::NotInstalled },
             unhealthy_count: 0,
         }
@@ -84,8 +81,7 @@ impl PosBoundary {
     pub fn set_installed(&mut self, installed: bool) {
         self.installed = installed;
         self.last_pos = None;
-        self.last_local = None;
-        self.last_fix_seen = None;
+        self.last_frame = None;
         self.last_status = if installed { PosStatus::NoNewData } else { PosStatus::NotInstalled };
     }
 
@@ -130,22 +126,22 @@ impl PosBoundary {
             match local {
                 Some(lp) => {
                     // 控制拍会反复喂同一 fix（GPS 帧率低于控制频率）：
-                    // 只有坐标变化才算新定位帧——差分速度按帧推进，
-                    // 旧帧重复喂不更新速度（否则 Δt 恒为拍距、速度
-                    // 永远冻结在 0，速度环失去阻尼）。
-                    let is_new_frame = match self.last_fix_seen {
-                        Some((px, py)) => px != fix.lat_deg || py != fix.lon_deg,
+                    // 按时间门控去重——距上一测量帧 < 0.05s 的喂入不算
+                    // 新测量帧（否则 Δt 恒为拍距 2.5ms，差分速度爆掉）。
+                    let is_new_frame = match self.last_frame {
+                        Some((_, pt_us)) => {
+                            now_us.saturating_sub(pt_us) > 50_000
+                        }
                         None => true,
                     };
                     if is_new_frame {
-                        self.last_fix_seen = Some((fix.lat_deg, fix.lon_deg));
                         // 速度由相邻有效定位差分估计（真实测量，不编造）：
                         // v = Δpos/Δt，帧距 < 0.05s 或 > 2s 不更新（过短是
                         // 重复帧噪声放大，过长差分失真）；毫米级定位量化
                         // 在 0.1s 帧距上折算 ±0.1m/s 抖动，直接进速度环会
                         // 打出抖振——EMA（tau≈0.3s）平滑后给控制层。无基
                         // 线时速度置 0（速度环视为静止，仅影响收敛速度）。
-                        let raw_v = match self.last_local {
+                        let raw_v = match self.last_frame {
                             Some(((px, py), pt_us)) => {
                                 let dt = now_us.saturating_sub(pt_us) as f32 / 1_000_000.0;
                                 if dt > 0.05 && dt < 2.0 {
@@ -156,7 +152,7 @@ impl PosBoundary {
                             }
                             None => None,
                         };
-                        self.last_local = Some(((lp.x, lp.y), now_us));
+                        self.last_frame = Some(((lp.x, lp.y), now_us));
                         let (vx, vy) = match (raw_v, self.last_pos) {
                             (Some((rvx, rvy)), Some((prev, _))) => {
                                 // EMA k = dt_frame/tau，帧距 ~0.1s, tau=0.3s → k≈1/3
