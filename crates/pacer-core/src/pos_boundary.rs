@@ -126,20 +126,33 @@ impl PosBoundary {
                 Some(lp) => {
                     // 速度由相邻有效定位差分估计（真实测量，不编造）：
                     // v = Δpos/Δt，帧距 < 0.05s 或 > 2s 不更新（过短是
-                    // 重复帧噪声放大，过长差分失真），无差分基线时速度
-                    // 置 0（速度环视为静止，仅影响收敛速度不编造运动）
-                    let (vx, vy) = match self.last_local {
+                    // 重复帧噪声放大，过长差分失真）；毫米级定位量化
+                    // 在 0.1s 帧距上折算 ±0.1m/s 抖动，直接进速度环会
+                    // 打出抖振——EMA（tau≈0.3s）平滑后给控制层。无基
+                    // 线时速度置 0（速度环视为静止，仅影响收敛速度）。
+                    let raw_v = match self.last_local {
                         Some(((px, py), pt_us)) => {
                             let dt = now_us.saturating_sub(pt_us) as f32 / 1_000_000.0;
                             if dt > 0.05 && dt < 2.0 {
-                                ((lp.x - px) / dt, (lp.y - py) / dt)
+                                Some(((lp.x - px) / dt, (lp.y - py) / dt))
                             } else {
-                                (0.0, 0.0)
+                                None
                             }
                         }
-                        None => (0.0, 0.0),
+                        None => None,
                     };
                     self.last_local = Some(((lp.x, lp.y), now_us));
+                    let (vx, vy) = match (raw_v, self.last_pos) {
+                        (Some((rvx, rvy)), Some((prev, _))) => {
+                            // EMA k = dt_frame/tau，帧距 ~0.1s, tau=0.3s → k≈1/3
+                            let k = 0.33;
+                            (prev.vx + (rvx - prev.vx) * k,
+                             prev.vy + (rvy - prev.vy) * k)
+                        }
+                        (Some((rvx, rvy)), None) => (rvx, rvy),
+                        (None, Some((prev, _))) => (prev.vx, prev.vy),
+                        (None, None) => (0.0, 0.0),
+                    };
                     self.last_pos = Some((PosVel { x: lp.x, y: lp.y, vx, vy }, now_us));
                     PosStatus::Fresh
                 }
