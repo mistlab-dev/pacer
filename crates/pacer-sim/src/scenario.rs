@@ -3,7 +3,7 @@
 //! 每个场景 = 一架刚体 + 一个 `ControlLoop` + 一段遥控/电池脚本，
 //! 跑完给出 PASS / FAIL 和一句人话结论。
 
-use crate::plant::{synth_sample, Noise, Plant};
+use crate::plant::{synth_sample, MagInject, Noise, Plant};
 use pacer_core::battery::raw_to_voltage;
 use pacer_core::config::*;
 use pacer_core::control::{ControlLoop, TickInput, TickOutput};
@@ -72,6 +72,8 @@ pub struct Rig {
     /// #41：IMU 丢帧注入。true=每 10 拍丢 1 帧（sample=None），
     /// 验证丢帧计数与 IMU 失效判定吃到这些输入。
     pub drop_imu_frames: bool,
+    /// #33：磁环境注入模式（透传给 plant.mag_inj；默认 Off=无磁数据流）
+    pub mag_mode: MagInject,
     tick_count: u32,
 }
 
@@ -102,6 +104,7 @@ impl Rig {
             pos_on: true,
             var_dt: false,
             drop_imu_frames: false,
+            mag_mode: MagInject::Off,
             tick_count: 0,
         }
     }
@@ -132,6 +135,8 @@ impl Rig {
         let rc_fresh = self
             .rc_freshness
             .fresh_at((self.t * 1000.0) as u32);
+        // #33：磁环境注入模式透传给 plant（synth_mag 按 plant.mag_inj 造数）
+        self.plant.mag_inj = self.mag_mode;
         // #41：IMU 丢帧注入（每 10 拍丢 1 帧）
         self.tick_count = self.tick_count.wrapping_add(1);
         let sample = if self.drop_imu_frames && self.tick_count % 10 == 0 {
@@ -139,6 +144,7 @@ impl Rig {
         } else {
             Some(synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise))
         };
+        self.plant.mag_inj = self.mag_mode;
         let tof_mm = if self.tof_on { self.plant.tof_mm(&mut self.noise) } else { None };
         // #17：定位源回灌 plant 真值位置/速度（模拟 GPS/光流），可开关
         let pos = if self.pos_on {
@@ -1421,6 +1427,90 @@ pub fn lostlink_wait_second_entry() -> Report {
     }
 }
 
+/// #33 磁力计数据质量防护：合成磁环境验证脏数据不污染姿态。
+/// 五种磁环境（正常地磁 / 电机干扰 / 未校准偏置 / 卡死 / 异常值）逐一注入：
+/// 脏环境必须被挡在磁融合外（退回陀螺+加计，姿态不被拉歪）；正常地磁
+/// 能稳定融合；干扰撤除后平稳重新融合。合成数据不代表真机已接磁计。
+pub fn mag_quality() -> Report {
+    // 正常地磁基线：静止 2s，正常地磁注入，融合开启且姿态估计稳定
+    let mut r = Rig::new();
+    r.plant.set_attitude(0.0, 0.0);
+    r.mag_mode = MagInject::Normal;
+    r.run(2.0, fly_pose(), true, bat_ok());
+    let fused_normal = r.ctrl.filter.mag_fused();
+    let yaw_normal = r.last.attitude.yaw.abs();
+    let roll_est = r.last.attitude.roll.abs();
+    let pitch_est = r.last.attitude.pitch.abs();
+
+    // 电机/电源强干扰：脏数据被挡在融合外，姿态退回陀螺+加计
+    let mut ri = Rig::new();
+    ri.plant.set_attitude(0.0, 0.0);
+    ri.mag_mode = MagInject::Interference;
+    ri.run(2.0, fly_pose(), true, bat_ok());
+    let fused_interf = ri.ctrl.filter.mag_fused();
+
+    // 未校准偏置：模长被顶出带外 → 不融合
+    let mut rb = Rig::new();
+    rb.plant.set_attitude(0.0, 0.0);
+    rb.mag_mode = MagInject::Bias;
+    rb.run(2.0, fly_pose(), true, bat_ok());
+    let fused_bias = rb.ctrl.filter.mag_fused();
+
+    // 卡死：2s 内数据冻结 → 不融合
+    let mut rs = Rig::new();
+    rs.plant.set_attitude(0.0, 0.0);
+    rs.mag_mode = MagInject::Stuck;
+    rs.run(3.0, fly_pose(), true, bat_ok());
+    let fused_stuck = rs.ctrl.filter.mag_fused();
+
+    // 异常值：偶发野值被挡。野值每 50 拍一发，反复打断"连续可信 1s"
+    // 的重新融合窗口——重复野值环境下磁融合保持退出（保守正确），
+    // 只断言野值拍被计入拒绝。
+    let mut ro = Rig::new();
+    ro.plant.set_attitude(0.0, 0.0);
+    ro.mag_mode = MagInject::Outlier;
+    ro.run(2.0, fly_pose(), true, bat_ok());
+    let rejects_outlier = ro.ctrl.filter.mag_reject_count();
+    let fused_outlier = ro.ctrl.filter.mag_fused();
+
+    // 恢复路径：干扰环境切回正常地磁，reacquire 窗口后平稳重新融合
+    ri.mag_mode = MagInject::Normal;
+    let mut max_yaw_step = 0.0f32;
+    let mut prev_yaw = ri.last.attitude.yaw;
+    let mut refused = true;
+    for _ in 0..1200 {
+        ri.tick(fly_pose(), true, bat_ok());
+        let yaw = ri.last.attitude.yaw;
+        max_yaw_step = max_yaw_step.max((yaw - prev_yaw).abs());
+        prev_yaw = yaw;
+        if ri.ctrl.filter.mag_fused() {
+            refused = false;
+        }
+    }
+
+    let ok = fused_normal
+        && yaw_normal < 30.0
+        && roll_est < 2.0
+        && pitch_est < 2.0
+        && !fused_interf
+        && !fused_bias
+        && !fused_stuck
+        && rejects_outlier > 0
+        && !fused_outlier
+        && !refused
+        && max_yaw_step < 5.0;
+    Report {
+        name: "mag_quality",
+        ok,
+        detail: format!(
+            "正常地磁融合={} yaw={:.1}° R/P估计 {:.2}/{:.2}° | 干扰融合={} | 偏置融合={} | 卡死融合={} | 野值拒绝{}拍(重复野值下融合={}) | 恢复后重新融合={} 单拍最大yaw步长 {:.2}°",
+            fused_normal, yaw_normal, roll_est, pitch_est, fused_interf, fused_bias,
+            fused_stuck, rejects_outlier, fused_outlier, !refused, max_yaw_step
+        ),
+        frames: r.frames,
+    }
+}
+
 pub fn all() -> Vec<fn() -> Report> {
     vec![
         nominal,
@@ -1429,6 +1519,7 @@ pub fn all() -> Vec<fn() -> Report> {
         tilt_shutdown,
         alt_hold,
         tof_dropout,
+        mag_quality,
         battery_low,
         signal_lost,
         lostlink_wait_no_tof,

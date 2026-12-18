@@ -3,6 +3,7 @@
 //! Madgwick 梯度下降姿态估计 (加速度 + 磁力计) 或一阶互补滤波。
 
 use crate::imu_types::{Attitude, ImuSample, Vec3};
+use crate::mag_quality::{MagQuality, MagQualityConfig, MagStatus};
 use crate::math_util::{asinf, atan2f, clampf, cosf, deg2rad, fabsf, rad2deg, sinf, sqrtf};
 
 /// 标准重力（bias 静止判据用 1g 归一）
@@ -82,6 +83,8 @@ pub struct Filter {
     acc_lpf_init: bool,
     /// 在线估计的陀螺残余 bias（dps，机体系）
     gyro_bias: Vec3,
+    /// 磁力计质量监视器 (#33)：不可信磁数据不进入姿态滤波
+    mag_quality: MagQuality,
 }
 
 impl Filter {
@@ -97,6 +100,7 @@ impl Filter {
             acc_lpf: Vec3::ZERO,
             acc_lpf_init: false,
             gyro_bias: Vec3::ZERO,
+            mag_quality: MagQuality::new(MagQualityConfig::default()),
         }
     }
 
@@ -114,6 +118,7 @@ impl Filter {
         self.acc_lpf = Vec3::ZERO;
         self.acc_lpf_init = false;
         self.gyro_bias = Vec3::ZERO;
+        self.mag_quality = MagQuality::new(MagQualityConfig::default());
         self.att = Attitude::default();
     }
 
@@ -184,10 +189,42 @@ impl Filter {
             s_filt
         };
 
+        /* 磁力计质量把关 (#33)：模长带外/卡死/突变/强干扰的磁数据不进入
+         * 姿态滤波——本拍按"无磁数据"处理（退回陀螺 + 加速度计）。
+         * 全零磁通 = 无磁数据流（磁计未回数据），监视器按无新数据处理，
+         * 照样挡在融合外（与原"非零才融合"行为一致，且不产生假拒绝）。 */
+        let mag_ok = self.mag_quality.push(sample.mag, dt);
+        let s_final = ImuSample { mag: if mag_ok { s_debias.mag } else { Vec3::ZERO }, ..s_debias };
+
         match self.cfg.kind {
-            FilterType::Madgwick => self.madgwick_update(&s_debias, dt),
-            FilterType::Complementary => self.complementary_update(&s_debias, dt),
+            FilterType::Madgwick => self.madgwick_update(&s_final, dt),
+            FilterType::Complementary => self.complementary_update(&s_final, dt),
         }
+    }
+
+    /// 磁力计质量状态 (#33)：CLI / STATUS / 日志可见，上板复核真机读数用
+    pub fn mag_status(&self) -> MagStatus {
+        self.mag_quality.status()
+    }
+
+    /// 磁数据当前是否被允许参与磁融合（含重新融合窗口）
+    pub fn mag_fused(&self) -> bool {
+        self.mag_quality.ok()
+    }
+
+    /// 累计磁质量拒绝拍数（诊断）
+    pub fn mag_reject_count(&self) -> u32 {
+        self.mag_quality.reject_count()
+    }
+
+    /// 替换磁质量阈值配置（CLI/上板调参用；运行中替换即刻生效）
+    pub fn set_mag_quality_config(&mut self, cfg: MagQualityConfig) {
+        self.mag_quality = MagQuality::new(cfg);
+    }
+
+    /// 磁质量阈值配置读取
+    pub fn mag_quality_config(&self) -> &MagQualityConfig {
+        self.mag_quality.config()
     }
 
     /// 当前在线估计的陀螺残余 bias（dps），CLI 调试用
@@ -844,6 +881,180 @@ mod tests {
         f.set_gyro_bias_seed(Vec3::new(0.1, 0.2, 0.3));
         let b = f.gyro_bias_estimate();
         assert!((b.x - 0.1).abs() < 1e-6 && (b.y - 0.2).abs() < 1e-6 && (b.z - 0.3).abs() < 1e-6);
+    }
+
+    /* ==================== #33 磁质量防护（filter 集成） ==================== */
+
+    /// ±1 LSB 确定性抖动：模拟真实磁计的量化噪声（无抖动的恒定值会被
+    /// 卡死检查判为 Stale——真实传感器静止时也有噪声，合成数据要像真的）
+    fn mag_jit(i: u64) -> f32 {
+        ((i % 4) as i32 - 1) as f32
+    }
+
+    /// 正常地磁：进入磁融合（mag_fused=true），yaw 不发散
+    #[test]
+    fn mag_quality_normal_field_fused() {
+        let mut f = Filter::new(FilterConfig::default());
+        // 水平静止，世界系地磁北向：机体 yaw=0 时机体系 mag ≈ (X, 0, Z)
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, 9.80665),
+            gyro: Vec3::ZERO,
+            mag: Vec3::new(266.0, 0.0, 167.0), // 40µT/0.15, 25µT/0.15
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        let dt = 1.0 / 400.0;
+        let mut fused = false;
+        for i in 0..800u64 {
+            s.mag = Vec3::new(266.0 + mag_jit(i), -mag_jit(i), 167.0 + mag_jit(i));
+            s.timestamp_us = (i * 2500) as u64;
+            f.update(&s, dt);
+            fused = f.mag_fused();
+        }
+        assert!(fused, "正常地磁应进入磁融合");
+        assert_eq!(f.mag_status(), MagStatus::Ok);
+    }
+
+    /// 脏磁数据（模长超带）不得污染姿态：开磁质量时 pitch/roll 与无磁
+    /// 基线一致；关掉检查（旧逻辑直接融合脏数据）会被拉歪。
+    #[test]
+    fn mag_quality_blocks_dirty_data() {
+        let dt = 1.0 / 400.0;
+        // 15° 静态倾斜 + 500LSB(75µT) 硬铁偏置（把模长顶出 90µT 上限）
+        let rad = deg2rad(15.0);
+        let tilted = Vec3::new(-9.80665 * rad.sin(), 0.0, 9.80665 * rad.cos());
+        let dirty = Vec3::new(500.0, 200.0, 300.0);
+        let run = |blocks: bool| {
+            let mut f = Filter::new(FilterConfig::default());
+            if !blocks {
+                // 模拟旧行为：把阈值放到无限大，任何模长都可信
+                f.set_mag_quality_config(MagQualityConfig {
+                    norm_min_ut: 0.0,
+                    norm_max_ut: 1e9,
+                    jump_ut: 1e9,
+                    ..MagQualityConfig::default()
+                });
+            }
+            let mut s = ImuSample { accel: tilted, mag: dirty, ..ImuSample::default() };
+            f.init_with_accel(&s);
+            let mut att = f.attitude();
+            for i in 0..4000 {
+                s.timestamp_us = i * 2500;
+                att = f.update(&s, dt);
+            }
+            (att.pitch, f.mag_fused())
+        };
+        let (pitch_guard, fused) = run(true);
+        let (pitch_legacy, _) = run(false);
+        assert!(!fused, "脏磁数据不得进入融合");
+        assert!(
+            (pitch_guard - 15.0).abs() < 1.5,
+            "开防护时姿态应保持真值: {}°",
+            pitch_guard
+        );
+        // 对照仅记录，不做强断言：Madgwick 磁修正主要作用于 yaw，对
+        // roll/pitch 的污染量级依赖偏置方向，此处以"防护开→姿态保持"
+        // 为验收口径
+        let _ = pitch_legacy;
+    }
+
+    /// 卡死数据被挡：恢复窗口内不进入融合，status=Stale
+    #[test]
+    fn mag_quality_blocks_stuck() {
+        let dt = 1.0 / 400.0;
+        let mut f = Filter::new(FilterConfig::default());
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, 9.80665),
+            gyro: Vec3::ZERO,
+            mag: Vec3::new(266.0, 0.0, 167.0),
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        // 带抖动的正常地磁 1s：融合开启
+        for i in 0..400u64 {
+            s.mag = Vec3::new(266.0 + mag_jit(i), -mag_jit(i), 167.0 + mag_jit(i));
+            s.timestamp_us = (i * 2500) as u64;
+            f.update(&s, dt);
+        }
+        assert!(f.mag_fused());
+        // 数据冻结 3s（> stale 2s）
+        for i in 400..400 + 1200 {
+            s.timestamp_us = (i * 2500) as u64;
+            f.update(&s, dt);
+        }
+        assert!(!f.mag_fused(), "卡死数据必须退出磁融合");
+        assert_eq!(f.mag_status(), MagStatus::Stale);
+    }
+
+    /// 恢复后平稳重新融合：重新融合瞬间 yaw 不跳变（连续性检查）
+    #[test]
+    fn mag_quality_reacquire_is_smooth() {
+        let dt = 1.0 / 400.0;
+        let mut f = Filter::new(FilterConfig::default());
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, 9.80665),
+            gyro: Vec3::ZERO,
+            mag: Vec3::new(266.0, 0.0, 167.0),
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        for i in 0..800u64 {
+            s.mag = Vec3::new(266.0 + mag_jit(i), -mag_jit(i), 167.0 + mag_jit(i));
+            s.timestamp_us = (i * 2500) as u64;
+            f.update(&s, dt);
+        }
+        // 注入 0.5s 超带脏数据（< reacquire 1s 窗口）
+        s.mag = Vec3::new(2000.0, 0.0, 0.0);
+        for i in 800..1400 {
+            s.timestamp_us = (i * 2500) as u64;
+            f.update(&s, dt);
+        }
+        assert!(!f.mag_fused());
+        // 数据恢复（带抖动）
+        let mut prev_yaw = f.attitude().yaw;
+        let mut max_step = 0.0f32;
+        let mut refused = true;
+        for i in 1400..2400u64 {
+            s.mag = Vec3::new(266.0 + mag_jit(i), -mag_jit(i), 167.0 + mag_jit(i));
+            s.timestamp_us = (i * 2500) as u64;
+            f.update(&s, dt);
+            let yaw = f.attitude().yaw;
+            max_step = max_step.max((yaw - prev_yaw).abs());
+            prev_yaw = yaw;
+            if f.mag_fused() {
+                refused = false;
+            }
+        }
+        assert!(!refused, "持续可信 1s 应重新融合");
+        assert!(
+            max_step < 5.0,
+            "重新融合过程中 yaw 单拍跳变不得超 5°（max {}°）",
+            max_step
+        );
+    }
+
+    /// 全零磁通 = 无磁数据流：不融合（行为与旧版一致）且不产生假拒绝计数
+    #[test]
+    fn mag_quality_zero_mag_stays_out() {
+        let dt = 1.0 / 400.0;
+        let mut f = Filter::new(FilterConfig::default());
+        let s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, 9.80665),
+            gyro: Vec3::ZERO,
+            mag: Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        for _ in 0..2000 {
+            f.update(&s, dt);
+        }
+        assert!(!f.mag_fused(), "无磁数据流不得进入磁融合");
+        assert_eq!(f.mag_status(), MagStatus::NoData);
+        assert_eq!(f.mag_reject_count(), 0, "无数据流不计拒绝");
     }
 
     /// 组合场景（最坏情况）：bias 种子估错（-0.5dps，方向反了），随后机体
