@@ -173,14 +173,22 @@ mod tests {
     use std::format;
     use std::vec::Vec;
 
+    fn hex_char(n: u8) -> char {
+        if n < 10 {
+            (b'0' + n) as char
+        } else {
+            (b'A' + n - 10) as char
+        }
+    }
+
     fn sentence(body: &str) -> heapless::String<160> {
         let cs = nmea_checksum(body);
         let mut s = heapless::String::new();
         s.push('$').ok();
         s.push_str(body).ok();
         s.push('*').ok();
-        s.push((b'0' + ((cs >> 4) & 0x0F)) as char).ok();
-        s.push((b'0' + (cs & 0x0F)) as char).ok();
+        s.push(hex_char((cs >> 4) & 0x0F)).ok();
+        s.push(hex_char(cs & 0x0F)).ok();
         s.push('\r').ok();
         s.push('\n').ok();
         s
