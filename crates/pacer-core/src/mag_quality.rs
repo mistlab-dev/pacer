@@ -294,11 +294,12 @@ mod tests {
     fn stuck_data_rejected() {
         let mut q = MagQuality::new(MagQualityConfig::default());
         let mag = Vec3::new(300.0, 100.0, 200.0);
+        // 先喂 600 拍（1.5s，< stale_sec）：卡死计时已累计但未到窗
         for _ in 0..600 {
             q.push(mag, DT);
         }
         assert!(q.ok());
-        // 从现在起读数冻结：stale_sec=2s = 800 拍后必须被拒
+        // 继续冻结：卡死总时长（前段 1.5s + 本段）满 stale_sec=2s 时必须被拒
         let mut rejected_at = None;
         for i in 0..1200u32 {
             let ok = q.push(mag, DT);
@@ -308,7 +309,15 @@ mod tests {
             }
         }
         let at = rejected_at.expect("卡死数据必须被拒绝");
-        assert!(at >= 700, "卡死判定应在 stale_sec 之后（got {} 拍）", at);
+        // 卡死判定按"冻结持续总时长"计：600 拍(1.5s) + at 拍 ≥ 2.0s
+        // 浮点累计（600×2.5ms）压线不可靠（#43 九审教训），留 2 拍裕量
+        let frozen_s = (600 + at + 2) as f32 * DT;
+        assert!(
+            frozen_s >= 2.0,
+            "卡死判定应在冻结满 stale_sec 之后（at={} 拍，冻结 {:.3}s）",
+            at,
+            frozen_s
+        );
         assert_eq!(q.status(), MagStatus::Stale);
     }
 

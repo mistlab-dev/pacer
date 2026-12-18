@@ -972,8 +972,9 @@ mod tests {
             timestamp_us: 0,
         };
         f.init_with_accel(&s);
-        // 带抖动的正常地磁 1s：融合开启
-        for i in 0..400u64 {
+        // 带抖动的正常地磁 1.5s：融合开启（reacquire 窗 1.0s；400 拍
+        // 正好压线会被浮点累计坑掉——#43 九审教训，不压线）
+        for i in 0..600u64 {
             s.mag = Vec3::new(266.0 + mag_jit(i), -mag_jit(i), 167.0 + mag_jit(i));
             s.timestamp_us = (i * 2500) as u64;
             f.update(&s, dt);

@@ -436,7 +436,8 @@ mod tests {
     #[test]
     fn mag_command() {
         assert_eq!(parse("mag"), Some(CliCmd::Mag));
-        assert_eq!(parse("mag extra"), None);
+        // 无参命令风格与 imu/sysinfo 一致：忽略多余参数
+        assert_eq!(parse("mag extra"), Some(CliCmd::Mag));
     }
 
     #[test]
