@@ -144,6 +144,7 @@ impl Plant {
             mz_b / MAG_UT_PER_LSB,
         )
     }
+}
 
 impl Plant {
     pub fn new() -> Self {
