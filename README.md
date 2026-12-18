@@ -9,7 +9,7 @@ Rust 编写的四旋翼飞控固件：算法层抽成 no_std 纯逻辑库 `pacer
 
 | 项目 | 配置 |
 |---|---|
-| MCU | STM32H743（**板型未确认**：README 曾写 VI、真机诊断记录为 LXB743ZI-P1/STM32H743ZIT6，以哪块板为准待确认，见 issue #31。确认前不要按任何一种写法定新传感器引脚）@ 256 MHz（HSI + PLL），APB 64 MHz |
+| MCU | STM32H743ZI（真机板型：鹿小班 LXB743ZI-P1 / STM32H743ZIT6，issue #31 已确认；后续 ToF、GPS、光流等外设引脚选型按 H743ZI 封装为准）@ 256 MHz（HSI + PLL），APB 64 MHz |
 | IMU | ICM20948，I2C1 PB6/PB7 @ 400 kHz，AD0=0 → `0x68` |
 | ESC | TIM1 四通道 50 Hz，1000–2000 μs：CH1 FL/PA8、CH2 FR/PE11、CH3 RL/PE13、CH4 RR/PE14 |
 | 遥控 | USART3 PD8/PD9 @ 115200（19 B 帧，`0xAA55`） |

@@ -6,7 +6,7 @@
 
 ## 1. 硬件与通路基线（已真机确认）
 
-- 板型/芯片：LXB743ZI-P1，STM32H743ZIT6，Cortex-M7，NVM 2MB。（注：与 README 早期写法 STM32H743VI 不一致，**当前真机板型未最终确认**，两处均不得作为新传感器引脚依据，见 issue #31。）
+- 板型/芯片：LXB743ZI-P1，STM32H743ZIT6，Cortex-M7，NVM 2MB。（注：README 早期写法为 STM32H743VI，与此处不一致；issue #31 已确认真机板型以 STM32H743ZI（LXB743ZI-P1 / STM32H743ZIT6）为准，后续外设引脚按 H743ZI 封装选型。）
 - 串口：CH347T，`COM3`；ROM Bootloader `115200 / 8E1`，用户固件 `115200 / 8N1`。
 - 接线：CH347 TXD1 → PA10(USART1_RX)，CH347 RXD1 → PA9(USART1_TX)，GND ↔ GND；CTS/RTS/NRST 不接，禁止裸接 RTS→NRST。
 - 握手读到：Chip ID `0x450`，BootLoader protocol `3.1`，Device `STM32H7xx`，Cortex-M7。
