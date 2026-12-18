@@ -58,6 +58,7 @@ use pacer_core::mavlink::{
     AttitudeFields, HeartbeatFields, SysStatusFields, PACER_COMPONENT_ID, PACER_SYSTEM_ID,
 };
 use pacer_core::gps_boundary::GpsBoundary;
+use pacer_core::pos_boundary::PosBoundary;
 use rtic::app;
 #[allow(unused_imports)]
 use stm32h7xx_hal::{
@@ -928,6 +929,12 @@ mod app {
         /// 与引脚、不占用调试/遥控串口；控制层 fix.valid=false 时不产生
         /// 可用位置，不做返航动作）
         gps: GpsBoundary,
+        /// #24：水平位置输入边界（未装定位源默认；GPS fix → #27 局部
+        /// 平面坐标 → 既有位置控制。无效定位不产生可用位置，位置保持
+        /// 不打开；CLI pos on/off 切换）
+        pos: PosBoundary,
+        /// #24：位置保持开关（CLI pos on/off；仅在有效定位时 engage）
+        pos_hold_on: bool,
         /// #40：最小飞行记录（RAM 环形，10Hz 采样）
         log_buf: heapless::Vec<LogEntry, 256>,
         /// #40：分批导出进度（log 命令每次只导出 TX 队列能装下的条数，
@@ -1411,6 +1418,9 @@ mod app {
     // #22：GPS/NMEA 输入边界——未装传感器（硬件未定，#22）。接入真实
     // 驱动时把 installed 置 true 并把 NMEA 字节流喂 push_bytes()
     let gps: GpsBoundary = GpsBoundary::new(false);
+    // #24：水平位置输入边界 + 位置保持开关（默认关，未装定位源）
+    let pos: PosBoundary = PosBoundary::new(false);
+    let pos_hold_on: bool = false;
     // #40：最小飞行记录（RAM 环形，满 256 条后丢弃最旧）
     let log_buf: heapless::Vec<LogEntry, 256> = heapless::Vec::new();
     let mav_raw = MAVLinkV2MessageRaw::new();
@@ -1474,6 +1484,8 @@ mod app {
             rc_pending,
             rc_pending_overflow,
             gps,
+            pos,
+            pos_hold_on,
             log_buf,
             log_export_idx,
             mav_raw,
@@ -1492,7 +1504,7 @@ mod app {
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_off, bias_sec,
         imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx, gps], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
+        log_export_idx, gps, pos, pos_hold_on], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -1526,6 +1538,8 @@ mod app {
             log_buf,
             log_export_idx: log_export_idx_ref,
             gps,
+            pos,
+            pos_hold_on: pos_hold_on_ref,
             mav_raw,
             mav_hdr,
             hb_last_tick,
@@ -1543,6 +1557,8 @@ mod app {
         let mut telem_hz: u8 = *telem_hz_ref;
         let mut telem_last_tick: u32 = *telem_last_tick_ref;
         let mut imu_ok: bool = *imu_ok_ref;
+        // #24：位置保持开关（拍尾写回）
+        let mut pos_hold_on: bool = *pos_hold_on_ref;
         // #37：IMU 数据死住检测状态（拍尾写回）
         let mut imu_last_fp: [u32; 6] = *imu_last_fp_ref;
         let mut imu_stale_count: u32 = *imu_stale_count_ref;
@@ -1588,7 +1604,7 @@ mod app {
                     let line: &str = line.as_str();
                     match cli::parse(line) {
                         Some(CliCmd::Help) => cli_tx.push_str(
-                            "\r\nCommands: help status sysinfo imu gps dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
+                            "\r\nCommands: help status sysinfo imu gps pos dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
                         ),
                         Some(CliCmd::Status) => {
                             let a = ctrl.filter.attitude();
@@ -1667,6 +1683,38 @@ mod app {
                                 gps.unhealthy_count()
                             );
                             cli_tx.push_str(s.as_str());
+                        }
+                        Some(CliCmd::Pos { action }) => {
+                            // #24：位置保持开关。engage 仅在有效定位时
+                            // 生效（无定位/不健康时报错不假装有位置）。
+                            match action {
+                                pacer_core::cli::PosAction::Query => {
+                                    let mut s = String::<160>::new();
+                                    let _ = write!(
+                                        s,
+                                        "pos on={} poshold={} src={} rej={}\r\n> ",
+                                        pos_hold_on as u8,
+                                        ctrl.pos_hold.target.is_some() as u8,
+                                        pos.status() as u8,
+                                        pos.unhealthy_count()
+                                    );
+                                    cli_tx.push_str(s.as_str());
+                                }
+                                pacer_core::cli::PosAction::Engage => {
+                                    if pos.status()
+                                        == pacer_core::pos_boundary::PosStatus::Fresh
+                                    {
+                                        pos_hold_on = true;
+                                        cli_tx.push_str("pos hold armed (locks on next fresh fix)\r\n> ");
+                                    } else {
+                                        cli_tx.push_str("[ERR] no valid position, pos hold not set\r\n> ");
+                                    }
+                                }
+                                pacer_core::cli::PosAction::Disengage => {
+                                    pos_hold_on = false;
+                                    cli_tx.push_str("pos hold off\r\n> ");
+                                }
+                            }
                         }
                         Some(CliCmd::Pid) => {
                             // 六组增益
@@ -2480,6 +2528,23 @@ mod app {
         let t_ms = config::ticks_to_ms(tick);
         let remote_fresh = fsm.freshness().on_tick(t_ms);
         let rc = fsm.cmd();
+        // #24：位置样本刷新——GPS 边界的最近 fix（可能无效）喂进位置
+        // 边界；fix 无效或无家点时不产生可用位置（不假装有位置）。
+        // 时间基准用 DWT μs（与 IMU 采集时刻同一时钟源）。
+        let now_us = (cortex_m::peripheral::DWT::cycle_count() as u64) / 256;
+        pos.push_fix(gps.fix(), gps.home(), now_us);
+        // #24：位置保持开关——开且本拍有可用位置时 engage（锁定当前
+        // 位置为目标）；关或无可用位置交回（control 层在 pos=None 时
+        // 自动 disengage，与遥控接管同路径）。
+        if pos_hold_on && ctrl.flight.state == FlightState::Flying {
+            if let Some(pv) = pos.take(now_us) {
+                if ctrl.pos_hold.target.is_none() {
+                    ctrl.engage_pos_hold(pv.x, pv.y);
+                }
+            }
+        } else if ctrl.pos_hold.target.is_some() {
+            ctrl.disengage_pos_hold();
+        }
         let out = ctrl.step(
             TickInput {
                 sample,
@@ -2495,13 +2560,12 @@ mod app {
                 // "没有这个传感器"，不是"这拍没读到"。定高逻辑已就绪，
                 // 接线后把这里换成实测值（无效读数仍传 None）。
                 tof_mm: None,
-                // #37/#24：无定位源（GPS/光流未接，#22/#24）——恒 None。
-                // 位置环逻辑已就绪，定位源接上后换成实测 PosVel。
-                // #43 验收：真机上据此**不会进 Rth**（返航需定位），失联后
-                // 停在 LostLinkWait 悬停等待——这是无返航手段时的正确保守
-                // 行为（不降落、不盲飞），等待期倾斜/低压/IMU 安全链仍生效。
-                // 定位源接入（#22/#24）后此路径自动获得返航能力。
-                pos: None,
+                // #24：水平位置样本（经 PosBoundary 过滤）。未装定位源/
+                // 无新数据/不健康（无效定位、无家点、样本太旧）都是
+                // None——控制层据此不接管位置环、不进 Rth（返航需定位），
+                // 失联后停在 LostLinkWait 悬停等待（保守行为，安全链
+                // 仍生效）。没有有效定位时保持现有降级行为，不假装有位置。
+                pos: pos.take(now_us),
             },
             CONTROL_DT,
         );
@@ -2551,6 +2615,7 @@ mod app {
         *imu_last_fp_ref = imu_last_fp;
         *imu_stale_count_ref = imu_stale_count;
         *rc_pending_overflow_ref = rc_pending_overflow;
+        *pos_hold_on_ref = pos_hold_on;
         // #28：记录本拍耗时（含 queue drain / CLI / 控制闭环全部）
         tick_timing_record(tick_start_cycles);
 

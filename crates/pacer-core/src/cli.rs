@@ -80,6 +80,11 @@ pub enum CliCmd {
     Log,
     /// #22：GPS 输入边界状态查询，命令字 "gps"（上板复核真机读数用）
     Gps,
+    /// #24：水平位置保持开关，命令字 "pos"（查询 / on=锁定当前位置 /
+    /// off=交回遥控；仅有效定位时生效）
+    Pos {
+        action: PosAction,
+    },
     Unknown(heapless::String<24>),
 }
 
@@ -89,6 +94,14 @@ pub enum AltAction {
     Engage,
     Disengage,
     Nudge(f32),
+}
+
+/// #24：位置保持动作（查询 / 打开 / 关闭）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PosAction {
+    Query,
+    Engage,
+    Disengage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +291,20 @@ pub fn parse(line: &str) -> Option<CliCmd> {
             }
         }
         "scan" => Some(CliCmd::Scan),
+        "pos" => {
+            // #24：水平位置保持开关（查询 / on=有效定位时锁定当前位置 /
+            // off=交回遥控）
+            match argv.len() {
+                1 => Some(CliCmd::Pos { action: PosAction::Query }),
+                2 if argv[1] == "on" => Some(CliCmd::Pos { action: PosAction::Engage }),
+                2 if argv[1] == "off" => Some(CliCmd::Pos { action: PosAction::Disengage }),
+                _ => Some(CliCmd::Unknown({
+                    let mut u = heapless::String::new();
+                    let _ = u.push_str("pos");
+                    u
+                })),
+            }
+        }
         "bias" => {
             // bias                          → 查询
             // bias gyro|accel               → 查询单侧
@@ -437,6 +464,16 @@ mod tests {
     fn gps_command() {
         assert_eq!(parse("gps"), Some(CliCmd::Gps));
         assert_eq!(parse("gps extra"), Some(CliCmd::Gps));
+    }
+
+    /// #24：位置保持开关命令
+    #[test]
+    fn pos_command() {
+        assert_eq!(parse("pos"), Some(CliCmd::Pos { action: PosAction::Query }));
+        assert_eq!(parse("pos on"), Some(CliCmd::Pos { action: PosAction::Engage }));
+        assert_eq!(parse("pos off"), Some(CliCmd::Pos { action: PosAction::Disengage }));
+        assert_eq!(parse("pos +0.5"), None);
+        assert_eq!(parse("pos a b"), None);
     }
 
     #[test]
