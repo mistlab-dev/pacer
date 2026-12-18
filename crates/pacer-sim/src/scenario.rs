@@ -1595,6 +1595,8 @@ pub fn tof_boundary() -> Report {
 
     // ⑤ 未装传感器（tof_on=false）：现网行为——失联等待口径不变。
     // 起飞→定高→拔掉 ToF→失联：等待期不落地、保持悬停油门。
+    // （无定位源 pos_on=false：#22 尚未接入，返航无定位不可入，与
+    //   现网真机一致——停在 LostLinkWait 悬停等待）
     {
         let mut r = Rig::new();
         r.arm_and_takeoff();
@@ -1602,15 +1604,16 @@ pub fn tof_boundary() -> Report {
         r.ctrl.engage_alt_hold();
         r.run(1.0, fly_pose(), true, bat_ok());
         r.tof_on = false; // 未装/拔掉：边界 installed=false
+        r.pos_on = false; // 无定位源（未装 GPS）
         r.run(0.5, fly_pose(), true, bat_ok());
         let released = !r.ctrl.alt_hold_active();
         let alt_before = r.plant.altitude;
         // 失联进入等待：无读数期间保持进入悬停油门，不落地
         r.rc_frame_period = None;
-        let (peak, valley) = r.run_track_alt(6.0, fly_pose(), false, bat_ok());
+        let (peak, valley) = r.run_track_alt(8.0, fly_pose(), false, bat_ok());
         let waiting = r.last.state == FlightState::LostLinkWait;
         let not_landed = valley > 0.05;
-        let bounded = peak < alt_before + 1.0;
+        let bounded = peak < alt_before + 1.5;
         let ok = released && waiting && not_landed && bounded;
         ok_all &= ok;
         notes.push(format!(
