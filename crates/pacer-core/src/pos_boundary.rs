@@ -153,9 +153,10 @@ impl PosBoundary {
         self.last_status
     }
 
-    /// 控制拍取用：返回本拍可用位置（None = 未装/无新数据/不健康）。
-    /// 位置样本太旧（距产生时刻 > max_age_s）同样不可用——不拿旧
-    /// 定位假装有位置。
+    /// 控制拍取用（**非消费 peek**）：返回当前可用位置（None = 未装/
+    /// 无新数据/不健康）。位置保持需要逐拍连续反馈，与 ToF 边界的
+    /// "取走即消费"不同——同一位置样本在 max_age 窗内反复可读；样本
+    /// 太旧（距产生时刻 > max_age_s）不可用——不拿旧定位假装有位置。
     pub fn take(&mut self, now_us: u64) -> Option<PosVel> {
         if !self.installed {
             return None;
@@ -201,8 +202,10 @@ mod tests {
         let p = b.take(1_000_000).expect("有效定位应有可用位置");
         assert!((p.x - 11.132).abs() < 0.5, "x=北向 m, got {}", p.x);
         assert!(p.y.abs() < 0.5, "y=东向 m, got {}", p.y);
-        // 同一帧不重复给
-        assert_eq!(b.take(1_000_000), None);
+        // take 是非消费语义（peek）：位置保持需要逐拍连续反馈，与
+        // ToF 的"取走即消费"不同——同一帧在 max_age 窗内反复可读
+        let p2 = b.take(1_000_000).expect("窗内重复取应可用");
+        assert!((p2.x - p.x).abs() < 1e-4);
     }
 
     /// 无效定位：不产生可用位置（#27 约定）
