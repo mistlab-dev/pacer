@@ -78,6 +78,8 @@ pub enum CliCmd {
     Confirm,
     /// #40：导出并清空最小飞行记录（RAM 环形缓冲），命令字 "log"
     Log,
+    /// #22：GPS 输入边界状态查询，命令字 "gps"（上板复核真机读数用）
+    Gps,
     Unknown(heapless::String<24>),
 }
 
@@ -249,6 +251,7 @@ pub fn parse(line: &str) -> Option<CliCmd> {
             }
         }
         "imu" => Some(CliCmd::Imu),
+        "gps" => Some(CliCmd::Gps),
         "sysinfo" => Some(CliCmd::Sysinfo),
         "mem" => Some(CliCmd::Mem),
         "reboot" => Some(CliCmd::Reboot),
@@ -427,6 +430,13 @@ mod tests {
             Some(CliCmd::Unknown(heapless_string("foobar")))
         );
         assert_eq!(parse("  "), None);
+    }
+
+    /// #22：GPS 边界状态查询命令（风格与 imu/mag 一致：忽略多余参数）
+    #[test]
+    fn gps_command() {
+        assert_eq!(parse("gps"), Some(CliCmd::Gps));
+        assert_eq!(parse("gps extra"), Some(CliCmd::Gps));
     }
 
     #[test]
