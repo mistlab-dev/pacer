@@ -169,6 +169,9 @@ impl GpsBoundary {
 mod tests {
     use super::*;
     use crate::gps::nmea_checksum;
+    // no_std crate 的测试里 std 宏/类型需显式引入（lib.rs 已 extern crate std）
+    use std::format;
+    use std::vec::Vec;
 
     fn sentence(body: &str) -> heapless::String<160> {
         let cs = nmea_checksum(body);
@@ -229,13 +232,20 @@ mod tests {
     fn bad_checksum_no_bad_home() {
         let mut b = GpsBoundary::new(true);
         // 位置"漂移很远"的错误坐标 + 故意破坏的校验和
-        let mut s = gga("9912.345", "17959.999", 1).to_string();
-        let last = s.pop().unwrap_or('\n');
-        s.push(if last == '\n' { '\r' } else { '\n' }).ok();
+        // （heapless::String 的 ToString 在 no_std 下需显式 trait，
+        // 这里直接在 heapless::String 上操作末尾字节）
+        let mut s = gga("9912.345", "17959.999", 1);
+        // 去掉句尾 CRLF 再补一行（直接操作 heapless::String，不依赖
+        // 其 ToString/ends_with——no_std 环境下 trait 可用性不同）
+        while s.as_bytes().last() == Some(&b'\n') || s.as_bytes().last() == Some(&b'\r') {
+            s.pop();
+        }
+        s.push('\r').ok();
+        s.push('\n').ok();
         let bytes = s.as_bytes();
         // 破坏校验和字符（倒数第 4 个字节是校验和第二位）
         let n = bytes.len();
-        let mut corrupted = bytes.to_vec();
+        let mut corrupted: Vec<u8> = bytes.to_vec();
         corrupted[n - 4] = b'0';
         assert_eq!(b.push_bytes(&corrupted, 1_000_000), GpsStatus::Unhealthy);
         assert!(!b.fix().valid, "坏帧不得产生有效定位");
