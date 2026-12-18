@@ -1,5 +1,4 @@
-/* STM32H743（2MB Flash @0x08000000, 128KB DTCMRAM @0x20000000, 512KB AXI SRAM @0x24000000）
- * 板型未确认：VITx 与 ZIT6 两种写法并存（README vs 真机诊断记录），确认前不动链接布局与外设引脚（issue #31）。
+/* STM32H743ZIT6（鹿小班 LXB743ZI-P1，issue #31 已确认真机板型；2MB Flash @0x08000000, 128KB DTCMRAM @0x20000000, 512KB AXI SRAM @0x24000000）
  *
  * 存储扇区布局（均不得被程序覆盖）：
  *   dual-bank:  bank2 扇区 0 (0x08100000) IMU 零偏
