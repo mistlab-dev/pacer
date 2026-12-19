@@ -80,6 +80,8 @@ pub enum CliCmd {
     Log,
     /// #22：GPS 输入边界状态查询，命令字 "gps"（上板复核真机读数用）
     Gps,
+    /// #33：磁力计质量状态查询，命令字 "mag"（上板复核真机读数用）
+    Mag,
     Unknown(heapless::String<24>),
 }
 
@@ -252,6 +254,7 @@ pub fn parse(line: &str) -> Option<CliCmd> {
         }
         "imu" => Some(CliCmd::Imu),
         "gps" => Some(CliCmd::Gps),
+        "mag" => Some(CliCmd::Mag),
         "sysinfo" => Some(CliCmd::Sysinfo),
         "mem" => Some(CliCmd::Mem),
         "reboot" => Some(CliCmd::Reboot),
@@ -437,6 +440,14 @@ mod tests {
     fn gps_command() {
         assert_eq!(parse("gps"), Some(CliCmd::Gps));
         assert_eq!(parse("gps extra"), Some(CliCmd::Gps));
+    }
+
+    /// #33：磁质量查询命令
+    #[test]
+    fn mag_command() {
+        assert_eq!(parse("mag"), Some(CliCmd::Mag));
+        // 无参命令风格与 imu/sysinfo 一致：忽略多余参数
+        assert_eq!(parse("mag extra"), Some(CliCmd::Mag));
     }
 
     #[test]

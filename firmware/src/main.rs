@@ -1588,7 +1588,7 @@ mod app {
                     let line: &str = line.as_str();
                     match cli::parse(line) {
                         Some(CliCmd::Help) => cli_tx.push_str(
-                            "\r\nCommands: help status sysinfo imu gps dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
+                            "\r\nCommands: help status sysinfo imu gps mag dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
                         ),
                         Some(CliCmd::Status) => {
                             let a = ctrl.filter.attitude();
@@ -1665,6 +1665,27 @@ mod app {
                                 cs_err,
                                 noise,
                                 gps.unhealthy_count()
+                            );
+                            cli_tx.push_str(s.as_str());
+                        }
+                        Some(CliCmd::Mag) => {
+                            // #33：磁质量状态可见——上板复核真机读数用。
+                            // 只读控制环已有状态，不再推进滤波器。
+                            let mut s = String::<160>::new();
+                            let st = match ctrl.filter.mag_status() {
+                                pacer_core::mag_quality::MagStatus::Ok => "ok",
+                                pacer_core::mag_quality::MagStatus::NormRange => "norm",
+                                pacer_core::mag_quality::MagStatus::Jump => "jump",
+                                pacer_core::mag_quality::MagStatus::Stale => "stale",
+                                pacer_core::mag_quality::MagStatus::NoData => "nodata",
+                            };
+                            let _ = write!(
+                                s,
+                                "mag status={} fused={} rejects={} Y={:.1}\r\n> ",
+                                st,
+                                ctrl.filter.mag_fused() as u8,
+                                ctrl.filter.mag_reject_count(),
+                                ctrl.filter.attitude().yaw
                             );
                             cli_tx.push_str(s.as_str());
                         }
@@ -2443,12 +2464,13 @@ mod app {
         let mut s = String::<160>::new();
         let _ = write!(
             s,
-            "[STATUS] t={} R={} P={} Y={} imu={} bat={:.2}V {} rc={} drops={} fresh={}\r\n",
+            "[STATUS] t={} R={} P={} Y={} imu={} mag={} bat={:.2}V {} rc={} drops={} fresh={}\r\n",
             tick / STATUS_EVERY,
             att.roll as i32,
             att.pitch as i32,
             att.yaw as i32,
             imu_ok as u8,
+            ctrl.filter.mag_status() as u8,
             ctrl.battery_v,
             st_str,
             stats.frame_count,
