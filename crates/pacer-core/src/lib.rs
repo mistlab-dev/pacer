@@ -34,6 +34,7 @@ pub mod position;
 pub mod quad_mixer;
 pub mod remote_fsm;
 pub mod rst_store;
+pub mod sensor_input;
 pub mod telemetry;
 
 pub use altitude::{AltitudeEstimator, AltitudeHold};
@@ -49,4 +50,5 @@ pub use params::{ParamError, Params, PARAM_COUNT, PARAM_TABLE};
 pub use pid::Pid;
 pub use quad_mixer::{MixerConfig, QuadMixer};
 pub use remote_fsm::{RemoteCmd, RemoteFsm, RemoteFreshness};
+pub use sensor_input::{SampleStatus, TofBoundary, TofHealthConfig};
 pub use telemetry::{TelemetryData, TELEM_FRAME_SIZE};

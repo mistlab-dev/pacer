@@ -9,12 +9,26 @@ use pacer_core::config::*;
 use pacer_core::control::{ControlLoop, TickInput, TickOutput};
 use pacer_core::attitude::AttMode;
 use pacer_core::remote_fsm::RemoteFreshness;
+use pacer_core::sensor_input::TofBoundary;
 use pacer_core::gps_boundary::GpsBoundary;
 use pacer_core::flight::{FlightEvent, FlightState, RemoteCmd, SafetyEvent};
 
 pub const DT: f32 = CFG_CONTROL_DT;
 /// 采样记录间隔（拍）
 const RECORD_EVERY: u32 = 40;
+
+/// #16：ToF 注入模式。PerTick=每控制拍一帧（与现网喂法一致，既有
+/// 场景数字不变）；Frame50=50Hz 帧节奏 + 帧间无新数据；Stuck=读数
+/// 冻结；Jump=偶发大幅野值帧；OutOfRange=持续超量程帧。不健康特征
+/// 由 TofBoundary（固件同一实现）判别挡下。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TofInject {
+    PerTick,
+    Frame50,
+    Stuck,
+    Jump,
+    OutOfRange,
+}
 
 /// #22：GPS 注入模式。Off=未装传感器（默认，与现网一致）；Normal=
 /// 10Hz 有效 GGA 流；ChecksumErr=坏校验帧；InvalidFix=quality=0 帧；
@@ -108,6 +122,15 @@ pub struct Rig {
     /// #41：IMU 丢帧注入。true=每 10 拍丢 1 帧（sample=None），
     /// 验证丢帧计数与 IMU 失效判定吃到这些输入。
     pub drop_imu_frames: bool,
+    /// #16：ToF 注入模式。默认 PerTick=每控制拍一帧原始读数（与现网
+    /// 行为一致，既有场景数字不变）；Frame50=50Hz 真实节奏；
+    /// Stuck/Jump/OutOfRange=不健康帧特征，验证边界挡下行为。
+    /// tof_on=false 仍是总开关（Off 语义，未装/无数据流）。
+    pub tof_mode: TofInject,
+    /// #16：ToF 样本输入边界（固件同一实现；installed 跟随 tof_on）
+    pub tof_boundary: TofBoundary,
+    /// #16：Stuck 注入冻结的读数值（切换到 Stuck 模式的首帧锁定）
+    pub stuck_val: Option<u16>,
     /// #22：GPS 注入模式。默认 Off=未装传感器（不喂字节、不解析、
     /// 不记回家点，与现网一致）；Normal=10Hz 有效 GGA 流（坐标由
     /// plant 真值换算）；ChecksumErr=周期性坏校验帧；InvalidFix=
@@ -147,10 +170,62 @@ impl Rig {
             pos_on: true,
             var_dt: false,
             drop_imu_frames: false,
+            tof_mode: TofInject::PerTick,
+            tof_boundary: TofBoundary::new(true),
+            stuck_val: None,
             gps_mode: GpsInject::Off,
             gps_boundary: GpsBoundary::new(false),
             mag_mode: MagInject::Off,
             tick_count: 0,
+        }
+    }
+
+    /// #16：按注入模式生成本拍 ToF 原始帧（可能是不健康特征帧）。
+    /// PerTick=每拍一帧（真值 + ±5mm 噪声，与 plant.tof_mm 同口径）；
+    /// Frame50=50Hz 节奏发帧、其余拍 None；Stuck=首帧后读数冻结；
+    /// Jump=每 80 拍一帧 ±1.5m 野值（正常帧其余照常）；OutOfRange=
+    /// 持续超量程帧（模拟量程沿外/故障常值）。
+    fn tof_raw_frame(&mut self) -> Option<u16> {
+        if !self.tof_on {
+            return None;
+        }
+        let truth_mm = (self.plant.altitude * 1000.0) as i32;
+        match self.tof_mode {
+            TofInject::PerTick => self.plant.tof_mm(&mut self.noise),
+            TofInject::Frame50 => {
+                // 50Hz 帧节奏：8 拍一帧（400Hz 控制 / 8 = 50Hz）
+                if self.tick_count % 8 == 0 {
+                    let mm = truth_mm + 5 * self.noise.next_f32() as i32;
+                    if (40..=4000).contains(&mm) { Some(mm as u16) } else { None }
+                } else {
+                    None
+                }
+            }
+            TofInject::Stuck => {
+                // 冻结：首帧锁定当前真值读数，之后恒定不变（I2C 挂死
+                // 特征——数据不再跟随真实高度）
+                if self.tick_count % 8 == 0 {
+                    if self.stuck_val.is_none() {
+                        self.stuck_val = self.plant.tof_mm(&mut self.noise);
+                    }
+                    self.stuck_val
+                } else {
+                    None
+                }
+            }
+            TofInject::Jump => {
+                // 每 80 拍一帧 ±1.5m 野值（I2C 错读特征），其余拍正常帧
+                if self.tick_count % 80 == 0 {
+                    let mm = truth_mm + 1500;
+                    if (40..=4000).contains(&mm) { Some(mm as u16) } else { None }
+                } else {
+                    self.plant.tof_mm(&mut self.noise)
+                }
+            }
+            TofInject::OutOfRange => {
+                // 持续超量程常值（量程沿外 / 故障常值）
+                if self.tick_count % 8 == 0 { Some(4500) } else { None }
+            }
         }
     }
 
@@ -238,6 +313,17 @@ impl Rig {
         } else {
             Some(synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise))
         };
+        // #16：ToF 原始帧按注入模式生成，喂进样本输入边界（与固件同一
+        // 实现），控制层只吃边界过滤后的读数。tof_on=false = 未装传感器
+        // （边界 installed=false，恒 None）。installed 变化时只改开关位，
+        // 健康状态（last_good/frozen_s）保留。
+        if self.tof_boundary.installed() != self.tof_on {
+            self.tof_boundary.set_installed(self.tof_on);
+        }
+        let now_us = (self.t * 1e6) as u64;
+        let raw_mm = self.tof_raw_frame();
+        self.tof_boundary.push(raw_mm, now_us, now_us);
+        let tof_mm = self.tof_boundary.take();
         // #22：GPS 字节流按注入模式喂进样本边界（与固件同一实现）。
         // gps_mode 切换时同步 installed（Off/Silence=未装语义仅 Off；
         // Silence 是装着但断流）。
@@ -246,9 +332,7 @@ impl Rig {
             self.gps_boundary.set_installed(want_installed);
         }
         let bytes = self.gps_bytes();
-        let now_us = (self.t * 1e6) as u64;
         self.gps_boundary.push_bytes(&bytes, now_us);
-        let tof_mm = if self.tof_on { self.plant.tof_mm(&mut self.noise) } else { None };
         // #17：定位源回灌 plant 真值位置/速度（模拟 GPS/光流），可开关
         let pos = if self.pos_on {
             Some(pacer_core::position::PosVel {
@@ -1530,6 +1614,134 @@ pub fn lostlink_wait_second_entry() -> Report {
     }
 }
 
+/// #16 ToF 样本输入边界：模拟数据注入验证（合成数据，不代表真机已接 ToF）。
+/// 验证：①有效读数能定高；②卡死 / 跳变 / 超量程不健康帧被边界挡下，
+/// 估计器安全降级（交回手动 / 降落按既有口径）；③未装传感器行为与
+/// 现网一致；④失联等待口径不变（无读数保持进入悬停油门，不落地）。
+pub fn tof_boundary() -> Report {
+    let mut notes = Vec::new();
+    let mut ok_all = true;
+
+    // ① 50Hz 帧节奏（真实 ToF 量级）+ 边界：有效读数能定高
+    {
+        let mut r = Rig::new();
+        r.tof_mode = TofInject::Frame50;
+        r.arm_and_takeoff();
+        r.run(0.8, fly_pose(), true, bat_ok());
+        r.ctrl.engage_alt_hold();
+        r.run(4.0, fly_pose(), true, bat_ok());
+        let target = r.ctrl.alt_hold.target;
+        let err = (r.plant.altitude - target).abs();
+        let ok = r.last.alt_hold_active && err < 0.30;
+        ok_all &= ok;
+        notes.push(format!("50Hz帧定高 err={:.2}m {}", err, if ok { "OK" } else { "FAIL" }));
+    }
+
+    // ② 卡死帧被挡：读数冻结后定高交回手动（估计器超时降级），不假装有高度
+    {
+        let mut r = Rig::new();
+        r.arm_and_takeoff();
+        r.run(0.8, fly_pose(), true, bat_ok());
+        r.ctrl.engage_alt_hold();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        // 冻结注入从现在开始（此前 PerTick 正常帧流）
+        r.tof_mode = TofInject::Stuck;
+        let unhealthy0 = r.tof_boundary.unhealthy_count();
+        r.run(2.5, fly_pose(), true, bat_ok());
+        let unhealthy = r.tof_boundary.unhealthy_count();
+        let released = !r.ctrl.alt_hold_active();
+        let still_flying = r.last.state == FlightState::Flying;
+        let ok = unhealthy > unhealthy0 && released && still_flying;
+        ok_all &= ok;
+        notes.push(format!(
+            "卡死帧挡下 拒{}帧 定高交回={} 状态{:?} {}",
+            unhealthy, released, r.last.state,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ③ 跳变野值被挡：定高保持，野值不进入估计器
+    {
+        let mut r = Rig::new();
+        r.arm_and_takeoff();
+        r.run(0.8, fly_pose(), true, bat_ok());
+        r.ctrl.engage_alt_hold();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        // 跳变野值注入从现在开始（此前 PerTick 正常帧流）
+        r.tof_mode = TofInject::Jump;
+        let target = r.ctrl.alt_hold.target;
+        r.run(4.0, fly_pose(), true, bat_ok());
+        let unhealthy = r.tof_boundary.unhealthy_count();
+        let err = (r.plant.altitude - target).abs();
+        let ok = unhealthy > 0 && r.last.alt_hold_active && err < 0.35;
+        ok_all &= ok;
+        notes.push(format!(
+            "跳变帧挡下 拒{}帧 定高偏差{:.2}m {}",
+            unhealthy, err, if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ④ 超量程帧被挡：估计器超时降级，交回手动继续安全飞行
+    {
+        let mut r = Rig::new();
+        r.arm_and_takeoff();
+        r.run(0.8, fly_pose(), true, bat_ok());
+        r.ctrl.engage_alt_hold();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        // 超量程注入从现在开始（此前 PerTick 正常帧流）
+        r.tof_mode = TofInject::OutOfRange;
+        r.run(1.5, fly_pose(), true, bat_ok());
+        let unhealthy = r.tof_boundary.unhealthy_count();
+        let released = !r.ctrl.alt_hold_active();
+        let still_flying = r.last.state == FlightState::Flying;
+        let ok = unhealthy > 0 && released && still_flying;
+        ok_all &= ok;
+        notes.push(format!(
+            "超量程帧挡下 拒{}帧 交回手动={} 状态{:?} {}",
+            unhealthy, released, r.last.state,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ⑤ 未装传感器（tof_on=false）：现网行为——失联等待口径不变。
+    // 起飞→定高→拔掉 ToF→失联：等待期不落地、保持悬停油门。
+    // （无定位源 pos_on=false：#22 尚未接入，返航无定位不可入，与
+    //   现网真机一致——停在 LostLinkWait 悬停等待）
+    {
+        let mut r = Rig::new();
+        r.arm_and_takeoff();
+        r.run(0.8, fly_pose(), true, bat_ok());
+        r.ctrl.engage_alt_hold();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        r.tof_on = false; // 未装/拔掉：边界 installed=false
+        r.pos_on = false; // 无定位源（未装 GPS）
+        r.run(0.5, fly_pose(), true, bat_ok());
+        let released = !r.ctrl.alt_hold_active();
+        let alt_before = r.plant.altitude;
+        // 失联进入等待：无读数期间保持进入悬停油门，不落地
+        r.rc_frame_period = None;
+        let (peak, valley) = r.run_track_alt(8.0, fly_pose(), false, bat_ok());
+        let waiting = r.last.state == FlightState::LostLinkWait;
+        let not_landed = valley > 0.05;
+        let bounded = peak < alt_before + 1.5;
+        let ok = released && waiting && not_landed && bounded;
+        ok_all &= ok;
+        notes.push(format!(
+            "未装+失联等待 交回={} 等待中={} 谷{:.2}m 峰{:.2}m {}",
+            released, waiting, valley, peak,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    let ok = ok_all;
+    Report {
+        name: "tof_boundary",
+        ok,
+        detail: notes.join(" | "),
+        frames: Vec::new(),
+    }
+}
+
 /// #22 GPS 输入边界与回家点：模拟 NMEA 流验证（合成数据，不代表真机
 /// 已接 GPS）。验证：①有效定位流记下起飞点为回家点且不被后续定位
 /// 覆盖；②坏校验帧 / 无效定位帧被挡下，不记错误回家点；③字节流停止
@@ -1753,6 +1965,8 @@ pub fn all() -> Vec<fn() -> Report> {
         tilt_shutdown,
         alt_hold,
         tof_dropout,
+        tof_boundary,
+        gps_boundary,
         mag_quality,
         battery_low,
         signal_lost,
@@ -1771,7 +1985,6 @@ pub fn all() -> Vec<fn() -> Report> {
         lostlink_wait_levels_out,
         remote_freshness,
         timing_input_stress,
-        gps_boundary,
     ]
 }
 
