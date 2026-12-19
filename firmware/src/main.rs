@@ -59,6 +59,7 @@ use mavlink::dialects::common::{
 use pacer_core::mavlink::{
     AttitudeFields, HeartbeatFields, SysStatusFields, PACER_COMPONENT_ID, PACER_SYSTEM_ID,
 };
+use pacer_core::gps_boundary::GpsBoundary;
 use rtic::app;
 #[allow(unused_imports)]
 use stm32h7xx_hal::{
@@ -928,6 +929,11 @@ mod app {
         tof: TofBoundary,
         /// #26：队列溢出丢弃的字节数
         rc_pending_overflow: u32,
+        /// #22：GPS/NMEA 输入边界（未装传感器默认；不解析、不记回家点。
+        /// 真实串口驱动就绪后把 NMEA 字节流喂 push_bytes()——不猜型号
+        /// 与引脚、不占用调试/遥控串口；控制层 fix.valid=false 时不产生
+        /// 可用位置，不做返航动作）
+        gps: GpsBoundary,
         /// #40：最小飞行记录（RAM 环形，10Hz 采样）
         log_buf: heapless::Vec<LogEntry, 256>,
         /// #40：分批导出进度（log 命令每次只导出 TX 队列能装下的条数，
@@ -1408,6 +1414,9 @@ mod app {
     // #26：无线命令字节队列初值
     let rc_pending: heapless::Deque<u8, 160> = heapless::Deque::new();
     let rc_pending_overflow: u32 = 0;
+    // #22：GPS/NMEA 输入边界——未装传感器（硬件未定，#22）。接入真实
+    // 驱动时把 installed 置 true 并把 NMEA 字节流喂 push_bytes()
+    let gps: GpsBoundary = GpsBoundary::new(false);
     // #16：ToF 样本输入边界——未装传感器（硬件未定，#16；接入真实
     // 驱动时把 installed 置 true 并把原始测距帧喂 push()）
     let tof: TofBoundary = TofBoundary::new(false);
@@ -1473,6 +1482,7 @@ mod app {
             imu_stale_count,
             rc_pending,
             rc_pending_overflow,
+            gps,
             tof,
             log_buf,
             log_export_idx,
@@ -1492,7 +1502,7 @@ mod app {
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_off, bias_sec,
         imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx, tof], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
+        log_export_idx, gps, tof], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -1525,6 +1535,7 @@ mod app {
             rc_pending_overflow: rc_pending_overflow_ref,
             log_buf,
             log_export_idx: log_export_idx_ref,
+            gps,
             tof,
             mav_raw,
             mav_hdr,
@@ -1588,7 +1599,7 @@ mod app {
                     let line: &str = line.as_str();
                     match cli::parse(line) {
                         Some(CliCmd::Help) => cli_tx.push_str(
-                            "\r\nCommands: help status sysinfo imu mag dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
+                            "\r\nCommands: help status sysinfo imu gps mag dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
                         ),
                         Some(CliCmd::Status) => {
                             let a = ctrl.filter.attitude();
@@ -1643,6 +1654,30 @@ mod app {
                                     cli_tx.push_str("PACER IMU READ ERR\r\n> ")
                                 }
                             }
+                        }
+                        Some(CliCmd::Gps) => {
+                            // #22：GPS 输入边界状态可见——上板复核真机
+                            // 读数用。只读边界状态，不推进解析。
+                            let st_s = match gps.status() {
+                                pacer_core::gps_boundary::GpsStatus::NotInstalled => "NotInstalled",
+                                pacer_core::gps_boundary::GpsStatus::NoNewData => "NoNewData",
+                                pacer_core::gps_boundary::GpsStatus::Unhealthy => "Unhealthy",
+                                pacer_core::gps_boundary::GpsStatus::Fresh => "Fresh",
+                            };
+                            let mut s = String::<160>::new();
+                            let (sent, cs_err, noise) = gps.stats();
+                            let _ = write!(
+                                s,
+                                "gps status={} valid={} home={} sent={} cserr={} noise={} rej={}\r\n> ",
+                                st_s,
+                                gps.fix().valid as u8,
+                                gps.home().is_some() as u8,
+                                sent,
+                                cs_err,
+                                noise,
+                                gps.unhealthy_count()
+                            );
+                            cli_tx.push_str(s.as_str());
                         }
                         Some(CliCmd::Mag) => {
                             // #33：磁质量状态可见——上板复核真机读数用。

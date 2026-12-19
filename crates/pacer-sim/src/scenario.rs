@@ -10,7 +10,9 @@ use pacer_core::control::{ControlLoop, TickInput, TickOutput};
 use pacer_core::attitude::AttMode;
 use pacer_core::remote_fsm::RemoteFreshness;
 use pacer_core::sensor_input::TofBoundary;
+use pacer_core::gps_boundary::GpsBoundary;
 use pacer_core::flight::{FlightEvent, FlightState, RemoteCmd, SafetyEvent};
+
 pub const DT: f32 = CFG_CONTROL_DT;
 /// 采样记录间隔（拍）
 const RECORD_EVERY: u32 = 40;
@@ -26,6 +28,41 @@ pub enum TofInject {
     Stuck,
     Jump,
     OutOfRange,
+}
+
+/// #22：GPS 注入模式。Off=未装传感器（默认，与现网一致）；Normal=
+/// 10Hz 有效 GGA 流；ChecksumErr=坏校验帧；InvalidFix=quality=0 帧；
+/// Silence=字节流停止。不健康特征由 GpsBoundary（固件同一实现）判别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpsInject {
+    Off,
+    Normal,
+    ChecksumErr,
+    InvalidFix,
+    Silence,
+}
+
+/// #22：模拟 GPS 原点（度）——任意中纬度参考点，仅合成数据用
+pub const GPS_LAT0: f32 = 48.0;
+pub const GPS_LON0: f32 = 11.0;
+
+/// 构造一条带校验和的 GGA 语句（合成数据；浮点格式与 NMEA ddmm.mmmm 约定）
+pub fn gga_sentence(lat_deg: f32, lon_deg: f32, quality: u8) -> String {
+    // ddmm.mmmmm：lat 2 位度、lon 3 位度
+    let lat_abs = lat_deg.abs();
+    let lon_abs = lon_deg.abs();
+    let lat_d = lat_abs as u32;
+    let lon_d = lon_abs as u32;
+    let lat_m = (lat_abs - lat_d as f32) * 60.0;
+    let lon_m = (lon_abs - lon_d as f32) * 60.0;
+    let lat_h = if lat_deg >= 0.0 { 'N' } else { 'S' };
+    let lon_h = if lon_deg >= 0.0 { 'E' } else { 'W' };
+    let body = format!(
+        "GPGGA,123519,{:02}{:08.5},{},{:03}{:08.5},{},{:02},08,0.9,545.4,M,46.9,M,,",
+        lat_d, lat_m, lat_h, lon_d, lon_m, lon_h, quality
+    );
+    let cs = pacer_core::gps::nmea_checksum(&body);
+    format!("${}*{:02X}\r\n", body, cs)
 }
 
 /// 满电 4S（12.6V）
@@ -94,6 +131,13 @@ pub struct Rig {
     pub tof_boundary: TofBoundary,
     /// #16：Stuck 注入冻结的读数值（切换到 Stuck 模式的首帧锁定）
     pub stuck_val: Option<u16>,
+    /// #22：GPS 注入模式。默认 Off=未装传感器（不喂字节、不解析、
+    /// 不记回家点，与现网一致）；Normal=10Hz 有效 GGA 流（坐标由
+    /// plant 真值换算）；ChecksumErr=周期性坏校验帧；InvalidFix=
+    /// quality=0 无效定位帧；Silence=帧流停止。
+    pub gps_mode: GpsInject,
+    /// #22：GPS 样本输入边界（固件同一实现；installed 跟随 gps_mode）
+    pub gps_boundary: GpsBoundary,
     /// #33：磁环境注入模式（透传给 plant.mag_inj；默认 Off=无磁数据流）
     pub mag_mode: MagInject,
     tick_count: u32,
@@ -129,6 +173,8 @@ impl Rig {
             tof_mode: TofInject::PerTick,
             tof_boundary: TofBoundary::new(true),
             stuck_val: None,
+            gps_mode: GpsInject::Off,
+            gps_boundary: GpsBoundary::new(false),
             mag_mode: MagInject::Off,
             tick_count: 0,
         }
@@ -183,6 +229,55 @@ impl Rig {
         }
     }
 
+    /// #22：按注入模式生成本批 NMEA 字节（模拟 GPS 串口流）。
+    /// 坐标从 plant 真值位置（世界平面 m）换算：lat = LAT0 + x/111320，
+    /// lon = LON0 + y/(111320·cos lat)（等距柱面近似，与 gps.rs
+    /// local_pos_from_fix 同族）。
+    fn gps_bytes(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self.gps_mode {
+            GpsInject::Off => {}
+            GpsInject::Silence => {}
+            GpsInject::Normal => {
+                if self.tick_count % 40 == 0 {
+                    // 10Hz GGA：plant 位置 → 度
+                    let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
+                    let lon = GPS_LON0
+                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
+                    let s = gga_sentence(lat, lon, 1);
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            GpsInject::ChecksumErr => {
+                if self.tick_count % 40 == 0 {
+                    let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
+                    let lon = GPS_LON0
+                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
+                    let mut s = gga_sentence(lat, lon, 1).into_bytes();
+                    // 只翻转两位校验和（与原值不同且仍是 ASCII 十六进制），
+                    // 保留句尾 \r\n——解析器收到完整行才走校验失败路径
+                    if let Some(star) = s.iter().rposition(|&b| b == b'*') {
+                        if star + 2 < s.len() {
+                            s[star + 1] = if s[star + 1] == b'0' { b'1' } else { b'0' };
+                            s[star + 2] = if s[star + 2] == b'0' { b'1' } else { b'0' };
+                        }
+                    }
+                    out.extend_from_slice(&s);
+                }
+            }
+            GpsInject::InvalidFix => {
+                if self.tick_count % 40 == 0 {
+                    let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
+                    let lon = GPS_LON0
+                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
+                    let s = gga_sentence(lat, lon, 0); // quality=0 无效定位
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+        out
+    }
+
     /// issue #8：把一帧合法遥控帧在当前时刻喂进共享新鲜度跟踪器。
     /// 与固件调的是同一个 RemoteFreshness 实现（仿真/固件共用判定）。
     pub fn rc_frame(&mut self) {
@@ -229,6 +324,15 @@ impl Rig {
         let raw_mm = self.tof_raw_frame();
         self.tof_boundary.push(raw_mm, now_us, now_us);
         let tof_mm = self.tof_boundary.take();
+        // #22：GPS 字节流按注入模式喂进样本边界（与固件同一实现）。
+        // gps_mode 切换时同步 installed（Off/Silence=未装语义仅 Off；
+        // Silence 是装着但断流）。
+        let want_installed = self.gps_mode != GpsInject::Off;
+        if self.gps_boundary.installed() != want_installed {
+            self.gps_boundary.set_installed(want_installed);
+        }
+        let bytes = self.gps_bytes();
+        self.gps_boundary.push_bytes(&bytes, now_us);
         // #17：定位源回灌 plant 真值位置/速度（模拟 GPS/光流），可开关
         let pos = if self.pos_on {
             Some(pacer_core::position::PosVel {
@@ -1638,6 +1742,126 @@ pub fn tof_boundary() -> Report {
     }
 }
 
+/// #22 GPS 输入边界与回家点：模拟 NMEA 流验证（合成数据，不代表真机
+/// 已接 GPS）。验证：①有效定位流记下起飞点为回家点且不被后续定位
+/// 覆盖；②坏校验帧 / 无效定位帧被挡下，不记错误回家点；③字节流停止
+/// （定位丢失）判不健康、已有回家点保留；④未装传感器不解析不记回家
+/// 点，与现网一致。本议题不做完整返航动作。
+pub fn gps_boundary() -> Report {
+    let mut notes = Vec::new();
+    let mut ok_all = true;
+
+    // ① 10Hz 有效 GGA 流：起飞点记为 home，飞行后仍不覆盖
+    // （status 在帧间是 NoNewData 属正常——断流判定窗 1s > 帧距 0.1s）
+    {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::Normal;
+        r.arm_and_takeoff();
+        let home0 = r.gps_boundary.home();
+        let rej0 = r.gps_boundary.unhealthy_count();
+        r.run(2.0, fly_pose(), true, bat_ok());
+        let home1 = r.gps_boundary.home();
+        let valid = r.gps_boundary.fix().valid;
+        let rej = r.gps_boundary.unhealthy_count();
+        let ok = home0.is_some() && home1 == home0 && valid && rej == rej0;
+        ok_all &= ok;
+        notes.push(format!(
+            "有效流 home={:?} 飞行后不变={} valid={} 拒{}批 {}",
+            home0.map(|h| (h.lat_deg, h.lon_deg)),
+            home1 == home0, valid, rej,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ② 坏校验帧被挡：不记 home、不产生有效定位、计入不健康
+    {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::ChecksumErr;
+        r.arm_and_takeoff();
+        r.run(2.0, fly_pose(), true, bat_ok());
+        let no_home = r.gps_boundary.home().is_none();
+        let invalid = !r.gps_boundary.fix().valid;
+        let unhealthy = r.gps_boundary.unhealthy_count();
+        let ok = no_home && invalid && unhealthy > 0;
+        ok_all &= ok;
+        notes.push(format!(
+            "坏校验帧 home无={} 定位无效={} 拒{}批 {}",
+            no_home, invalid, unhealthy,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ③ 无效定位帧（quality=0）：不记 home、判不健康；随后恢复有效流
+    //    后 home 是首个有效定位（起飞点），断流/无效期间不污染
+    {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::InvalidFix;
+        r.arm_and_takeoff();
+        r.run(2.0, fly_pose(), true, bat_ok());
+        let no_home = r.gps_boundary.home().is_none();
+        let unhealthy = r.gps_boundary.unhealthy_count();
+        // 切回有效流：home 应在首个有效定位时记录
+        r.gps_mode = GpsInject::Normal;
+        r.run(1.0, fly_pose(), true, bat_ok());
+        let home = r.gps_boundary.home();
+        let ok = no_home && unhealthy > 0 && home.is_some();
+        ok_all &= ok;
+        notes.push(format!(
+            "无效帧 home无={} 拒{}批 恢复后 home={:?} {}",
+            no_home, unhealthy,
+            home.map(|h| (h.lat_deg, h.lon_deg)),
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ④ 字节流停止（定位丢失）：判不健康；已记录的回家点保留；
+    // 断流超过 invalid_hold_sec 后 take() 不放行过期定位
+    {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::Normal;
+        r.arm_and_takeoff();
+        let home0 = r.gps_boundary.home();
+        let took_during_stream = r.gps_boundary.take().is_some();
+        r.gps_mode = GpsInject::Silence;
+        r.run(2.0, fly_pose(), true, bat_ok());
+        let unhealthy = r.gps_boundary.unhealthy_count();
+        let still_home = r.gps_boundary.home() == home0 && home0.is_some();
+        // 断流 2s > invalid_hold_sec(1s)：最后一条 fix.valid 仍 true，
+        // 但 take() 必须不再放行过期定位（产品评审 2026-12-19）
+        let expired_rejected = r.gps_boundary.take().is_none();
+        let ok = unhealthy > 0 && still_home && took_during_stream && expired_rejected;
+        ok_all &= ok;
+        notes.push(format!(
+            "断流 拒{}批 home保留={} 流内take={} 断流超时take=None={} {}",
+            unhealthy, still_home, took_during_stream, expired_rejected,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ⑤ 未装传感器（默认）：不解析不记 home，与现网一致
+    {
+        let mut r = Rig::new();
+        r.arm_and_takeoff();
+        r.run(2.0, fly_pose(), true, bat_ok());
+        let no_home = r.gps_boundary.home().is_none();
+        let not_installed = r.gps_boundary.status() == pacer_core::gps_boundary::GpsStatus::NotInstalled;
+        let ok = no_home && not_installed;
+        ok_all &= ok;
+        notes.push(format!(
+            "未装 home无={} 状态NotInstalled={} {}",
+            no_home, not_installed, if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    let ok = ok_all;
+    Report {
+        name: "gps_boundary",
+        ok,
+        detail: notes.join(" | "),
+        frames: Vec::new(),
+    }
+}
+
 /// #33 磁力计数据质量防护：合成磁环境验证脏数据不污染姿态。
 /// 五种磁环境（正常地磁 / 电机干扰 / 未校准偏置 / 卡死 / 异常值）逐一注入：
 /// 脏环境必须被挡在磁融合外（退回陀螺+加计，姿态不被拉歪）；正常地磁
@@ -1742,6 +1966,7 @@ pub fn all() -> Vec<fn() -> Report> {
         alt_hold,
         tof_dropout,
         tof_boundary,
+        gps_boundary,
         mag_quality,
         battery_low,
         signal_lost,
