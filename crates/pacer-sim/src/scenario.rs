@@ -183,7 +183,7 @@ impl Rig {
                             *byte ^= 0xFF;
                         }
                     }
-                    out.extend_from_slice(s.as_bytes());
+                    out.extend_from_slice(&s);
                 }
             }
             GpsInject::InvalidFix => {
