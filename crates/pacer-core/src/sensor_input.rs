@@ -71,6 +71,11 @@ pub struct TofBoundary {
     frozen_s: f32,
     /// 最近一次 push 的判定（诊断可见）
     last_status: SampleStatus,
+    /// 最近一帧原始帧的采集时刻（含被拒帧——帧流是否中断以此判定）
+    last_seen_us: Option<u64>,
+    /// 上一帧是否因量程带被拒（超量程/盲区期间高度可能任意变化，
+    /// 恢复帧不得拿旧 last_good 当参照）
+    last_range_rejected: bool,
     /// 累计不健康帧数（诊断可见）
     unhealthy_count: u32,
 }
@@ -89,6 +94,8 @@ impl TofBoundary {
             last_taken: None,
             frozen_s: 0.0,
             last_status: if installed { SampleStatus::NoNewData } else { SampleStatus::NotInstalled },
+            last_seen_us: None,
+            last_range_rejected: false,
             unhealthy_count: 0,
         }
     }
@@ -105,6 +112,8 @@ impl TofBoundary {
         self.last_good = None;
         self.last_taken = None;
         self.frozen_s = 0.0;
+        self.last_seen_us = None;
+        self.last_range_rejected = false;
         self.last_status = if installed { SampleStatus::NoNewData } else { SampleStatus::NotInstalled };
     }
 
@@ -149,10 +158,12 @@ impl TofBoundary {
         }
 
         // 量程带（盲区 / 超量程：读数不可信判 Unhealthy——帧被挡、
-        // 计入 unhealthy_count；估计器按"没读到"降级）
+        // 计入 unhealthy_count；估计器按"没读到"降级。量程外期间
+        // 高度可能任意变化，恢复帧不得拿旧 last_good 当参照）
         if !(TOF_MIN_MM..=TOF_MAX_MM).contains(&mm) {
             self.unhealthy_count = self.unhealthy_count.wrapping_add(1);
             self.last_status = SampleStatus::Unhealthy;
+            self.last_range_rejected = true;
             return self.last_status;
         }
 
@@ -161,21 +172,25 @@ impl TofBoundary {
             Some((_, pt_us)) => t_us.saturating_sub(pt_us) as f32 / 1_000_000.0,
             None => 0.0,
         };
-        // 断流参照失效：距上一有效帧超过 max_age_s 视为中间已断流
-        // （NoNewData / 超量程 / 丢帧期间高度可能已变化超过 jump_m）。
-        // 重置卡死计时并跳过旧 last_good 的跳变/卡死参照，让恢复后
-        // 首个量程内有效帧重新建立 last_good——否则恢复后的正常读数
-        // 会被旧参照永久拒帧或单帧误判卡死（产品评审 2026-12-19）。
-        let gap_s = match self.last_good {
-            Some((_, pt_us)) => t_us.saturating_sub(pt_us) as f32 / 1_000_000.0,
+        // 参照失效判定（产品评审 2026-12-19）：旧 last_good 距当前帧
+        // 间隔超过 max_age_s 时视为中间已断流。两条失效路径：
+        // ①帧流中断（NoNewData/丢帧超 max_age_s，按帧间隔判定）；
+        // ②上一帧因量程带被拒（超量程/盲区期间高度可能已任意变化）。
+        // 失效时重置 frozen_s=0 并跳过旧 last_good 的跳变/卡死参照，
+        // 恢复后首个量程内有效帧重新建立 last_good——否则恢复后的
+        // 正常读数会被旧参照永久拒帧或单帧误判卡死。
+        let gap_s = match self.last_seen_us {
+            Some(pt_us) => t_us.saturating_sub(pt_us) as f32 / 1_000_000.0,
             None => 0.0,
         };
-        let reference_valid = if gap_s > self.cfg.max_age_s {
+        let reference_valid = if gap_s > self.cfg.max_age_s || self.last_range_rejected {
             self.frozen_s = 0.0;
             false
         } else {
             true
         };
+        self.last_seen_us = Some(t_us);
+        self.last_range_rejected = false;
         if reference_valid {
             if let Some((last_mm, _)) = self.last_good {
                 if dt_s > 0.0 {
