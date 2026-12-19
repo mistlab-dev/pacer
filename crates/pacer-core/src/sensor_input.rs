@@ -148,8 +148,8 @@ impl TofBoundary {
             return self.last_status;
         }
 
-        // 量程带（盲区 / 超量程都是合法物理态 → NoNewData 语义：
-        // 估计器按"没读到"降级，不算传感器故障）
+        // 量程带（盲区 / 超量程：读数不可信判 Unhealthy——帧被挡、
+        // 计入 unhealthy_count；估计器按"没读到"降级）
         if !(TOF_MIN_MM..=TOF_MAX_MM).contains(&mm) {
             self.unhealthy_count = self.unhealthy_count.wrapping_add(1);
             self.last_status = SampleStatus::Unhealthy;
@@ -161,29 +161,46 @@ impl TofBoundary {
             Some((_, pt_us)) => t_us.saturating_sub(pt_us) as f32 / 1_000_000.0,
             None => 0.0,
         };
-        if let Some((last_mm, _)) = self.last_good {
-            if dt_s > 0.0 {
-                if mm == last_mm {
-                    self.frozen_s += dt_s;
-                } else {
-                    self.frozen_s = 0.0;
+        // 断流参照失效：距上一有效帧超过 max_age_s 视为中间已断流
+        // （NoNewData / 超量程 / 丢帧期间高度可能已变化超过 jump_m）。
+        // 重置卡死计时并跳过旧 last_good 的跳变/卡死参照，让恢复后
+        // 首个量程内有效帧重新建立 last_good——否则恢复后的正常读数
+        // 会被旧参照永久拒帧或单帧误判卡死（产品评审 2026-12-19）。
+        let gap_s = match self.last_good {
+            Some((_, pt_us)) => t_us.saturating_sub(pt_us) as f32 / 1_000_000.0,
+            None => 0.0,
+        };
+        let reference_valid = if gap_s > self.cfg.max_age_s {
+            self.frozen_s = 0.0;
+            false
+        } else {
+            true
+        };
+        if reference_valid {
+            if let Some((last_mm, _)) = self.last_good {
+                if dt_s > 0.0 {
+                    if mm == last_mm {
+                        self.frozen_s += dt_s;
+                    } else {
+                        self.frozen_s = 0.0;
+                    }
                 }
             }
-        }
-        if self.frozen_s >= self.cfg.stale_sec {
-            self.unhealthy_count = self.unhealthy_count.wrapping_add(1);
-            self.last_status = SampleStatus::Unhealthy;
-            return self.last_status;
-        }
-
-        // 跳变检查：与上一个有效帧差值过大（I2C 错读/位翻转特征）。
-        // 野值帧丢弃且不清 frozen 计时（传感器还在，只是这帧不可信）。
-        if let Some((last_mm, _)) = self.last_good {
-            let delta = (mm as f32 - last_mm as f32).abs() / 1000.0;
-            if delta > self.cfg.jump_m {
+            if self.frozen_s >= self.cfg.stale_sec {
                 self.unhealthy_count = self.unhealthy_count.wrapping_add(1);
                 self.last_status = SampleStatus::Unhealthy;
                 return self.last_status;
+            }
+
+            // 跳变检查：与上一个有效帧差值过大（I2C 错读/位翻转特征）。
+            // 野值帧丢弃且不清 frozen 计时（传感器还在，只是这帧不可信）。
+            if let Some((last_mm, _)) = self.last_good {
+                let delta = (mm as f32 - last_mm as f32).abs() / 1000.0;
+                if delta > self.cfg.jump_m {
+                    self.unhealthy_count = self.unhealthy_count.wrapping_add(1);
+                    self.last_status = SampleStatus::Unhealthy;
+                    return self.last_status;
+                }
             }
         }
 
@@ -309,5 +326,56 @@ mod tests {
         assert_eq!(b.unhealthy_count(), 0);
         assert_eq!(b.push(Some(1010), 250_000, 250_000), SampleStatus::Fresh);
         assert_eq!(b.take(), Some(1010));
+    }
+
+    /// 断流/超量程超过 max_age_s 后恢复：旧 last_good 不再作参照，
+    /// 高度已变化的恢复帧判 Fresh 且 take() 放行（不永久锁死、不误判卡死）
+    #[test]
+    fn recovery_after_outage_reestablishes_reference() {
+        let mut b = TofBoundary::new(true);
+        // 1.0m 正常读数建立参照
+        assert_eq!(b.push(Some(1000), 0, 0), SampleStatus::Fresh);
+        assert_eq!(b.take(), Some(1000));
+        // 断流超过 max_age_s（0.3s）：期间无帧
+        // 恢复时高度已变为 2.2m（变化 1.2m > jump_m 0.5m）：
+        // 旧参照已失效，新帧必须重新建立 last_good 并判 Fresh
+        assert_eq!(
+            b.push(Some(2200), 400_000, 400_000),
+            SampleStatus::Fresh,
+            "断流超 max_age 后恢复帧不得被旧参照拒绝"
+        );
+        assert_eq!(b.take(), Some(2200));
+        // 后续连续帧照常 Fresh
+        assert_eq!(b.push(Some(2210), 425_000, 425_000), SampleStatus::Fresh);
+        assert_eq!(b.take(), Some(2210));
+
+        // 超量程路径同样触发参照失效：1.0m → 超量程 0.4s → 2.2m 恢复
+        let mut b2 = TofBoundary::new(true);
+        assert_eq!(b2.push(Some(1000), 0, 0), SampleStatus::Fresh);
+        assert_eq!(b2.take(), Some(1000));
+        for i in 1..16u64 {
+            assert_eq!(
+                b2.push(Some(4500), i * 25_000, i * 25_000),
+                SampleStatus::Unhealthy
+            );
+        }
+        assert_eq!(
+            b2.push(Some(2200), 400_000, 400_000),
+            SampleStatus::Fresh,
+            "超量程超 max_age 后恢复帧不得被旧参照拒绝"
+        );
+        assert_eq!(b2.take(), Some(2200));
+
+        // 卡死误判路径：断流超 stale_sec 后首帧恰好回到原高度，
+        // 不得因 dt_s 累计单帧直接误判卡死
+        let mut b3 = TofBoundary::new(true);
+        assert_eq!(b3.push(Some(1000), 0, 0), SampleStatus::Fresh);
+        assert_eq!(b3.take(), Some(1000));
+        assert_eq!(
+            b3.push(Some(1000), 500_000, 500_000),
+            SampleStatus::Fresh,
+            "断流后同值首帧不得单帧误判卡死"
+        );
+        assert_eq!(b3.take(), Some(1000));
     }
 }

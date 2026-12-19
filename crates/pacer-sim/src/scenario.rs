@@ -144,7 +144,7 @@ impl Rig {
         match self.tof_mode {
             TofInject::PerTick => self.plant.tof_mm(&mut self.noise),
             TofInject::Frame50 => {
-                // 50Hz 帧节奏：40 拍一帧（400Hz 控制）
+                // 50Hz 帧节奏：8 拍一帧（400Hz 控制 / 8 = 50Hz）
                 if self.tick_count % 8 == 0 {
                     let mm = truth_mm + 5 * self.noise.next_f32() as i32;
                     if (40..=4000).contains(&mm) { Some(mm as u16) } else { None }
@@ -182,7 +182,8 @@ impl Rig {
 
     /// issue #8：把一帧合法遥控帧在当前时刻喂进共享新鲜度跟踪器。
     /// 与固件调的是同一个 RemoteFreshness 实现（仿真/固件共用判定）。
-    pub fn rc_frame(&mut self) {        let t_ms = (self.t * 1000.0) as u32;
+    pub fn rc_frame(&mut self) {
+        let t_ms = (self.t * 1000.0) as u32;
         self.rc_freshness.note_legal_frame(t_ms);
     }
 
