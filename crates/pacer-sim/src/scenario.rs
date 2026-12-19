@@ -165,7 +165,7 @@ impl Rig {
                     // 10Hz GGA：plant 位置 → 度
                     let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
                     let lon = GPS_LON0
-                        + self.plant.pos_y / (111_320.0 * GPS_LON0.cos());
+                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
                     let s = gga_sentence(lat, lon, 1);
                     out.extend_from_slice(s.as_bytes());
                 }
@@ -174,11 +174,14 @@ impl Rig {
                 if self.tick_count % 40 == 0 {
                     let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
                     let lon = GPS_LON0
-                        + self.plant.pos_y / (111_320.0 * GPS_LON0.cos());
-                    let mut s = gga_sentence(lat, lon, 1);
-                    // 破坏校验和末位（把两位校验换成 "00"）
-                    if let Some(star) = s.rfind('*') {
-                        s.replace_range(star + 1.., "00");
+                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
+                    let mut s = gga_sentence(lat, lon, 1).into_bytes();
+                    // 破坏校验和两位（XOR 0xFF）并保留句尾 \r\n——
+                    // 解析器必须收到完整行才能触发校验失败计数
+                    if let Some(star) = s.iter().rposition(|&b| b == b'*') {
+                        for byte in &mut s[star + 1..] {
+                            *byte ^= 0xFF;
+                        }
                     }
                     out.extend_from_slice(s.as_bytes());
                 }
@@ -187,7 +190,7 @@ impl Rig {
                 if self.tick_count % 40 == 0 {
                     let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
                     let lon = GPS_LON0
-                        + self.plant.pos_y / (111_320.0 * GPS_LON0.cos());
+                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
                     let s = gga_sentence(lat, lon, 0); // quality=0 无效定位
                     out.extend_from_slice(s.as_bytes());
                 }
@@ -1593,21 +1596,27 @@ pub fn gps_boundary() -> Report {
         ));
     }
 
-    // ④ 字节流停止（定位丢失）：判不健康；已记录的回家点保留
+    // ④ 字节流停止（定位丢失）：判不健康；已记录的回家点保留；
+    // 断流超过 invalid_hold_sec 后 take() 不放行过期定位
     {
         let mut r = Rig::new();
         r.gps_mode = GpsInject::Normal;
         r.arm_and_takeoff();
         let home0 = r.gps_boundary.home();
+        let took_during_stream = r.gps_boundary.take().is_some();
         r.gps_mode = GpsInject::Silence;
         r.run(2.0, fly_pose(), true, bat_ok());
         let unhealthy = r.gps_boundary.unhealthy_count();
         let still_home = r.gps_boundary.home() == home0 && home0.is_some();
-        let ok = unhealthy > 0 && still_home;
+        // 断流 2s > invalid_hold_sec(1s)：最后一条 fix.valid 仍 true，
+        // 但 take() 必须不再放行过期定位（产品评审 2026-12-19）
+        let expired_rejected = r.gps_boundary.take().is_none();
+        let ok = unhealthy > 0 && still_home && took_during_stream && expired_rejected;
         ok_all &= ok;
         notes.push(format!(
-            "断流 拒{}批 home保留={} {}",
-            unhealthy, still_home, if ok { "OK" } else { "FAIL" }
+            "断流 拒{}批 home保留={} 流内take={} 断流超时take=None={} {}",
+            unhealthy, still_home, took_during_stream, expired_rejected,
+            if ok { "OK" } else { "FAIL" }
         ));
     }
 

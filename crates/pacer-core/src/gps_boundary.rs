@@ -117,6 +117,16 @@ impl GpsBoundary {
     /// 喂入一批 NMEA 字节（串口噪声/分批到达都允许，解析器按行
     /// 缓冲）。`now_us` 是本批接收时刻（μs，判定无效定位持续时长）。
     /// 返回本批判定。
+    ///
+    /// 判定按 `feed_bytes` 前后的解析计数对比（产品评审 2026-12-19）：
+    /// - 本批 `checksum_errors` 或 `noise_bytes` 增加，或新解析了语句
+    ///   但 `fix().valid == false` → Unhealthy；
+    /// - 本批新解析了语句且 `fix().valid == true` → 刷新 `last_fix_us`
+    ///   并判 Fresh；
+    /// - 三项计数均未增加（只收到半句缓冲）→ 不判 Unhealthy、不刷新
+    ///   断流计时，按 `stale_status(now_us)` 判定——已有有效定位后
+    ///   收到噪声字节不得误判 Fresh 并刷新断流计时；未收齐行的半句
+    ///   不得在首次定位前误判 Unhealthy。
     pub fn push_bytes(&mut self, bytes: &[u8], now_us: u64) -> GpsStatus {
         if !self.installed {
             self.last_status = GpsStatus::NotInstalled;
@@ -126,17 +136,24 @@ impl GpsBoundary {
             // 本批无新字节（串口静默）：有效定位断流计时照常推进
             self.stale_status(now_us)
         } else {
+            let (sent0, ck0, noise0) = self.stats();
             self.parser.feed_bytes(bytes);
+            let (sent1, ck1, noise1) = self.stats();
 
-            // 坏校验/噪声字节/无效定位语句（quality=0、status=V）都会把
-            // fix 置无效（gps.rs 解析器语义）：定位不可用，不污染 home，
-            // 本批判不健康可见；有效帧则刷新断流计时并记 Fresh
-            let now_valid = self.parser.fix().valid;
-            if now_valid {
+            let new_sentences = sent1.saturating_sub(sent0);
+            let new_bad = ck1.saturating_sub(ck0) + noise1.saturating_sub(noise0);
+            if new_bad > 0 || (new_sentences > 0 && !self.parser.fix().valid) {
+                // 坏校验/噪声字节/无效定位语句（quality=0、status=V）：
+                // 定位不可用，不污染 home，本批判不健康可见
+                GpsStatus::Unhealthy
+            } else if new_sentences > 0 && self.parser.fix().valid {
+                // 本批新解析出有效定位：刷新断流计时并记 Fresh
                 self.last_fix_us = Some(now_us);
                 GpsStatus::Fresh
             } else {
-                GpsStatus::Unhealthy
+                // 半句缓冲（三项计数都没增加）：不判 Unhealthy、不刷新
+                // 断流计时，按真实断流时长判定
+                self.stale_status(now_us)
             }
         };
         if st == GpsStatus::Unhealthy {
@@ -158,10 +175,19 @@ impl GpsBoundary {
         GpsStatus::NoNewData
     }
 
-    /// 控制拍取用：返回当前定位（可能无效）。调用方以 `fix().valid`
-    /// 为准——无效定位不得产生可用位置（#27/#22），更不得记/动 home。
-    pub fn take(&self) -> &GpsFix {
-        self.parser.fix()
+    /// 控制拍取用：仅在传感器已装、最近判定非 Unhealthy 且 fix 有效时
+    /// 返回当前定位；断流超过 invalid_hold_sec / 坏帧 / 未装 / 无效定位
+    /// 一律返回 None（产品评审 2026-12-19：断流后最后一条 fix.valid 仍
+    /// 为 true，但已过期不得作为可用定位放行——调用方无需再自行判
+    /// valid，None 即"现在没有可用位置"，#27/#22）。
+    pub fn take(&self) -> Option<&GpsFix> {
+        if !self.installed
+            || self.last_status == GpsStatus::Unhealthy
+            || !self.parser.fix().valid
+        {
+            return None;
+        }
+        Some(self.parser.fix())
     }
 }
 
@@ -196,7 +222,7 @@ mod tests {
 
     fn gga(lat: &str, lon: &str, quality: u8) -> heapless::String<160> {
         sentence(&format!(
-            "GPGGA,123519,{},{},{},{},{},08,0.9,545.4,M,46.9,M,,*",
+            "GPGGA,123519,{},{},{},{},{},08,0.9,545.4,M,46.9,M,,",
             lat, "N", lon, "E", quality
         ))
     }
@@ -303,6 +329,82 @@ mod tests {
         let s = gga("4807.038", "01131.000", 1);
         assert_eq!(b.push_bytes(s.as_bytes(), 2_000_000), GpsStatus::Fresh);
         assert!(b.home().is_some());
+    }
+
+    /// 已有有效定位后收到噪声字节：必须判 Unhealthy，且不得刷新
+    /// 断流计时（噪声不是有效定位）
+    #[test]
+    fn noise_after_valid_fix_is_unhealthy_no_timer_refresh() {
+        let mut b = GpsBoundary::new(true);
+        let s = gga("4807.038", "01131.000", 1);
+        assert_eq!(b.push_bytes(s.as_bytes(), 1_000_000), GpsStatus::Fresh);
+        assert!(b.take().is_some(), "有效定位 take 应放行");
+        // 收到噪声字节：判 Unhealthy
+        let noise: [u8; 4] = [0xFF, 0x00, 0xC3, 0x28];
+        assert_eq!(b.push_bytes(&noise, 1_100_000), GpsStatus::Unhealthy);
+        assert!(b.take().is_none(), "Unhealthy 批次后 take 不得放行");
+        // 断流计时未被噪声刷新：距 last_fix_us 1.5s 的静默批必须判
+        // Unhealthy（若被误刷成 1.1s 会判 NoNewData）
+        let st = b.push_bytes(&[], 2_600_000);
+        assert_eq!(
+            st,
+            GpsStatus::Unhealthy,
+            "断流计时必须从 last_fix_us=1.0s 起算，不得被噪声刷新"
+        );
+    }
+
+    /// 半句缓冲（未收齐 \n）：三项计数不增——不判 Unhealthy、不刷新断流计时
+    #[test]
+    fn partial_line_is_no_new_data() {
+        let mut b = GpsBoundary::new(true);
+        // 首次定位前先喂半句（无行尾）：不得误判 Unhealthy
+        let full = gga("4807.038", "01131.000", 1);
+        let bytes = full.as_bytes();
+        let (head, _) = bytes.split_at(bytes.len() - 2); // 去掉 \r\n
+        let (head1, head2) = head.split_at(head.len() / 2);
+        assert_eq!(
+            b.push_bytes(head1, 500_000),
+            GpsStatus::NoNewData,
+            "半句缓冲不得在首次定位前误判 Unhealthy"
+        );
+        assert!(!b.fix().valid);
+        // 喂完剩余半句：完整语句解析出有效定位 → Fresh
+        assert_eq!(b.push_bytes(head2, 600_000), GpsStatus::Fresh);
+        assert!(b.fix().valid);
+        // 有效定位后隔 0.5s 再喂半句：不刷新断流计时，0.5s < 1.0s 判 NoNewData
+        assert_eq!(
+            b.push_bytes(head1, 1_100_000),
+            GpsStatus::NoNewData,
+            "半句不得刷新断流计时"
+        );
+        // 再隔 0.6s 静默批：距 last_fix_us=0.6s 已 1.1s > 1.0s → Unhealthy
+        assert_eq!(b.push_bytes(&[], 1_700_000), GpsStatus::Unhealthy);
+    }
+
+    /// take() 门控：未装 / Unhealthy / 无效定位 / 断流超时都返回 None；
+    /// 断流超过 invalid_hold_sec 后过期 fix（valid 仍为 true）不得放行
+    #[test]
+    fn take_gated_on_status_and_validity() {
+        let mut b = GpsBoundary::new(true);
+        // 未装
+        let b0 = GpsBoundary::new(false);
+        assert!(b0.take().is_none(), "未装 take 必须 None");
+        // 有效定位后 take 放行
+        let s = gga("4807.038", "01131.000", 1);
+        assert_eq!(b.push_bytes(s.as_bytes(), 1_000_000), GpsStatus::Fresh);
+        assert!(b.take().is_some());
+        // 坏帧 → Unhealthy → take None
+        let mut corrupted: Vec<u8> = s.as_bytes().to_vec();
+        let n = corrupted.len();
+        corrupted[n - 4] = b'0';
+        assert_eq!(b.push_bytes(&corrupted, 1_100_000), GpsStatus::Unhealthy);
+        assert!(b.take().is_none(), "Unhealthy 批次后 take 必须 None");
+        // 静默超过 invalid_hold_sec：最后一条 fix.valid 仍 true，
+        // 但 take 必须不放行过期定位
+        b.push_bytes(&[], 5_000_000); // 距 last_fix_us=1.0s 已 4s > 1.0s
+        assert_eq!(b.status(), GpsStatus::Unhealthy);
+        assert!(b.take().is_none(), "断流超时后过期 fix 不得放行");
+        assert!(b.fix().valid, "过期 fix 本身 valid 标志不变（由 take 门控）");
     }
 
     /// set_installed(false) 清空解析状态（断开传感器不残留旧定位/home）
