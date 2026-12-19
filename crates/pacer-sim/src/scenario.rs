@@ -176,11 +176,12 @@ impl Rig {
                     let lon = GPS_LON0
                         + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
                     let mut s = gga_sentence(lat, lon, 1).into_bytes();
-                    // 破坏校验和两位（XOR 0xFF）并保留句尾 \r\n——
-                    // 解析器必须收到完整行才能触发校验失败计数
+                    // 只翻转两位校验和（与原值不同且仍是 ASCII 十六进制），
+                    // 保留句尾 \r\n——解析器收到完整行才走校验失败路径
                     if let Some(star) = s.iter().rposition(|&b| b == b'*') {
-                        for byte in &mut s[star + 1..] {
-                            *byte ^= 0xFF;
+                        if star + 2 < s.len() {
+                            s[star + 1] = if s[star + 1] == b'0' { b'1' } else { b'0' };
+                            s[star + 2] = if s[star + 2] == b'0' { b'1' } else { b'0' };
                         }
                     }
                     out.extend_from_slice(&s);
