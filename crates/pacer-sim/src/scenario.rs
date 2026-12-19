@@ -11,6 +11,7 @@ use pacer_core::attitude::AttMode;
 use pacer_core::remote_fsm::RemoteFreshness;
 use pacer_core::sensor_input::TofBoundary;
 use pacer_core::gps_boundary::GpsBoundary;
+use pacer_core::pos_boundary::PosBoundary;
 use pacer_core::flight::{FlightEvent, FlightState, RemoteCmd, SafetyEvent};
 
 pub const DT: f32 = CFG_CONTROL_DT;
@@ -138,6 +139,12 @@ pub struct Rig {
     pub gps_mode: GpsInject,
     /// #22：GPS 样本输入边界（固件同一实现；installed 跟随 gps_mode）
     pub gps_boundary: GpsBoundary,
+    /// #24：水平位置输入边界（GPS fix → #27 局部坐标 → 位置控制）。
+    /// pos_via_boundary=false 时 TickInput.pos 走既有 plant 真值直灌
+    /// （既有场景数字不变）；true 时走与固件同一实现的边界链路
+    /// （GPS 边界 fix/home → 位置边界 → 控制层）。
+    pub pos_boundary: PosBoundary,
+    pub pos_via_boundary: bool,
     /// #33：磁环境注入模式（透传给 plant.mag_inj；默认 Off=无磁数据流）
     pub mag_mode: MagInject,
     tick_count: u32,
@@ -175,6 +182,8 @@ impl Rig {
             stuck_val: None,
             gps_mode: GpsInject::Off,
             gps_boundary: GpsBoundary::new(false),
+            pos_boundary: PosBoundary::new(false),
+            pos_via_boundary: false,
             mag_mode: MagInject::Off,
             tick_count: 0,
         }
@@ -317,24 +326,56 @@ impl Rig {
         // 实现），控制层只吃边界过滤后的读数。tof_on=false = 未装传感器
         // （边界 installed=false，恒 None）。installed 变化时只改开关位，
         // 健康状态（last_good/frozen_s）保留。
+        let now_us = (self.t * 1e6) as u64;
         if self.tof_boundary.installed() != self.tof_on {
             self.tof_boundary.set_installed(self.tof_on);
         }
-        let now_us = (self.t * 1e6) as u64;
         let raw_mm = self.tof_raw_frame();
         self.tof_boundary.push(raw_mm, now_us, now_us);
         let tof_mm = self.tof_boundary.take();
         // #22：GPS 字节流按注入模式喂进样本边界（与固件同一实现）。
-        // gps_mode 切换时同步 installed（Off/Silence=未装语义仅 Off；
-        // Silence 是装着但断流）。
+        // gps_mode 切换时同步 installed（Off=未装语义；Silence 是装着
+        // 但断流）。
         let want_installed = self.gps_mode != GpsInject::Off;
         if self.gps_boundary.installed() != want_installed {
             self.gps_boundary.set_installed(want_installed);
         }
         let bytes = self.gps_bytes();
         self.gps_boundary.push_bytes(&bytes, now_us);
-        // #17：定位源回灌 plant 真值位置/速度（模拟 GPS/光流），可开关
-        let pos = if self.pos_on {
+        // #24：位置边界（固件同一链路：GPS fix/home → #27 局部坐标 →
+        // 位置控制）。未启用边界链路时（pos_via_boundary=false）走既有
+        // plant 真值直灌，既有场景数字不变。
+        //
+        // 产品评审 2026-12-19：与固件同步——只在 GPS 边界收到**新的
+        // 有效帧**（Fresh + take()=Some）时砰位置边界；NoNewData 不
+        // 覆写时间戳（让 take() 按真实帧龄判 max_age_s）；Unhealthy
+        // 或 take()=None 时位置边界置坏并清 last_pos，不每拍喂旧 fix
+        // （否则 GPS 断流后旧位置永不过期、差分速度恒 0）。
+        if self.pos_via_boundary {
+            let want_pos_installed = self.pos_on && self.gps_mode != GpsInject::Off;
+            if self.pos_boundary.installed() != want_pos_installed {
+                self.pos_boundary.set_installed(want_pos_installed);
+            }
+            if want_pos_installed {
+                match self.gps_boundary.status() {
+                    pacer_core::gps_boundary::GpsStatus::Fresh => {
+                        if let Some(fix) = self.gps_boundary.take() {
+                            self.pos_boundary.push_fix(fix, self.gps_boundary.home(), now_us);
+                        }
+                    }
+                    pacer_core::gps_boundary::GpsStatus::NoNewData => {
+                        // 不覆写 last_pos 时间戳：按真实帧龄判过期
+                    }
+                    _ => self.pos_boundary.notify_loss(),
+                }
+            }
+        }
+        // #17/#24：定位源。pos_via_boundary=true 时走边界链路（GPS fix
+        // → #27 局部坐标，与固件同一实现；无效定位/无家点/太旧 → None，
+        // 不假装有位置）；false 时 plant 真值直灌（既有场景数字不变）。
+        let pos = if self.pos_via_boundary {
+            self.pos_boundary.take(now_us)
+        } else if self.pos_on {
             Some(pacer_core::position::PosVel {
                 x: self.plant.pos_x,
                 y: self.plant.pos_y,
@@ -1862,6 +1903,171 @@ pub fn gps_boundary() -> Report {
     }
 }
 
+/// #24 水平位置控制固件接入：模拟位置数据验证（合成数据，不代表真机
+/// 已接定位源）。固件侧链路 = GPS 边界 fix/home → 位置边界 (#27 局部
+/// 坐标) → 既有位置控制。验证：①边界链路给出的位置与 plant 真值一致；
+/// ②位置保持开关打开后控制输出方向/大小合理（拉回偏移）；③无效定位
+/// /断流时边界不出位置（控制层自动交回手动，不假装有位置）；④未装
+/// 定位源时行为与现网一致。本议题不做完整返航动作。
+pub fn pos_boundary() -> Report {
+    let mut notes = Vec::new();
+    let mut ok_all = true;
+
+    // ① 边界链路位置 = plant 真值（#27 局部坐标往返一致）
+    {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::Normal;
+        r.pos_via_boundary = true;
+        r.arm_and_takeoff();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        let fresh = r.pos_boundary.status() == pacer_core::pos_boundary::PosStatus::Fresh;
+        // plant 在 (0,0) 附近起飞 → 局部坐标应接近 (0,0)
+        let p = r.pos_boundary.last_pos();
+        let near = p
+            .map(|v| v.x.abs() < 1.0 && v.y.abs() < 1.0)
+            .unwrap_or(false);
+        let ok = fresh && near;
+        ok_all &= ok;
+        notes.push(format!(
+            "边界位置 {:?} fresh={} 近真值={} {}",
+            p.map(|v| (v.x, v.y)), fresh, near,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ② 位置保持：风推偏移后拉回（控制输出方向/大小合理）。
+    // 注：边界链路的差分速度滞后于 plant 真值直灌（GPS 帧距 0.1s +
+    // EMA），收敛比 pos_hold_wind（直灌）慢是链路物理属性——判据是
+    // 风推有界、末态被拉回目标附近，不要求复刻直灌的收敛速度。
+    {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::Normal;
+        r.pos_via_boundary = true;
+        r.arm_and_takeoff();
+        // 位置环输出目标角，姿态环必须切 Angle 模式（Rate/acro 下
+        // ControlLoop 自动视为飞手接管）
+        r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+        r.run(1.0, fly_pose(), true, bat_ok());
+        // 位置保持开关（固件 CLI pos on 的等价路径）
+        let start = r.pos_boundary.last_pos().expect("有效定位应有位置");
+        r.ctrl.engage_pos_hold(start.x, start.y);
+        // 温和风推 1.0s（水平加速度 0.8 m/s²）：激励量级控制在
+        // 差分速度链路可收敛的范围内
+        r.plant.dist_ax = 0.8;
+        r.run(1.0, fly_pose(), true, bat_ok());
+        r.plant.dist_ax = 0.0;
+        let pushed = r.plant.pos_x - start.x;
+        // 收敛 12s：应拉回目标附近
+        r.run(12.0, fly_pose(), true, bat_ok());
+        let residual = (r.plant.pos_x - start.x).abs() + (r.plant.pos_y - start.y).abs();
+        let holding = r.ctrl.pos_hold.target.is_some();
+        let ok = pushed.abs() > 0.2 && residual < 1.0 && holding;
+        ok_all &= ok;
+        notes.push(format!(
+            "位置保持 风推{:.2}m 残差{:.2}m 保持中={} {}",
+            pushed, residual, holding,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ③ 无效定位：边界不出位置 → 控制层自动交回手动（不假装有位置）
+    {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::Normal;
+        r.pos_via_boundary = true;
+        r.arm_and_takeoff();
+        // 位置环输出目标角，姿态环必须切 Angle 模式（同上）
+        r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+        r.run(1.0, fly_pose(), true, bat_ok());
+        let start = r.pos_boundary.last_pos().expect("有效定位应有位置");
+        r.ctrl.engage_pos_hold(start.x, start.y);
+        r.run(0.5, fly_pose(), true, bat_ok());
+        let holding = r.ctrl.pos_hold.target.is_some();
+        // 切无效定位帧（quality=0）：解析器把 fix 置无效 → 边界 Unhealthy
+        r.gps_mode = GpsInject::InvalidFix;
+        r.run(2.0, fly_pose(), true, bat_ok());
+        // 固件同路径：pos=None 时位置环交回（control.rs pos_hold 交回条件）
+        let disengaged = r.ctrl.pos_hold.target.is_none();
+        let unhealthy = r.pos_boundary.unhealthy_count();
+        let ok = holding && disengaged && unhealthy > 0;
+        ok_all &= ok;
+        notes.push(format!(
+            "无效定位 保持先={} 后交回={} 拒{}帧 {}",
+            holding, disengaged, unhealthy,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ④ GPS 断流后位置按真实帧龄过期（不再一直有效）
+    // 产品评审 2026-12-19：只在 GPS 收到新有效帧时才砰位置边界，
+    // NoNewData 不覆写时间戳——断流超过 max_age_s 后 take() 必须
+    // 返回 None（旧实现每拍喂旧 fix，max_age 永不过期、差分速度恒 0）。
+    {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::Normal;
+        r.pos_via_boundary = true;
+        r.arm_and_takeoff();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        let had_pos = r.pos_boundary.take((r.t * 1e6) as u64).is_some();
+        // 收帧期间速度需真有非零分量（差分速度链路确实在工作）
+        r.plant.vx = 1.0;
+        r.run(1.0, fly_pose(), true, bat_ok());
+        let moving_speed = r
+            .pos_boundary
+            .last_pos()
+            .map(|p| (p.vx.abs() + p.vy.abs()) > 0.1)
+            .unwrap_or(false);
+        // GPS 字节流停止：位置必须在 max_age_s(1s) 内过期
+        r.gps_mode = GpsInject::Silence;
+        let mut expired_at = None;
+        let t_stop = r.t;
+        for _ in 0..800 {
+            r.tick(fly_pose(), true, bat_ok());
+            if r.pos_boundary.take((r.t * 1e6) as u64).is_none() {
+                expired_at = Some(r.t - t_stop);
+                break;
+            }
+        }
+        let expired = expired_at
+            .map(|dt| dt > 0.8 && dt < 1.6)
+            .unwrap_or(false);
+        let ok = had_pos && moving_speed && expired;
+        ok_all &= ok;
+        notes.push(format!(
+            "断流过期 断流前有位置={} 差分速度非零={} 过期时间={:?}s {}",
+            had_pos, moving_speed, expired_at,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // ⑤ 未装定位源：边界不出位置、不开位置保持，与现网一致
+    {
+        let mut r = Rig::new();
+        r.pos_via_boundary = true; // 边界链路开
+        r.pos_on = false; // 未装定位源（硬件未定）
+        r.arm_and_takeoff();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        let not_installed =
+            r.pos_boundary.status() == pacer_core::pos_boundary::PosStatus::NotInstalled;
+        let no_pos = r.pos_boundary.take((r.t * 1e6) as u64).is_none();
+        let ok = not_installed && no_pos;
+        ok_all &= ok;
+        notes.push(format!(
+            "未装定位 NotInstalled={} 无位置={} {}",
+            not_installed, no_pos,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    let ok = ok_all;
+    Report {
+        name: "pos_boundary",
+        ok,
+        detail: notes.join(" | "),
+        frames: Vec::new(),
+    }
+}
+
 /// #33 磁力计数据质量防护：合成磁环境验证脏数据不污染姿态。
 /// 五种磁环境（正常地磁 / 电机干扰 / 未校准偏置 / 卡死 / 异常值）逐一注入：
 /// 脏环境必须被挡在磁融合外（退回陀螺+加计，姿态不被拉歪）；正常地磁
@@ -1966,7 +2172,6 @@ pub fn all() -> Vec<fn() -> Report> {
         alt_hold,
         tof_dropout,
         tof_boundary,
-        gps_boundary,
         mag_quality,
         battery_low,
         signal_lost,
@@ -1985,6 +2190,8 @@ pub fn all() -> Vec<fn() -> Report> {
         lostlink_wait_levels_out,
         remote_freshness,
         timing_input_stress,
+        gps_boundary,
+        pos_boundary,
     ]
 }
 
