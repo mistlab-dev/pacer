@@ -85,6 +85,8 @@ pub enum CliCmd {
     Pos {
         action: PosAction,
     },
+    /// #33：磁力计质量状态查询，命令字 "mag"（上板复核真机读数用）
+    Mag,
     Unknown(heapless::String<24>),
 }
 
@@ -265,6 +267,7 @@ pub fn parse(line: &str) -> Option<CliCmd> {
         }
         "imu" => Some(CliCmd::Imu),
         "gps" => Some(CliCmd::Gps),
+        "mag" => Some(CliCmd::Mag),
         "sysinfo" => Some(CliCmd::Sysinfo),
         "mem" => Some(CliCmd::Mem),
         "reboot" => Some(CliCmd::Reboot),
@@ -475,6 +478,14 @@ mod tests {
         // 非法参数与其他命令同风格：Unknown 回显命令名
         assert!(matches!(parse("pos +0.5"), Some(CliCmd::Unknown(_))));
         assert!(matches!(parse("pos a b"), Some(CliCmd::Unknown(_))));
+    }
+
+    /// #33：磁质量查询命令
+    #[test]
+    fn mag_command() {
+        assert_eq!(parse("mag"), Some(CliCmd::Mag));
+        // 无参命令风格与 imu/sysinfo 一致：忽略多余参数
+        assert_eq!(parse("mag extra"), Some(CliCmd::Mag));
     }
 
     #[test]
