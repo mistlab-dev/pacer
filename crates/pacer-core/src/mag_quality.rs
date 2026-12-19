@@ -153,13 +153,19 @@ impl MagQuality {
     pub fn push(&mut self, mag_lsb: Vec3, dt: f32) -> bool {
         let all_zero = mag_lsb.x == 0.0 && mag_lsb.y == 0.0 && mag_lsb.z == 0.0;
         if all_zero {
-            // 无磁数据流：不产生新证据。保持 accepted 现状（若此前
-            // 可信则继续可信——上层退回陀螺+加计本来就是无磁路径）。
+            // 无磁数据流：不产生新证据，不计拒绝。但累计判定必须复位——
+            // 若此前已融合随后断流，上层继续拿"已融合"状态会用陈旧航向；
+            // 恢复数据后必须重新走满 reacquire_sec 重融合窗口（产品评审
+            // 2026-12-19：NoData 时状态不得自相矛盾、不得绕过重融合窗口）。
             self.status = MagStatus::NoData;
             if dt > 0.0 {
-                self.trusted_t = 0.0; // 数据流断开即清恢复窗口
+                self.trusted_t = 0.0;
             }
-            return self.accepted;
+            self.stuck_t = 0.0;
+            self.accepted = false;
+            self.prev_norm_ut = None;
+            self.has_prev_raw = false;
+            return false;
         }
 
         // 卡死检查：三轴完全不变持续 stale_sec（I2C 挂死/寄存器冻结）。
@@ -253,8 +259,8 @@ mod tests {
         assert_eq!(q.status(), MagStatus::Ok);
     }
 
-    /// 全零 = 无数据流：不拒绝、不计拒绝；返回当前累计判定，但上层因
-    /// 全零磁通天然不融合（filter 的 have_mag 门控）
+    /// 全零 = 无数据流：不拒绝、不计拒绝；累计判定复位（断流后 ok()==false，
+    /// 上层退回陀螺+加计；恢复数据后须重新走满重融合窗口）
     #[test]
     fn zero_is_no_data_not_reject() {
         let mut q = MagQuality::new(MagQualityConfig::default());
@@ -264,10 +270,11 @@ mod tests {
         }
         assert!(q.ok());
         let rejects = q.reject_count();
-        let was_ok = q.ok();
-        assert_eq!(q.push(Vec3::ZERO, DT), was_ok, "无数据流返回当前累计判定");
+        assert!(!q.push(Vec3::ZERO, DT), "断流后累计判定必须复位为不可信");
         assert_eq!(q.reject_count(), rejects, "无数据流不计拒绝");
         assert_eq!(q.status(), MagStatus::NoData);
+        // 恢复数据流：第一拍仍不可信（必须重新走满 reacquire_sec 窗口）
+        assert!(!q.push(mag, DT), "恢复第一拍不得直接跳过重融合窗口");
     }
 
     /// 未校准偏置把模长顶出带外 → 拒绝融合

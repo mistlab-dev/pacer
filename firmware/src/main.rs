@@ -1637,17 +1637,19 @@ mod app {
                             // #33：磁质量状态可见——上板复核真机读数用。
                             // 只读控制环已有状态，不再推进滤波器。
                             let mut s = String::<160>::new();
-                            let (st, fused, rejects) = (
-                                ctrl.filter.mag_status() as u8,
-                                ctrl.filter.mag_fused() as u8,
-                                ctrl.filter.mag_reject_count(),
-                            );
+                            let st = match ctrl.filter.mag_status() {
+                                pacer_core::mag_quality::MagStatus::Ok => "ok",
+                                pacer_core::mag_quality::MagStatus::NormRange => "norm",
+                                pacer_core::mag_quality::MagStatus::Jump => "jump",
+                                pacer_core::mag_quality::MagStatus::Stale => "stale",
+                                pacer_core::mag_quality::MagStatus::NoData => "nodata",
+                            };
                             let _ = write!(
                                 s,
                                 "mag status={} fused={} rejects={} Y={:.1}\r\n> ",
                                 st,
-                                fused,
-                                rejects,
+                                ctrl.filter.mag_fused() as u8,
+                                ctrl.filter.mag_reject_count(),
                                 ctrl.filter.attitude().yaw
                             );
                             cli_tx.push_str(s.as_str());

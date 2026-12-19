@@ -144,7 +144,6 @@ impl Rig {
         } else {
             Some(synth_sample(&self.plant, (self.t * 1e6) as u64, &mut self.noise))
         };
-        self.plant.mag_inj = self.mag_mode;
         let tof_mm = if self.tof_on { self.plant.tof_mm(&mut self.noise) } else { None };
         // #17：定位源回灌 plant 真值位置/速度（模拟 GPS/光流），可开关
         let pos = if self.pos_on {
@@ -1448,6 +1447,8 @@ pub fn mag_quality() -> Report {
     ri.mag_mode = MagInject::Interference;
     ri.run(2.0, fly_pose(), true, bat_ok());
     let fused_interf = ri.ctrl.filter.mag_fused();
+    let interf_att_dev = (ri.last.attitude.roll.abs())
+        .max(ri.last.attitude.pitch.abs());
 
     // 未校准偏置：模长被顶出带外 → 不融合
     let mut rb = Rig::new();
@@ -1455,6 +1456,8 @@ pub fn mag_quality() -> Report {
     rb.mag_mode = MagInject::Bias;
     rb.run(2.0, fly_pose(), true, bat_ok());
     let fused_bias = rb.ctrl.filter.mag_fused();
+    let bias_att_dev = (rb.last.attitude.roll.abs())
+        .max(rb.last.attitude.pitch.abs());
 
     // 卡死：2s 内数据冻结 → 不融合
     let mut rs = Rig::new();
@@ -1462,6 +1465,8 @@ pub fn mag_quality() -> Report {
     rs.mag_mode = MagInject::Stuck;
     rs.run(3.0, fly_pose(), true, bat_ok());
     let fused_stuck = rs.ctrl.filter.mag_fused();
+    let stuck_att_dev = (rs.last.attitude.roll.abs())
+        .max(rs.last.attitude.pitch.abs());
 
     // 异常值：偶发野值被挡。野值每 50 拍一发，反复打断"连续可信 1s"
     // 的重新融合窗口——重复野值环境下磁融合保持退出（保守正确），
@@ -1498,14 +1503,19 @@ pub fn mag_quality() -> Report {
         && rejects_outlier > 0
         && !fused_outlier
         && !refused
-        && max_yaw_step < 5.0;
+        && max_yaw_step < 5.0
+        // 姿态未被脏磁拉歪：干扰/偏置/卡死分支 roll/pitch 偏差 < 2.0°
+        && interf_att_dev < 2.0
+        && bias_att_dev < 2.0
+        && stuck_att_dev < 2.0;
     Report {
         name: "mag_quality",
         ok,
         detail: format!(
-            "正常地磁融合={} yaw={:.1}° R/P估计 {:.2}/{:.2}° | 干扰融合={} | 偏置融合={} | 卡死融合={} | 野值拒绝{}拍(重复野值下融合={}) | 恢复后重新融合={} 单拍最大yaw步长 {:.2}°",
-            fused_normal, yaw_normal, roll_est, pitch_est, fused_interf, fused_bias,
-            fused_stuck, rejects_outlier, fused_outlier, !refused, max_yaw_step
+            "正常地磁融合={} yaw={:.1}° R/P估计 {:.2}/{:.2}° | 干扰融合={} 姿态偏差{:.2}° | 偏置融合={} 姿态偏差{:.2}° | 卡死融合={} 姿态偏差{:.2}° | 野值拒绝{}拍(重复野值下融合={}) | 恢复后重新融合={} 单拍最大yaw步长 {:.2}°",
+            fused_normal, yaw_normal, roll_est, pitch_est, fused_interf, interf_att_dev,
+            fused_bias, bias_att_dev, fused_stuck, stuck_att_dev,
+            rejects_outlier, fused_outlier, !refused, max_yaw_step
         ),
         frames: r.frames,
     }
