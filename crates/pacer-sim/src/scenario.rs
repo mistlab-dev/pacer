@@ -1780,7 +1780,7 @@ pub fn pos_boundary() -> Report {
         ));
     }
 
-    // ⑤ GPS 断流后位置按真实帧龄过期（不再一直有效）
+    // ④ GPS 断流后位置按真实帧龄过期（不再一直有效）
     // 产品评审 2026-12-19：只在 GPS 收到新有效帧时才砰位置边界，
     // NoNewData 不覆写时间戳——断流超过 max_age_s 后 take() 必须
     // 返回 None（旧实现每拍喂旧 fix，max_age 永不过期、差分速度恒 0）。
@@ -1822,7 +1822,7 @@ pub fn pos_boundary() -> Report {
         ));
     }
 
-    // 未装定位源：边界不出位置、不开位置保持，与现网一致
+    // ⑤ 未装定位源：边界不出位置、不开位置保持，与现网一致
     {
         let mut r = Rig::new();
         r.pos_via_boundary = true; // 边界链路开
