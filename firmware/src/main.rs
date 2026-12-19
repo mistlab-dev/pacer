@@ -57,6 +57,8 @@ use mavlink::dialects::common::{
 use pacer_core::mavlink::{
     AttitudeFields, HeartbeatFields, SysStatusFields, PACER_COMPONENT_ID, PACER_SYSTEM_ID,
 };
+#[allow(unused_imports)]
+use pacer_core::sensor_input::TofBoundary;
 use pacer_core::gps_boundary::GpsBoundary;
 use pacer_core::pos_boundary::PosBoundary;
 use rtic::app;
@@ -924,6 +926,10 @@ mod app {
         rc_pending: heapless::Deque<u8, 160>,
         /// #26：队列溢出丢弃的字节数
         rc_pending_overflow: u32,
+        /// #16：ToF 样本输入边界（未装传感器默认；区分未装/无新数据/
+        /// 不健康/有效读数，#37 口径带采集时刻。真实驱动就绪后把原始
+        /// 测距帧喂 push()，控制拍 take()——不猜型号与引脚）
+        tof: TofBoundary,
         /// #22：GPS/NMEA 输入边界（未装传感器默认；不解析、不记回家点。
         /// 真实串口驱动就绪后把 NMEA 字节流喂 push_bytes()——不猜型号
         /// 与引脚、不占用调试/遥控串口；控制层 fix.valid=false 时不产生
@@ -1418,6 +1424,9 @@ mod app {
     // #22：GPS/NMEA 输入边界——未装传感器（硬件未定，#22）。接入真实
     // 驱动时把 installed 置 true 并把 NMEA 字节流喂 push_bytes()
     let gps: GpsBoundary = GpsBoundary::new(false);
+    // #16：ToF 样本输入边界——未装传感器（硬件未定，#16；接入真实
+    // 驱动时把 installed 置 true 并把原始测距帧喂 push()）
+    let tof: TofBoundary = TofBoundary::new(false);
     // #24：水平位置输入边界 + 位置保持开关（默认关，未装定位源）
     let pos: PosBoundary = PosBoundary::new(false);
     let pos_hold_on: bool = false;
@@ -1484,6 +1493,7 @@ mod app {
             rc_pending,
             rc_pending_overflow,
             gps,
+            tof,
             pos,
             pos_hold_on,
             log_buf,
@@ -1504,7 +1514,7 @@ mod app {
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_off, bias_sec,
         imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx, gps, pos, pos_hold_on], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
+        log_export_idx, gps, tof, pos, pos_hold_on], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -1538,6 +1548,7 @@ mod app {
             log_buf,
             log_export_idx: log_export_idx_ref,
             gps,
+            tof,
             pos,
             pos_hold_on: pos_hold_on_ref,
             mav_raw,
@@ -2599,10 +2610,16 @@ mod app {
                 },
                 remote_valid: remote_fresh,
                 battery_raw: bat_raw,
-                // #37：ToF 未接入（型号/引脚未定，#16）——恒 None 表示
-                // "没有这个传感器"，不是"这拍没读到"。定高逻辑已就绪，
-                // 接线后把这里换成实测值（无效读数仍传 None）。
-                tof_mm: None,
+                // #16：ToF 样本输入边界。未装传感器（硬件未定）时
+                // take() 恒 None = "没有这个传感器"，与现网行为完全
+                // 一致（不假装有高度）；接入真实驱动后：
+                //   1) 驱动帧 → tof.push(Some(mm), 采集时刻μs, now_us) 且
+                //      控制拍 tof.push(...) 前先 set_installed(true)
+                //   2) 每拍 tof.take() —— 有效读数 Some(mm)，未装/无新
+                //      数据/不健康（超量程、卡死、跳变被边界挡下）都是
+                //      None，估计器按既有超时口径安全降级。
+                // 失联等待口径不变：无高度读数保持进入悬停油门。
+                tof_mm: tof.take(),
                 // #24：水平位置样本（经 PosBoundary 过滤）。未装定位源/
                 // 无新数据/不健康（无效定位、无家点、样本太旧）都是
                 // None——控制层据此不接管位置环、不进 Rth（返航需定位），
