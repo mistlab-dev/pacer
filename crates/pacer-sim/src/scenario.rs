@@ -254,13 +254,30 @@ impl Rig {
         // #24：位置边界（固件同一链路：GPS fix/home → #27 局部坐标 →
         // 位置控制）。未启用边界链路时（pos_via_boundary=false）走既有
         // plant 真值直灌，既有场景数字不变。
+        //
+        // 产品评审 2026-12-19：与固件同步——只在 GPS 边界收到**新的
+        // 有效帧**（Fresh + take()=Some）时砰位置边界；NoNewData 不
+        // 覆写时间戳（让 take() 按真实帧龄判 max_age_s）；Unhealthy
+        // 或 take()=None 时位置边界置坏并清 last_pos，不每拍喂旧 fix
+        // （否则 GPS 断流后旧位置永不过期、差分速度恒 0）。
         if self.pos_via_boundary {
-            let want_pos_installed = self.pos_on;
+            let want_pos_installed = self.pos_on && self.gps_mode != GpsInject::Off;
             if self.pos_boundary.installed() != want_pos_installed {
                 self.pos_boundary.set_installed(want_pos_installed);
             }
-            self.pos_boundary
-                .push_fix(self.gps_boundary.fix(), self.gps_boundary.home(), now_us);
+            if want_pos_installed {
+                match self.gps_boundary.status() {
+                    pacer_core::gps_boundary::GpsStatus::Fresh => {
+                        if let Some(fix) = self.gps_boundary.take() {
+                            self.pos_boundary.push_fix(fix, self.gps_boundary.home(), now_us);
+                        }
+                    }
+                    pacer_core::gps_boundary::GpsStatus::NoNewData => {
+                        // 不覆写 last_pos 时间戳：按真实帧龄判过期
+                    }
+                    _ => self.pos_boundary.notify_loss(),
+                }
+            }
         }
         let tof_mm = if self.tof_on { self.plant.tof_mm(&mut self.noise) } else { None };
         // #17/#24：定位源。pos_via_boundary=true 时走边界链路（GPS fix
@@ -1763,7 +1780,49 @@ pub fn pos_boundary() -> Report {
         ));
     }
 
-    // ④ 未装定位源：边界不出位置、不开位置保持，与现网一致
+    // ⑤ GPS 断流后位置按真实帧龄过期（不再一直有效）
+    // 产品评审 2026-12-19：只在 GPS 收到新有效帧时才砰位置边界，
+    // NoNewData 不覆写时间戳——断流超过 max_age_s 后 take() 必须
+    // 返回 None（旧实现每拍喂旧 fix，max_age 永不过期、差分速度恒 0）。
+    {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::Normal;
+        r.pos_via_boundary = true;
+        r.arm_and_takeoff();
+        r.run(1.0, fly_pose(), true, bat_ok());
+        let had_pos = r.pos_boundary.take((r.t * 1e6) as u64).is_some();
+        // 收帧期间速度需真有非零分量（差分速度链路确实在工作）
+        r.plant.vx = 1.0;
+        r.run(1.0, fly_pose(), true, bat_ok());
+        let moving_speed = r
+            .pos_boundary
+            .last_pos()
+            .map(|p| (p.vx.abs() + p.vy.abs()) > 0.1)
+            .unwrap_or(false);
+        // GPS 字节流停止：位置必须在 max_age_s(1s) 内过期
+        r.gps_mode = GpsInject::Silence;
+        let mut expired_at = None;
+        let t_stop = r.t;
+        for _ in 0..800 {
+            r.tick(fly_pose(), true, bat_ok());
+            if r.pos_boundary.take((r.t * 1e6) as u64).is_none() {
+                expired_at = Some(r.t - t_stop);
+                break;
+            }
+        }
+        let expired = expired_at
+            .map(|dt| dt > 0.8 && dt < 1.6)
+            .unwrap_or(false);
+        let ok = had_pos && moving_speed && expired;
+        ok_all &= ok;
+        notes.push(format!(
+            "断流过期 断流前有位置={} 差分速度非零={} 过期时间={:?}s {}",
+            had_pos, moving_speed, expired_at,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+
+    // 未装定位源：边界不出位置、不开位置保持，与现网一致
     {
         let mut r = Rig::new();
         r.pos_via_boundary = true; // 边界链路开

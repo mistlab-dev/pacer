@@ -181,6 +181,20 @@ impl PosBoundary {
         self.last_status
     }
 
+    /// 定位源判不健康（坏帧 / 断流超时 / 未收到可用定位帧）：清空
+    /// 最近可用位置，控制层本拍起拿不到位置。与 push_fix 的
+    /// Unhealthy 分支同一语义，供"GPS 边界报 Unhealthy/take=None 时
+    /// 位置边界同步置坏"路径使用（产品评审 2026-12-19：不每拍喂
+    /// 旧 fix，由 GpsStatus 驱动刷新/失效）。
+    pub fn notify_loss(&mut self) {
+        if !self.installed {
+            return;
+        }
+        self.last_pos = None;
+        self.last_status = PosStatus::Unhealthy;
+        self.unhealthy_count = self.unhealthy_count.wrapping_add(1);
+    }
+
     /// 控制拍取用（**非消费 peek**）：返回当前可用位置（None = 未装/
     /// 无新数据/不健康）。位置保持需要逐拍连续反馈，与 ToF 边界的
     /// "取走即消费"不同——同一位置样本在 max_age 窗内反复可读；样本

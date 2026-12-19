@@ -2528,11 +2528,32 @@ mod app {
         let t_ms = config::ticks_to_ms(tick);
         let remote_fresh = fsm.freshness().on_tick(t_ms);
         let rc = fsm.cmd();
-        // #24：位置样本刷新——GPS 边界的最近 fix（可能无效）喂进位置
-        // 边界；fix 无效或无家点时不产生可用位置（不假装有位置）。
-        // 时间基准用 DWT μs（与 IMU 采集时刻同一时钟源）。
-        let now_us = (cortex_m::peripheral::DWT::cycle_count() as u64) / 256;
-        pos.push_fix(gps.fix(), gps.home(), now_us);
+        // #24：位置样本刷新（产品评审 2026-12-19）。GPS 边界只在
+        // 本批收到**新的有效帧**（GpsStatus::Fresh 且 take() 为 Some）
+        // 时砰位置边界——不每拍喂旧 fix：否则 GPS 断流后旧位置会
+        // 每拍被刷新 last_pos，max_age_s 永远不过期，差分速度恒 0。
+        // - Fresh + take()=Some → push_fix 刷新 last_pos/last_local；
+        // - NoNewData → 不覆写，让 pos.take(now_us) 按真实帧龄判
+        //   max_age_s；
+        // - Unhealthy 或 take()=None → 位置边界置 Unhealthy 并清
+        //   last_pos（不再放行过期定位）。
+        // 时间基准用单调递增的控制拍计数（tick*2500μs @400Hz）——
+        // DWT::cycle_count 是 32 位，约 16s 回绕，回绕窗口内
+        // saturating_sub 变 0 会让超时判定与差分速度同时失效。
+        let now_us = (tick as u64) * 2500;
+        match gps.status() {
+            pacer_core::gps_boundary::GpsStatus::Fresh => {
+                if let Some(fix) = gps.take() {
+                    pos.push_fix(fix, gps.home(), now_us);
+                }
+            }
+            pacer_core::gps_boundary::GpsStatus::NoNewData => {
+                // 不覆写时间戳：pos.take(now_us) 按真实帧龄判过期
+            }
+            _ => {
+                pos.notify_loss();
+            }
+        }
         // #24：位置保持开关——开且本拍有可用位置时 engage（锁定当前
         // 位置为目标）；关或无可用位置交回（control 层在 pos=None 时
         // 自动 disengage，与遥控接管同路径）。
