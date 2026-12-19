@@ -74,6 +74,76 @@ pub struct Plant {
     /// 上一拍世界系水平线加速度（m/s²），给加速度计回灌
     pub a_horiz_x: f32,
     pub a_horiz_y: f32,
+    /// #33：磁环境注入模式（模拟数据，不代表真机已接磁计）
+    pub mag_inj: MagInject,
+}
+
+/// #33：磁环境注入模式。Normal=正常地磁（世界系 ~45µT，北向水平 +
+/// 垂直向下分量，随姿态投影到机体系）；Interference=电机/电源强干扰
+/// （正常地磁上叠加快速涨落的干扰矢量）；Bias=未校准硬铁偏置（恒定
+/// 偏移把读数拉离真地磁）；Stuck=卡死（数据冻结在注入时刻的读数）；
+/// Outlier=异常值（偶发单拍大幅跳变）；Off=无磁数据流（全零，与现网
+/// 行为一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MagInject {
+    /// 正常地磁
+    Normal,
+    /// 电机/电源强干扰
+    Interference,
+    /// 未校准硬铁偏置
+    Bias,
+    /// 卡死（数据冻结）
+    Stuck,
+    /// 偶发异常值
+    Outlier,
+    /// 无磁数据流（全零 = 现网默认）
+    #[default]
+    Off,
+}
+
+/// 世界系地磁参考（NED 平面近似）：水平北向 40 µT + 垂直向下 25 µT，
+/// 合成 ~47 µT，在中国中纬度典型范围内。合成数据用，系数上板后按
+/// 真机读数再调。
+pub const MAG_WORLD_X: f32 = 40.0;
+pub const MAG_WORLD_Z: f32 = 25.0;
+/// AK09916 灵敏度（µT/LSB）：µT → LSB 换算，与 pacer-core
+/// MagQualityConfig::ut_per_lsb 同源（ICM-20948 内置磁计数据手册值）。
+pub const MAG_UT_PER_LSB: f32 = 0.15;
+
+impl Plant {
+    /// 世界系地磁 → 机体系磁通（LSB）。
+    /// 变换与 synth_sample 的重力投影同一族（world→body 被动旋转，
+    /// ZYX 欧拉角）：重力特定力 (0,0,G)_world 读出 (−G·sin p,
+    /// G·sin r·cos p, G·cos r·cos p)，据此 T = Rx(−r)·Ry(−p)·Rz(−y)。
+    /// 地磁世界矢量：水平北向 MAG_WORLD_X + 垂直向下 MAG_WORLD_Z
+    /// （本仿真 z 轴向上，向下 = −z，故世界矢量 (X, 0, −Z)）。
+    pub fn mag_body(&self) -> pacer_core::Vec3 {
+        if self.mag_inj == MagInject::Off {
+            return pacer_core::Vec3::ZERO;
+        }
+        use pacer_core::math_util::deg2rad;
+        let (r, p, y) = (
+            deg2rad(self.roll),
+            deg2rad(self.pitch),
+            deg2rad(self.yaw),
+        );
+        let (sr, cr) = (r.sin(), r.cos());
+        let (sp, cp) = (p.sin(), p.cos());
+        let (sy, cy) = (y.sin(), y.cos());
+        // Rx(−r)·Ry(−p)·Rz(−y)·(X, 0, −Z)
+        let a = MAG_WORLD_X * cy * cp + MAG_WORLD_Z * sp;
+        let b = -MAG_WORLD_X * sy;
+        let c = MAG_WORLD_X * cy * sp - MAG_WORLD_Z * cp;
+        let mx_b = a;
+        let my_b = b * cr + c * sr;
+        let mz_b = -b * sr + c * cr;
+        // µT → LSB（AK09916 灵敏度，见 MAG_UT_PER_LSB 注释）
+        pacer_core::Vec3::new(
+            mx_b / MAG_UT_PER_LSB,
+            my_b / MAG_UT_PER_LSB,
+            mz_b / MAG_UT_PER_LSB,
+        )
+    }
 }
 
 impl Plant {
@@ -202,7 +272,7 @@ impl Noise {
     }
 }
 
-/// 按机体当前姿态合成一帧 IMU 数据（加速度计 + 陀螺仪）
+/// 按机体当前姿态合成一帧 IMU 数据（加速度计 + 陀螺仪 + 磁力计）
 pub fn synth_sample(plant: &Plant, t_us: u64, noise: &mut Noise) -> pacer_core::ImuSample {
     use pacer_core::math_util::deg2rad;
 
@@ -239,8 +309,64 @@ pub fn synth_sample(plant: &Plant, t_us: u64, noise: &mut Noise) -> pacer_core::
     pacer_core::ImuSample {
         accel,
         gyro,
-        mag: pacer_core::Vec3::ZERO,
+        mag: synth_mag(plant, t_us, noise),
         temperature: 25.0,
         timestamp_us: t_us,
+    }
+}
+
+/// #33：按注入模式合成一帧磁通（LSB）。Off=全零（无磁数据流，与
+/// 现网一致）；其余模式基于机体系地磁真值加故障特征。合成数据仅供
+/// 软件验证，不代表真机已接磁计（上板复核见 PR 说明）。
+/// 除 Stuck（冻结）外，所有模式都带 ±1 LSB 传感器噪声抖动——真实
+/// 磁计静止时也有量化噪声，无抖动的恒定值会被卡死检查判为 Stale。
+pub fn synth_mag(plant: &Plant, t_us: u64, noise: &mut Noise) -> pacer_core::Vec3 {
+    let tick = t_us / 2500;
+    // 确定性 ±1 LSB 抖动（-1,0,1,0 循环）：不消耗共享 Noise 流，
+    // 磁注入的开启/关闭不影响其他场景的噪声轨迹
+    let jit = ((tick % 4) as i32) - 1;
+    let base = plant.mag_body();
+    match plant.mag_inj {
+        MagInject::Off => pacer_core::Vec3::ZERO,
+        MagInject::Normal => pacer_core::Vec3::new(
+            base.x + jit as f32,
+            base.y - jit as f32,
+            base.z + jit as f32,
+        ),
+        MagInject::Interference => {
+            // 电机/电源干扰：快变随机矢量叠加在真地磁上（LSB 级 ~±45µT
+            // 摆动 + 模长扰动），特征是相邻拍大幅跳变
+            let jx = 300.0 * noise.next_f32();
+            let jy = 300.0 * noise.next_f32();
+            let jz = 300.0 * noise.next_f32();
+            pacer_core::Vec3::new(base.x + jx, base.y + jy, base.z + jz)
+        }
+        MagInject::Bias => {
+            // 未校准硬铁偏置：恒定偏移（+500 LSB ≈ 75 µT 硬铁，典型
+            // 未校准量级），方向不变、每拍都在
+            pacer_core::Vec3::new(
+                base.x + 500.0 + jit as f32,
+                base.y - 200.0 - jit as f32,
+                base.z + 300.0 + jit as f32,
+            )
+        }
+        MagInject::Stuck => {
+            // 卡死：数据冻结——真地磁随姿态变化但读数不再跟随。
+            // 用固定值（注入时刻的地磁近似：水平 0、垂直向下分量冻结）
+            pacer_core::Vec3::new(100.0, 50.0, 150.0)
+        }
+        MagInject::Outlier => {
+            // 偶发异常值：按拍号伪随机挑 1/50 拍给一个大幅野值
+            // （I2C 读错/位翻转特征），其余拍正常地磁
+            if tick % 50 == 0 {
+                pacer_core::Vec3::new(2000.0, -1500.0, 800.0)
+            } else {
+                pacer_core::Vec3::new(
+                    base.x + jit as f32,
+                    base.y - jit as f32,
+                    base.z + jit as f32,
+                )
+            }
+        }
     }
 }
