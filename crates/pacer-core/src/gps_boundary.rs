@@ -360,16 +360,18 @@ mod tests {
         // 首次定位前先喂半句（无行尾）：不得误判 Unhealthy
         let full = gga("4807.038", "01131.000", 1);
         let bytes = full.as_bytes();
-        let (head, _) = bytes.split_at(bytes.len() - 2); // 去掉 \r\n
-        let (head1, head2) = head.split_at(head.len() / 2);
+        let (body, tail) = bytes.split_at(bytes.len() - 2); // tail = "\r\n"
+        let (head1, head2) = body.split_at(body.len() / 2);
         assert_eq!(
             b.push_bytes(head1, 500_000),
             GpsStatus::NoNewData,
             "半句缓冲不得在首次定位前误判 Unhealthy"
         );
         assert!(!b.fix().valid);
-        // 喂完剩余半句：完整语句解析出有效定位 → Fresh
-        assert_eq!(b.push_bytes(head2, 600_000), GpsStatus::Fresh);
+        // 喂完剩余半句（含行尾）：完整语句解析出有效定位 → Fresh
+        let mut rest: Vec<u8> = head2.to_vec();
+        rest.extend_from_slice(tail);
+        assert_eq!(b.push_bytes(&rest, 600_000), GpsStatus::Fresh);
         assert!(b.fix().valid);
         // 有效定位后隔 0.5s 再喂半句：不刷新断流计时，0.5s < 1.0s 判 NoNewData
         assert_eq!(
@@ -399,9 +401,14 @@ mod tests {
         corrupted[n - 4] = b'0';
         assert_eq!(b.push_bytes(&corrupted, 1_100_000), GpsStatus::Unhealthy);
         assert!(b.take().is_none(), "Unhealthy 批次后 take 必须 None");
-        // 静默超过 invalid_hold_sec：最后一条 fix.valid 仍 true，
-        // 但 take 必须不放行过期定位
-        b.push_bytes(&[], 5_000_000); // 距 last_fix_us=1.0s 已 4s > 1.0s
+        // 静默超过 invalid_hold_sec：最后一条 fix.valid 视情况仍可能为
+        // true（这里上一批是坏校验帧，valid 已被解析器清零，所以先用
+        // 一条有效帧重新建立），take 必须不放行过期定位
+        let s2 = gga("4807.038", "01131.000", 1);
+        assert_eq!(b.push_bytes(s2.as_bytes(), 2_000_000), GpsStatus::Fresh);
+        assert!(b.fix().valid);
+        assert!(b.take().is_some());
+        b.push_bytes(&[], 5_000_000); // 距 last_fix_us=2.0s 已 3s > 1.0s
         assert_eq!(b.status(), GpsStatus::Unhealthy);
         assert!(b.take().is_none(), "断流超时后过期 fix 不得放行");
         assert!(b.fix().valid, "过期 fix 本身 valid 标志不变（由 take 门控）");
