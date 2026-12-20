@@ -1151,11 +1151,11 @@ mod app {
     // （cd99729 曾把启动挪到 RCC freeze 之后，本 PR 改回。）
     // diag_no_iwdg 诊断构建跳过启动——喂狗函数写 KR 对未启动的
     // IWDG 无副作用，其余路径不变。
-    early_uart_write("S1e: iwdg start\r\n");
+    unsafe { early_uart_write("S1e: iwdg start\r\n") };
     if !cfg!(feature = "diag_no_iwdg") {
         iwdg_start();
     }
-    early_uart_write("S1f: iwdg done\r\n");
+    unsafe { early_uart_write("S1f: iwdg done\r\n") };
     // 启动后立即喂一次：S1 记录落盘走 bootlog_append，扇区恰好写满
     // 时会先整扇区擦除（~1s，iwdg_slow 已放宽到 32.7s 兜底）——计数
     // 从装满状态起算，擦除期不挨着 500ms 窗口。
