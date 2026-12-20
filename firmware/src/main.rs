@@ -527,13 +527,15 @@ fn iwdg_restore() {
 /// 之后的初始化与标定都要走 BusyDelay, 靠那里的喂狗撑住。
 fn iwdg_start() {
     let r = iwdg();
-    r.kr.write(|w| w.key().enable()); // 解锁 PR/RLR
+    // ST 正确顺序：先写 0xCCCC 启动 IWDG，再写 0x5555 解锁 PR/RLR。
+    // 启动之前 PVU/RVU 不会清零，必须在启动后再等更新位清零，否则死循环。
+    r.kr.write(|w| w.key().start()); // 0xCCCC 启动看门狗
+    r.kr.write(|w| w.key().enable()); // 0x5555 解锁 PR/RLR
     r.pr.write(|w| w.pr().divide_by4()); // 32 kHz / 4 = 8 kHz
-    while r.sr.read().pvu().bit_is_set() {}
     r.rlr.write(|w| unsafe { w.bits(IWDG_RELOAD) });
+    while r.sr.read().pvu().bit_is_set() {}
     while r.sr.read().rvu().bit_is_set() {}
-    r.kr.write(|w| w.key().reset()); // 先把计数器装满, 避免从 0 起算
-    r.kr.write(|w| w.key().start());
+    r.kr.write(|w| w.key().reset()); // 0xAAAA 装满计数器
 }
 
 /// delay (DWT 忙等, 精确微秒)
@@ -1079,16 +1081,12 @@ mod app {
         }
         None => boot_led_show(0, false),
     }
-    // IWDG：首行已发出，现在才启动（#45：看门狗不得先于首行）
-    if !cfg!(feature = "diag_no_iwdg") {
-        iwdg_start();
-    }
-
     let rst_was_abnormal = matches!(rst_code, RST_CODE_IWDG | RST_CODE_WWDG);
 
     // ---- 电源 + 时钟: HSI → PLL → 256MHz ---- (S1)
     // #45 阶段日志：早期串口时钟准确（BRR 按实际 SWS 自适应），继续用
-    // 寄存器级通路打行，直到正式 USART1（S4）接管。IWDG 已启动，喂狗。
+    // 寄存器级通路打行，直到正式 USART1（S4）接管。IWDG 在 RCC freeze
+    // 之后启动；此前 iwdg_feed 为空操作。
     macro_rules! early_line {
         ($s:expr) => {{
             iwdg_feed();
@@ -1102,13 +1100,24 @@ mod app {
         unsafe { bootlog_append(&rec) };
     }
     early_line!("S1 enter: clock PLL\r\n");
+    early_line!("S1a: pwr freeze enter\r\n");
     let pwr = dp.PWR.constrain();
     let vos = pwr.freeze();
+    early_line!("S1b: pwr freeze done\r\n");
+    early_line!("S1c: rcc freeze enter\r\n");
     let ccdr = rcc
         .sysclk(256.MHz())
         .pclk1(64.MHz())
         .pclk2(64.MHz())
         .freeze(vos, &dp.SYSCFG);
+    early_line!("S1d: rcc freeze done\r\n");
+    // IWDG 必须在 RCC freeze 使能并确认 LSI 就绪后启动：PR/RLR 更新位
+    // (PVU/RVU) 由 LSI 时钟驱动，LSI 未起时等待会卡死。
+    early_line!("S1e: iwdg enter\r\n");
+    if !cfg!(feature = "diag_no_iwdg") {
+        iwdg_start();
+    }
+    early_line!("S1f: iwdg done\r\n");
     early_line!("S1 done: clock PLL 256M\r\n");
 
     // ---- DWT ---- (S2)
