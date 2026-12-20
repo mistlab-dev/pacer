@@ -35,8 +35,20 @@ pub const KIND_PANIC: u8 = 3;
 pub const KIND_HARDFAULT: u8 = 4;
 
 /// 阶段号（与固件启动步骤对应；0 = 最早，随日志补打）
+/// 12~15 为 S1 电源/时钟细阶段（产品审查 2026-12-21：S1a~S1d 写入
+/// Flash 启动记录并推进 BOOT_STAGE，串口静默时灯语也能区分）：
+///   12 = S1a PWR freeze enter, 13 = S1b PWR freeze done,
+///   14 = S1c RCC freeze enter, 15 = S1d RCC freeze done。
+/// IWDG 启动（S1e/S1f）不单独落盘——它在启动序列最前，卡死会
+/// 表现为复位循环且最后一条记录仍是 S0/S1 既有阶段。
 pub const STAGE_MIN: u8 = 0;
-pub const STAGE_MAX: u8 = 11;
+pub const STAGE_MAX: u8 = 15;
+
+/// S1 细阶段号（见 STAGE_MAX 注释）
+pub const STAGE_S1A_PWR_ENTER: u8 = 12;
+pub const STAGE_S1B_PWR_DONE: u8 = 13;
+pub const STAGE_S1C_RCC_ENTER: u8 = 14;
+pub const STAGE_S1D_RCC_DONE: u8 = 15;
 
 /// 复用 #39 的复位原因码（RST_CODE_*），直接 use 转出保持单一来源
 pub use crate::rst_store::{
@@ -51,7 +63,8 @@ use crate::bias_store::crc32;
 pub struct BootLogRec {
     /// 记录类型（KIND_*）
     pub kind: u8,
-    /// 阶段号（Panic/HardFault 时为发生时所处的阶段）
+    /// 阶段号（Panic/HardFault 时为发生时所处的阶段；12~15 为 S1
+    /// 电源/时钟细阶段）
     pub stage: u8,
     /// 本次复位原因码（RST_CODE_*）
     pub reason: u8,
@@ -318,5 +331,40 @@ mod tests {
     fn full_boundary() {
         assert!(!bootlog_full(0));
         assert!(bootlog_full(BOOTLOG_SLOTS));
+    }
+
+    /// S1 细阶段（12~15）编解码：旧固件记录（stage ≤ 11）与新细阶段
+    /// 记录都能解码——扫描不能因细阶段号越界把整条链路读断
+    #[test]
+    fn s1_detail_stages_roundtrip() {
+        let cases = [
+            (STAGE_S1A_PWR_ENTER, "pwr enter"),
+            (STAGE_S1B_PWR_DONE, "pwr done"),
+            (STAGE_S1C_RCC_ENTER, "rcc enter"),
+            (STAGE_S1D_RCC_DONE, "rcc done"),
+        ];
+        for (stage, tag) in cases {
+            let rec = bootlog_encode(KIND_STAGE_ENTER, stage, RST_CODE_POR, 0, &[0; 12]);
+            let d = bootlog_decode(&rec).unwrap();
+            assert_eq!(d.kind, KIND_STAGE_ENTER);
+            assert_eq!(d.stage, stage, "{}", tag);
+        }
+        // 越界阶段号仍然拒绝（+1 超过 STAGE_MAX）
+        let bad = bootlog_encode(KIND_STAGE_ENTER, STAGE_MAX + 1, RST_CODE_POR, 0, &[0; 12]);
+        assert!(bootlog_decode(&bad).is_none());
+    }
+
+    /// 扫描链路里混入细阶段记录：最后一条有效记录仍能被读到
+    #[test]
+    fn scan_mixed_with_detail_stages() {
+        let mut sector = vec![0xFFu8; 0x2_0000];
+        for s in [3u8, STAGE_S1A_PWR_ENTER, STAGE_S1C_RCC_ENTER] {
+            let off = BOOTLOG_BASE_OFF + s as usize % 16 * BOOTLOG_SIZE;
+            sector[off..off + BOOTLOG_SIZE]
+                .copy_from_slice(&bootlog_encode(KIND_STAGE_ENTER, s, RST_CODE_POR, 0, &[0; 12]));
+        }
+        let (rec, next) = bootlog_scan(&sector).unwrap();
+        assert_eq!(rec.stage, STAGE_S1C_RCC_ENTER);
+        assert!(next > 0);
     }
 }

@@ -453,10 +453,14 @@ fn boot_led_show(stage: u8, fault: bool) {
 }
 
 /// #45 故障死循环：panic/HardFault 打完 Flash 记录和串口后进入——
-/// 故障节奏双闪不停（喂狗保持灯语可观察；证据已在保留记录里，
-/// c-wind #45 允许"打完后仍可停住让看门狗复位"）。
+/// 故障节奏双闪不停。**循环里必须喂狗**：一轮故障灯语 ≈ 80+80+80+80
+/// +400+80+80ms ≈ 880ms，超过 500ms IWDG 窗口——不喂狗会被看门狗
+/// 打断重来（表现为灯语节奏被打断/板子反复复位），喂狗保持节奏稳定
+/// 可观察（证据已在保留记录里，c-wind #45 允许"打完后仍可停住让
+/// 看门狗复位"——这里选择保持灯语持续可观察，等地面介入）。
 fn boot_led_fault_loop() -> ! {
     loop {
+        iwdg_feed();
         boot_led_show(0, true);
     }
 }
@@ -464,6 +468,27 @@ fn boot_led_fault_loop() -> ! {
 /// confirm 改写持久化记录用的原因码：地面确认属软件动作（abnormal=0）
 fn rst_code_prev_confirmed() -> u8 {
     RST_CODE_SW
+}
+
+/// S1 细阶段号（core::bootlog 定义，固件侧别名——细化启动定位，
+/// 产品审查 2026-12-21：细阶段要写 Flash 启动记录，串口静默时灯语
+/// 也能区分停在哪一小步）
+use pacer_core::bootlog::{
+    STAGE_S1A_PWR_ENTER as BOOT_STAGE_PWR_ENTER, STAGE_S1B_PWR_DONE as BOOT_STAGE_PWR_DONE,
+    STAGE_S1C_RCC_ENTER as BOOT_STAGE_RCC_ENTER, STAGE_S1D_RCC_DONE as BOOT_STAGE_RCC_DONE,
+};
+
+/// S1 细阶段通用写法：推进 BOOT_STAGE + 落盘 StageEnter 记录 + 串口行。
+/// 追加写不擦扇区（仅写满时擦、bootlog_append 内部已放宽看门狗），
+/// 单条耗时远小于 500ms 窗口；喂狗由调用方的 early_line/自身覆盖——
+/// 这里落在 IWDG 已启动之后，前后各喂一次。
+fn bootlog_stage_detail(stage: u8, line: &str) {
+    iwdg_feed();
+    BOOT_STAGE.store(stage, Ordering::Relaxed);
+    let rec = bootlog_encode(KIND_STAGE_ENTER, stage, RST_CODE_NOW.load(Ordering::Relaxed), 0, &[0; 12]);
+    unsafe { bootlog_append(&rec) };
+    unsafe { early_uart_write(line) };
+    iwdg_feed();
 }
 
 /// #43 验收（c-wind 二审）：Flash 落盘请求——CLI 分支（400Hz 中断）只
@@ -500,35 +525,69 @@ fn iwdg_feed() {
 /// 临时把 IWDG 超时拉长（flash 扇区擦除典型 ~1s, hal 内部自旋无法中途喂狗）。
 /// 超时按寄存器设置唯一口径：LSI 32 kHz / 256 = 125 Hz，RLR=0xFFF(4095)
 /// → 4095/125 ≈ 32.7 s。（旧的"约 131 秒"说法有误，已按寄存器更正。）
+///
+/// 解锁用 KR=0x5555（`key().enable()`，RM0433 45.3.6：改 PR/RLR 前必须
+/// 先写 0x5555，写其他值会重新保护）。产品审查 2026-12-21 指出的旧
+/// bug：这里原来写的是 `key().reset()`（0xAAAA 喂狗）——PR/RLR 一直
+/// 处于写保护，超时拉长从未生效，擦除超过 500ms 会被看门狗复位。
+/// 顺序：解锁 → 等 PVU → 写 PR → 等 PVU → 写 RLR → 等 RVU → 写
+/// 0xAAAA 重新上锁并装满计数器。IWDG 未启动时（diag_no_iwdg 或启动
+/// 前的早期记录擦除）这些写入同样无害。
 fn iwdg_slow() {
     let r = iwdg();
-    r.kr.write(|w| w.key().reset()); // KR = 0x5555 解锁 PR/RLR
+    r.kr.write(|w| w.key().enable()); // KR = 0x5555 解锁 PR/RLR
     while r.sr.read().pvu().bit_is_set() {}
     r.pr.write(|w| w.pr().divide_by256()); // 32 kHz / 256 = 125 Hz
     while r.sr.read().pvu().bit_is_set() {}
     r.rlr.write(|w| unsafe { w.bits(0xFFF) }); // 4095 / 125 Hz ≈ 32.7 s
     while r.sr.read().rvu().bit_is_set() {}
-    r.kr.write(|w| w.key().reset());
+    r.kr.write(|w| w.key().reset()); // 0xAAAA 重新上锁 + 装满计数器
 }
 
-/// 恢复正常 IWDG 超时 (500ms) 并装满计数
+/// 恢复正常 IWDG 超时 (500ms) 并装满计数（解锁口径同 `iwdg_slow`）
 fn iwdg_restore() {
     let r = iwdg();
-    r.kr.write(|w| w.key().reset()); // KR = 0x5555 解锁 PR/RLR
+    r.kr.write(|w| w.key().enable()); // KR = 0x5555 解锁 PR/RLR
     while r.sr.read().pvu().bit_is_set() {}
     r.pr.write(|w| w.pr().divide_by4()); // 8 kHz
     while r.sr.read().pvu().bit_is_set() {}
     r.rlr.write(|w| unsafe { w.bits(IWDG_RELOAD) });
     while r.sr.read().rvu().bit_is_set() {}
-    r.kr.write(|w| w.key().reset());
+    r.kr.write(|w| w.key().reset()); // 0xAAAA 重新上锁 + 装满计数器
 }
 
-/// 启动 IWDG。启动后关不掉, 所以放在时钟就绪之后、外设初始化之前;
-/// 之后的初始化与标定都要走 BusyDelay, 靠那里的喂狗撑住。
+/// LSI 就绪等待上限（复位态 DWT 未启用，按 HSI 64MHz 下 nop 循环估算）：
+/// LSI 数据手册最长启动时间 ~130µs，6_000_000 次循环远大于 100ms——
+/// 这个上限纯粹是防卡死兜底：LSI 硬件异常永远不 ready 时宁可跳过
+/// PR/RLR 配置继续启动（默认 500ms 超时），也不在无任何输出（串口/
+/// 灯语都已打完）的早期无界挂死。
+const LSI_RDY_WAIT_LOOPS: u32 = 6_000_000;
+
+/// 启动 IWDG（500ms）。启动后关不掉。启动点在首行日志 + PE1 灯语
+/// 之后、电源/时钟初始化之前（产品审查 2026-12-21，改回 cd99729
+/// 之前的位置）：IWDG 由独立 LSI 驱动（RM0433 45.1），写 0xCCCC 时
+/// 硬件强制打开 LSI（RM0433 8.5.2），不需要先完成 PLL/时钟树初始化
+/// ——放回时钟配置之前，电源/时钟初始化卡死同样受 500ms 看门狗
+/// 保护，复位后能靠启动记录+灯语定位。之后的初始化与标定都要走
+/// BusyDelay，靠那里的喂狗撑住。
 fn iwdg_start() {
     let r = iwdg();
-    // ST 正确顺序：先写 0xCCCC 启动 IWDG，再写 0x5555 解锁 PR/RLR。
-    // 启动之前 PVU/RVU 不会清零，必须在启动后再等更新位清零，否则死循环。
+    // LSI 就绪再启动（产品审查 2026-12-21）：0xCCCC 会硬件强制开
+    // LSI，但 PVU/RVU 更新位与计数器都由 LSI 驱动——LSI 未就绪时
+    // 写 PR/RLR 不生效、等待位也不清。显式置位 RCC_CSR.LSION 并等
+    // LSIRDY，超时兜底直接返回（下次启动灯语停在 S1e 阶段可定位）。
+    let rcc = unsafe { &*pac::RCC::ptr() };
+    rcc.csr.modify(|_, w| w.lsion().on());
+    let mut guard = 0u32;
+    while rcc.csr.read().lsirdy().bit_is_clear() {
+        guard += 1;
+        if guard >= LSI_RDY_WAIT_LOOPS {
+            return;
+        }
+    }
+    // ST 正确顺序（RM0433 45.3.3 不使用窗口）：先写 0xCCCC 启动
+    // IWDG，再写 0x5555 解锁 PR/RLR，配置后等更新位清零。启动之前
+    // PVU/RVU 不会清零，必须在启动后再等，否则死循环。
     r.kr.write(|w| w.key().start()); // 0xCCCC 启动看门狗
     r.kr.write(|w| w.key().enable()); // 0x5555 解锁 PR/RLR
     r.pr.write(|w| w.pr().divide_by4()); // 32 kHz / 4 = 8 kHz
@@ -1083,10 +1142,29 @@ mod app {
     }
     let rst_was_abnormal = matches!(rst_code, RST_CODE_IWDG | RST_CODE_WWDG);
 
+    // ---- IWDG 启动（产品审查 2026-12-21 改回此处）----
+    // 首行日志 + PE1 灯语已发完、电源/时钟还没动。IWDG 由独立 LSI
+    // 驱动（RM0433 45.1），写 0xCCCC 时硬件强制打开 LSI（RM0433
+    // 8.5.2，LSI 启动最长 ~130µs），不需要先完成 PLL/时钟树初始化。
+    // 放回时钟配置之前：电源/时钟配置这一段卡死同样受 500ms 看门狗
+    // 保护，反复复位时启动记录/灯语能定位到停住的阶段。
+    // （cd99729 曾把启动挪到 RCC freeze 之后，本 PR 改回。）
+    // diag_no_iwdg 诊断构建跳过启动——喂狗函数写 KR 对未启动的
+    // IWDG 无副作用，其余路径不变。
+    early_uart_write("S1e: iwdg start\r\n");
+    if !cfg!(feature = "diag_no_iwdg") {
+        iwdg_start();
+    }
+    early_uart_write("S1f: iwdg done\r\n");
+    // 启动后立即喂一次：S1 记录落盘走 bootlog_append，扇区恰好写满
+    // 时会先整扇区擦除（~1s，iwdg_slow 已放宽到 32.7s 兜底）——计数
+    // 从装满状态起算，擦除期不挨着 500ms 窗口。
+    iwdg_feed();
+
     // ---- 电源 + 时钟: HSI → PLL → 256MHz ---- (S1)
     // #45 阶段日志：早期串口时钟准确（BRR 按实际 SWS 自适应），继续用
-    // 寄存器级通路打行，直到正式 USART1（S4）接管。IWDG 在 RCC freeze
-    // 之后启动；此前 iwdg_feed 为空操作。
+    // 寄存器级通路打行，直到正式 USART1（S4）接管。IWDG 已在上方启动，
+    // early_line 每次顺带喂狗。
     macro_rules! early_line {
         ($s:expr) => {{
             iwdg_feed();
@@ -1100,24 +1178,22 @@ mod app {
         unsafe { bootlog_append(&rec) };
     }
     early_line!("S1 enter: clock PLL\r\n");
-    early_line!("S1a: pwr freeze enter\r\n");
+    // S1 细阶段（产品审查 2026-12-21）：不只发串口，同时写入 Flash
+    // 启动记录并推进 BOOT_STAGE——串口 0 字节时灯语也能区分停在哪
+    // 一小步（stage 12~15：PWR enter/done、RCC enter/done）。这些
+    // 记录走 bootlog_append 追加写，不擦扇区，耗时远小于 500ms 窗口
+    // （仅扇区写满时才擦，bootlog_append 内部已 iwdg_slow 放宽）。
+    bootlog_stage_detail(BOOT_STAGE_PWR_ENTER, "S1a: pwr freeze enter\r\n");
     let pwr = dp.PWR.constrain();
     let vos = pwr.freeze();
-    early_line!("S1b: pwr freeze done\r\n");
-    early_line!("S1c: rcc freeze enter\r\n");
+    bootlog_stage_detail(BOOT_STAGE_PWR_DONE, "S1b: pwr freeze done\r\n");
+    bootlog_stage_detail(BOOT_STAGE_RCC_ENTER, "S1c: rcc freeze enter\r\n");
     let ccdr = rcc
         .sysclk(256.MHz())
         .pclk1(64.MHz())
         .pclk2(64.MHz())
         .freeze(vos, &dp.SYSCFG);
-    early_line!("S1d: rcc freeze done\r\n");
-    // IWDG 必须在 RCC freeze 使能并确认 LSI 就绪后启动：PR/RLR 更新位
-    // (PVU/RVU) 由 LSI 时钟驱动，LSI 未起时等待会卡死。
-    early_line!("S1e: iwdg enter\r\n");
-    if !cfg!(feature = "diag_no_iwdg") {
-        iwdg_start();
-    }
-    early_line!("S1f: iwdg done\r\n");
+    bootlog_stage_detail(BOOT_STAGE_RCC_DONE, "S1d: rcc freeze done\r\n");
     early_line!("S1 done: clock PLL 256M\r\n");
 
     // ---- DWT ---- (S2)
