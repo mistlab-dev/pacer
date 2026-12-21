@@ -626,6 +626,28 @@ fn iwdg_feed() {
     iwdg().kr.write(|w| w.key().reset());
 }
 
+/// 等 PVU/RVU 清零（有界；三审建议项：iwdg_slow/iwdg_restore 也在
+/// 启动记录扇区写满擦除时会走到，那里的无上限自旋同样要兜底）。
+/// 返回 false = 超时（寄存器更新位一直不清，LSI 异常或写入不生效）。
+fn iwdg_wait_updates() -> bool {
+    let r = iwdg();
+    let mut g = 0u32;
+    while r.sr.read().pvu().bit_is_set() {
+        g += 1;
+        if g >= IWDG_SR_WAIT_LOOPS {
+            return false;
+        }
+    }
+    let mut g = 0u32;
+    while r.sr.read().rvu().bit_is_set() {
+        g += 1;
+        if g >= IWDG_SR_WAIT_LOOPS {
+            return false;
+        }
+    }
+    true
+}
+
 /// 临时把 IWDG 超时拉长（flash 扇区擦除典型 ~1s, hal 内部自旋无法中途喂狗）。
 /// 超时按寄存器设置唯一口径：LSI 32 kHz / 256 = 125 Hz，RLR=0xFFF(4095)
 /// → 4095/125 ≈ 32.7 s。（旧的"约 131 秒"说法有误，已按寄存器更正。）
@@ -637,26 +659,37 @@ fn iwdg_feed() {
 /// 顺序：解锁 → 等 PVU → 写 PR → 等 PVU → 写 RLR → 等 RVU → 写
 /// 0xAAAA 重新上锁并装满计数器。IWDG 未启动时（diag_no_iwdg 或启动
 /// 前的早期记录擦除）这些写入同样无害。
+/// **PVU/RVU 等待有上限**（三审建议项）：超时直接返回，不再自旋——
+/// 更新位永不清时后续擦除本来也会失败，宁可放弃拉长也不卡死。
 fn iwdg_slow() {
     let r = iwdg();
     r.kr.write(|w| w.key().enable()); // KR = 0x5555 解锁 PR/RLR
-    while r.sr.read().pvu().bit_is_set() {}
+    if !iwdg_wait_updates() {
+        return;
+    }
     r.pr.write(|w| w.pr().divide_by256()); // 32 kHz / 256 = 125 Hz
-    while r.sr.read().pvu().bit_is_set() {}
+    if !iwdg_wait_updates() {
+        return;
+    }
     r.rlr.write(|w| unsafe { w.bits(0xFFF) }); // 4095 / 125 Hz ≈ 32.7 s
-    while r.sr.read().rvu().bit_is_set() {}
+    let _ = iwdg_wait_updates();
     r.kr.write(|w| w.key().reset()); // 0xAAAA 重新上锁 + 装满计数器
 }
 
-/// 恢复正常 IWDG 超时 (500ms) 并装满计数（解锁口径同 `iwdg_slow`）
+/// 恢复正常 IWDG 超时 (500ms) 并装满计数（解锁口径同 `iwdg_slow`，
+/// PVU/RVU 等待同样有上限——三审建议项）
 fn iwdg_restore() {
     let r = iwdg();
     r.kr.write(|w| w.key().enable()); // KR = 0x5555 解锁 PR/RLR
-    while r.sr.read().pvu().bit_is_set() {}
+    if !iwdg_wait_updates() {
+        return;
+    }
     r.pr.write(|w| w.pr().divide_by4()); // 8 kHz
-    while r.sr.read().pvu().bit_is_set() {}
+    if !iwdg_wait_updates() {
+        return;
+    }
     r.rlr.write(|w| unsafe { w.bits(IWDG_RELOAD) });
-    while r.sr.read().rvu().bit_is_set() {}
+    let _ = iwdg_wait_updates();
     r.kr.write(|w| w.key().reset()); // 0xAAAA 重新上锁 + 装满计数器
 }
 
@@ -995,13 +1028,20 @@ fn i2c_start_read(addr7: u8, nbytes: usize) -> Result<(), ()> {
 }
 
 /// 寄存器写：addr 写 bytes（单次 START，AUTOEND）
+///
+/// **TXIS 必须在写字节之前等**（产品审查 2026-12-21 三审阻断项 1）：
+/// AUTOEND 模式下 NBYTES 计满后硬件直接发 STOP 并置 STOPF，最后一个
+/// 字节写进 TXDR 之后 TXIS 不会再置位——写成"写后等 TXIS"时每一次
+/// 写寄存器都会在超时后返回 Err，正常板子的 IMU 初始化直接失败停机。
+/// HAL `i2c.rs:572-583` 同样是写前等 TXIS。
 fn i2c_reg_write(addr7: u8, bytes: &[u8]) -> Result<(), ()> {
     let i2c = unsafe { &*pac::I2C1::ptr() };
     i2c_wait_bus_free()?;
     i2c_start_write(addr7, bytes.len())?;
     for &b in bytes {
-        i2c.txdr.write(|w| w.txdata().bits(b));
+        // 地址 ACK 后 TXIS 置位（TXDR 空且可写）；每字节前等
         i2c_wait(|| i2c.isr.read().txis().bit_is_clear())?;
+        i2c.txdr.write(|w| w.txdata().bits(b));
     }
     // 等 STOPF（AUTOEND 自动发停止）
     i2c_wait(|| i2c.isr.read().stopf().bit_is_clear())?;
@@ -1011,13 +1051,15 @@ fn i2c_reg_write(addr7: u8, bytes: &[u8]) -> Result<(), ()> {
 
 /// 寄存器读（write-then-read 两段式）：先写寄存器地址（写段 AUTOEND
 /// 发 STOP，读段重新 START——ICM20948 标准随机读时序），再读。
+/// TXIS 等待同样在写字节**之前**（三审阻断项 1；单字节写段写完后
+/// TXIS 不再置位，AUTOEND 直接发 STOP 置 STOPF，写后等一定超时）。
 fn i2c_reg_read(addr7: u8, reg: u8, buf: &mut [u8]) -> Result<(), ()> {
     let i2c = unsafe { &*pac::I2C1::ptr() };
     i2c_wait_bus_free()?;
     // 写阶段：1 字节寄存器地址
     i2c_start_write(addr7, 1)?;
-    i2c.txdr.write(|w| w.txdata().bits(reg));
     i2c_wait(|| i2c.isr.read().txis().bit_is_clear())?;
+    i2c.txdr.write(|w| w.txdata().bits(reg));
     // 等 STOPF（写段结束）
     i2c_wait(|| i2c.isr.read().stopf().bit_is_clear())?;
     i2c_clear_errors();
