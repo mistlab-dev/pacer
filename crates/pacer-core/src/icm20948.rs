@@ -52,7 +52,10 @@ pub const R3_SLV1_CTRL: u8 = 0x09;
 /* AK09916 磁力计 */
 pub const AK_ADDR: u8 = 0x0C;
 pub const AK_ST1: u8 = 0x10;
+pub const AK_WIA1: u8 = 0x01;
 pub const AK_CNTL2: u8 = 0x31;
+/// AK09916 WHO_AM_I (WIA1) 期望值
+pub const AK09916_ID: u8 = 0x48;
 
 /* Bank 0 数据寄存器 */
 pub const R0_ACCEL_XOUT: u8 = 0x2D; // 14 字节: accel(6) + gyro(6) + temp(2)
@@ -77,6 +80,8 @@ pub enum IcmError {
     I2c,
     /// WHO_AM_I 不匹配
     BadId(u8),
+    /// AK09916 磁力计 WIA1 不匹配
+    BadMagId(u8),
     NotReady,
 }
 
@@ -85,6 +90,7 @@ impl core::fmt::Display for IcmError {
         match self {
             IcmError::I2c => write!(f, "I2C error"),
             IcmError::BadId(id) => write!(f, "WHO_AM_I=0x{:02x}, expected 0x{:02x}", id, ICM20948_ID),
+            IcmError::BadMagId(id) => write!(f, "MAG WIA1=0x{:02x}, expected 0x{:02x}", id, AK09916_ID),
             IcmError::NotReady => write!(f, "not ready"),
         }
     }
@@ -327,6 +333,46 @@ where
         }
     }
 
+    /// 读取 AK09916 磁力计 ID（产品审查 2026-12-21：启动时必须读芯片 ID
+    /// 核对，原来只配置没读）。经 ICM20948 Bank3 的 I2C master：临时把
+    /// SLV0 指向 AK09916 的 WIA1(0x01)，读回 EXT_SENS_DATA(0x3B) 首字节，
+    /// 然后恢复常规数据读取配置（SLV0 读 ST1+9B）。
+    pub fn read_mag_id(&mut self, delay: &mut impl DelayUs) -> Result<u8, IcmError> {
+        self.select_bank(3)?;
+        // 暂时停掉 SLV0/SLV1 自动读取，避免和配置过程打架
+        self.write_reg(R3_SLV0_CTRL, 0x00)?;
+        self.write_reg(R3_SLV1_CTRL, 0x00)?;
+        // SLV0 配置为从 AK09916 的 WIA1 读 1 字节
+        self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?;
+        self.write_reg(R3_SLV0_REG, AK_WIA1)?;
+        self.write_reg(R3_SLV0_CTRL, 0x81)?; // 1 byte, enable
+        delay.delay_us(1_000);
+        self.select_bank(0)?;
+        let id = self.read_reg(R3_EXT_SENS_DATA)?;
+        // 恢复 init 里的常规磁力计配置（Bank3 的 SLV0 读 ST1 起 9 字节）
+        self.select_bank(3)?;
+        self.write_reg(R3_SLV0_CTRL, 0x00)?;
+        self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?;
+        self.write_reg(R3_SLV0_REG, AK_ST1)?;
+        self.write_reg(R3_SLV0_CTRL, 0x89)?; // 9 bytes, enable
+        self.write_reg(R3_SLV1_ADDR, AK_ADDR)?;
+        self.write_reg(R3_SLV1_REG, AK_CNTL2)?;
+        self.write_reg(R3_SLV0_DO, 0x02)?; // CNTL2=0x02: 连续测量模式 2
+        self.write_reg(R3_SLV1_CTRL, 0x81)?; // 1 byte, enable
+        self.select_bank(0)?;
+        Ok(id)
+    }
+
+    /// 读取并核对 AK09916 磁力计 ID（启动自检用）
+    pub fn verify_mag_id(&mut self, delay: &mut impl DelayUs) -> Result<(), IcmError> {
+        let id = self.read_mag_id(delay)?;
+        if id == AK09916_ID {
+            Ok(())
+        } else {
+            Err(IcmError::BadMagId(id))
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -512,6 +558,29 @@ mod tests {
     fn scale_formulas() {
         assert!((accel_scale_for_range(8) - 8.0 * 9.80665 / 32768.0).abs() < 1e-6);
         assert!((gyro_scale_for_range(1000) - 1000.0 / 32768.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mag_id_read_ok() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        // I2C master 把 AK09916 WIA1 搬到 EXT_SENS_DATA(0x3B, bank0)
+        icm.i2c.regs.borrow_mut().insert((0, R3_EXT_SENS_DATA), AK09916_ID);
+        assert_eq!(icm.read_mag_id(&mut NoDelay), Ok(AK09916_ID));
+        // 恢复常规配置：SLV0 重新读 ST1(0x10)、9 字节、enable
+        let log = icm.i2c.log.borrow().clone();
+        assert!(log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV0_REG && *v == AK_ST1));
+        assert!(log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV0_CTRL && *v == 0x89));
+    }
+
+    #[test]
+    fn mag_id_read_bad() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        icm.i2c.regs.borrow_mut().insert((0, R3_EXT_SENS_DATA), 0x00);
+        assert_eq!(icm.read_mag_id(&mut NoDelay), Ok(0x00));
     }
 
     #[test]

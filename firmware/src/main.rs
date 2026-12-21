@@ -33,8 +33,10 @@ use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState}
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
 use pacer_core::bootlog::{
-    bootlog_encode, bootlog_full, bootlog_next_write_slot, bootlog_scan, hardfault_data, KIND_HARDFAULT, KIND_PANIC,
-    KIND_STAGE_ENTER, BOOTLOG_BASE_OFF, BOOTLOG_SECTOR, BOOTLOG_SIZE,
+    bootlog_encode, bootlog_full, bootlog_next_write_slot, bootlog_scan, hardfault_data,
+    periph_name, KIND_HARDFAULT, KIND_PANIC, KIND_PERIPH_FAIL, KIND_STAGE_ENTER,
+    BOOTLOG_BASE_OFF, BOOTLOG_SECTOR, BOOTLOG_SIZE, PERIPH_BAT_ADC, PERIPH_IMU,
+    PERIPH_IMU_CAL, PERIPH_MAG, PERIPH_TIM1_PWM, PERIPH_TIM2, PERIPH_USART1, PERIPH_USART3,
 };
 use pacer_core::rst_store::{
     rst_decode, rst_encode, rst_next_record, RST_CODE_BOR, RST_CODE_IWDG, RST_CODE_OTHER,
@@ -452,6 +454,33 @@ fn boot_led_show(stage: u8, fault: bool) {
     }
 }
 
+/// 故障灯语一轮的"喂狗版"延时：把长延时切成小段，每段之间喂狗。
+/// 故障节奏一轮 ~720ms > IWDG 500ms 窗口——只在循环顶部喂狗仍会被
+/// 复位（日志被冲掉），必须在亮灭/停顿内部也喂。
+fn fault_delay_feed(cycles: u32) {
+    // 单段上限：按 64MHz 估 ~50ms（256MHz 下 ~12.5ms），远小于 500ms
+    const CHUNK: u32 = 3_200_000;
+    let mut left = cycles;
+    while left > 0 {
+        let n = if left > CHUNK { CHUNK } else { left };
+        early_delay(n);
+        left -= n;
+        iwdg_feed();
+    }
+}
+
+/// 故障节奏双闪一轮 + 分片喂狗（panic/HardFault/外设失败停机共用）
+fn boot_led_fault_cycle_fed() {
+    early_led(true);
+    fault_delay_feed(5_000_000);
+    early_led(false);
+    fault_delay_feed(5_000_000);
+    early_led(true);
+    fault_delay_feed(5_000_000);
+    early_led(false);
+    fault_delay_feed(25_000_000);
+}
+
 /// #45 故障死循环：panic/HardFault 打完 Flash 记录和串口后进入——
 /// 故障节奏双闪不停。**循环里必须喂狗**：一轮故障灯语 ≈ 80+80+80+80
 /// +400+80+80ms ≈ 880ms，超过 500ms IWDG 窗口——不喂狗会被看门狗
@@ -461,7 +490,7 @@ fn boot_led_show(stage: u8, fault: bool) {
 fn boot_led_fault_loop() -> ! {
     loop {
         iwdg_feed();
-        boot_led_show(0, true);
+        boot_led_fault_cycle_fed();
     }
 }
 
@@ -489,6 +518,41 @@ fn bootlog_stage_detail(stage: u8, line: &str) {
     unsafe { bootlog_append(&rec) };
     unsafe { early_uart_write(line) };
     iwdg_feed();
+}
+
+/// 启动外设自检失败统一处理（产品审查 2026-12-21 新增）：
+/// ① 写出 KIND_PERIPH_FAIL Flash 启动记录（data[0]=外设 ID，data[1..]=
+///    失败原因前 11B）——下次启动首行回放能点出"哪个外设、什么原因"；
+/// ② 串口打印外设名 + 失败原因（USART1 若本身坏了走不到这，Flash+灯语
+///    兜底）；③ 四路电机保持停转——本函数在 init 中调用，PWM 要么还没
+///    配（S9 前）要么停在 1000us idle（S9 后），RTIC 控制环尚未启动，
+///    没有任何路径会推油门；④ 停机等待并持续喂狗（不触发看门狗复位，
+///    避免反复复位把失败记录冲掉），PE1 故障灯语持续可观察等地面介入。
+fn boot_fail_wait(periph: u8, stage: u8, reason: &str) -> ! {
+    iwdg_feed();
+    BOOT_STAGE.store(stage, Ordering::Relaxed);
+    let mut data = [0u8; 12];
+    data[0] = periph;
+    {
+        let r = reason.as_bytes();
+        let n = r.len().min(11);
+        data[1..1 + n].copy_from_slice(&r[..n]);
+    }
+    let rec = bootlog_encode(KIND_PERIPH_FAIL, stage, RST_CODE_NOW.load(Ordering::Relaxed), 0, &data);
+    unsafe { bootlog_append(&rec) };
+    // 串口：early 通路（USART1 若坏了静默返回，Flash+灯语兜底）
+    {
+        let mut s = heapless::String::<80>::new();
+        let _ = write!(s, "BOOT FAIL: {} {}\r\n", periph_name(periph), reason);
+        unsafe { early_uart_write(s.as_str()) };
+    }
+    // 故障灯语循环：分片喂狗，不让 500ms 窗口被打断（见
+    // boot_led_fault_cycle_fed 注释）——失败记录/串口证据留在 Flash，
+    // 板子停在等待等地面介入，不因看门狗反复复位冲掉日志。
+    loop {
+        iwdg_feed();
+        boot_led_fault_cycle_fed();
+    }
 }
 
 /// #43 验收（c-wind 二审）：Flash 落盘请求——CLI 分支（400Hz 中断）只
@@ -595,6 +659,24 @@ fn iwdg_start() {
     while r.sr.read().pvu().bit_is_set() {}
     while r.sr.read().rvu().bit_is_set() {}
     r.kr.write(|w| w.key().reset()); // 0xAAAA 装满计数器
+}
+
+/// I2C 总线空闲等待（有界超时，DWT 周期计数）。HAL 的 write_read 内部
+/// busy_wait 只在 BERR/ARLO/NACK 时返回 Err，SDA/SCL 被物理拉死且无错误
+/// 标志时会无限自旋——这里在每次 I2C 检测前先做有界预检，卡死时返回
+/// 一个可落盘、可打串口的明确失败，而不是等 IWDG 500ms 复位（那样
+/// 打不出外设名和原因）。DWT 在 S2 已启用。256MHz 下 ~10ms 上限。
+const I2C_BUSY_WAIT_CYCLES: u32 = 2_560_000;
+
+fn i2c_bus_free_timeout() -> bool {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    let start = cortex_m::peripheral::DWT::cycle_count();
+    while i2c.isr.read().busy().bit_is_set() {
+        if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) >= I2C_BUSY_WAIT_CYCLES {
+            return false;
+        }
+    }
+    true
 }
 
 /// delay (DWT 忙等, 精确微秒)
@@ -803,7 +885,7 @@ fn maintenance_allowed(state: FlightState) -> Result<(), ()> {
 /// 诊断标记表：`#[used]` 强制保留启动阶段 / panic / HardFault 字符串，
 /// 防止链接期把独立字面量所在的匿名 rodata 段回收。
 #[used]
-static DIAG_MARKERS: [&str; 14] = [
+static DIAG_MARKERS: [&str; 17] = [
     "PACER BOOT",
     "RST: now=",
     "BOOTLOG: last=",
@@ -814,6 +896,9 @@ static DIAG_MARKERS: [&str; 14] = [
     "S7 done: FLASH split",
     "S9 done: TIM1 PWM",
     "S11 done: TIM2/RTIC READY",
+    "BOOT FAIL: ",
+    "PACER GPS: NOT INSTALLED",
+    "PACER TOF: NOT INSTALLED",
     "PACER PANIC",
     "HARD FAULT",
     "PC=",
@@ -1065,6 +1150,7 @@ mod app {
                 KIND_STAGE_ENTER => "STAGE",
                 KIND_PANIC => "PANIC",
                 KIND_HARDFAULT => "HARDFAULT",
+                KIND_PERIPH_FAIL => "PERIPH_FAIL",
                 _ => "?",
             };
             let mut s = heapless::String::<160>::new();
@@ -1076,6 +1162,19 @@ mod app {
                     s,
                     "BOOTLOG: last={} stage={} reason={} pc=0x{:08X} hfsr=0x{:08X} cfsr=0x{:08X}\r\n",
                     kind_name, rec.stage, rec.reason, pc, hfsr, cfsr
+                );
+            } else if rec.kind == KIND_PERIPH_FAIL {
+                // 外设自检失败：data[0]=外设 ID，data[1..]=失败原因 ASCII
+                let mut msg = heapless::String::<12>::new();
+                for b in rec.data[1..].iter() {
+                    if *b == 0 { break; }
+                    let _ = msg.push(*b as char);
+                }
+                let _ = write!(
+                    s,
+                    "BOOTLOG: last={} stage={} reason={} periph={} msg=\"{}\"\r\n",
+                    kind_name, rec.stage, rec.reason,
+                    periph_name(rec.data[0]), msg.as_str()
                 );
             } else if rec.kind == KIND_PANIC {
                 let mut msg = heapless::String::<16>::new();
@@ -1135,7 +1234,9 @@ mod app {
         Some(rec) => {
             boot_led_show(
                 rec.stage,
-                rec.kind == KIND_PANIC || rec.kind == KIND_HARDFAULT,
+                rec.kind == KIND_PANIC
+                    || rec.kind == KIND_HARDFAULT
+                    || rec.kind == KIND_PERIPH_FAIL,
             );
         }
         None => boot_led_show(0, false),
@@ -1241,15 +1342,20 @@ mod app {
     early_line!("S4 enter: USART1 CLI\r\n");
     let tx1 = gpioa.pa9.into_alternate::<7>();
     let rx1 = gpioa.pa10.into_alternate::<7>();
-    let usart1: Serial<_> = dp
+    // 自检：USART1 初始化失败不再 panic（产品审查 2026-12-21）——
+    // 打出串口名 + 失败原因，写 Flash 记录，停机等待并喂狗。
+    // 若调试串口本身坏了，early_uart_write 静默返回，Flash+PE1 灯语兜底。
+    let usart1: Serial<_> = match dp
         .USART1
         .serial(
             (tx1, rx1),
             DEBUG_UART_BAUD.Hz(),
             ccdr.peripheral.USART1,
             &ccdr.clocks,
-        )
-        .unwrap();
+        ) {
+        Ok(s) => s,
+        Err(_) => boot_fail_wait(PERIPH_USART1, 4, "init failed"),
+    };
     let (cli_tx_raw, cli_rx) = usart1.split();
     // #29：USART1 输出走队列缓冲，控制拍内只做非阻塞 drain
     let mut cli_tx = UartTxQueue::new(cli_tx_raw);
@@ -1265,15 +1371,18 @@ mod app {
     cli_tx.write_blocking("S5 enter: USART3 remote\r\n");
     let tx3 = gpiod.pd8.into_alternate::<7>();
     let rx3 = gpiod.pd9.into_alternate::<7>();
-    let usart3: Serial<_> = dp
+    // 自检：USART3 初始化失败同样不 panic，打出串口名 + 失败原因后停机等待喂狗。
+    let usart3: Serial<_> = match dp
         .USART3
         .serial(
             (tx3, rx3),
             config::CFG_REMOTE_UART_BAUD.Hz(),
             ccdr.peripheral.USART3,
             &ccdr.clocks,
-        )
-        .unwrap();
+        ) {
+        Ok(s) => s,
+        Err(_) => boot_fail_wait(PERIPH_USART3, 5, "init failed"),
+    };
     let (_remote_tx, remote_rx) = usart3.split();
     cli_tx.write_blocking("S5 done: USART3 remote\r\n");
 
@@ -1293,12 +1402,35 @@ mod app {
         &ccdr.clocks,
     ));
     let mut imu = Icm20948::new(hal_i2c);
-    let imu_ok = imu.init(&mut delay, 400, 8, 1000).is_ok();
-    cli_tx.write_blocking(if imu_ok {
-        "S6 done: I2C1+IMU OK\r\n"
-    } else {
-        "S6 done: I2C1 open, IMU init FAIL\r\n"
-    });
+    // 自检：I2C 总线有界预检（总线物理卡死时 HAL 会无限自旋，见
+    // i2c_bus_free_timeout 注释）——超时按 IMU 失败落盘+停机等待。
+    if !i2c_bus_free_timeout() {
+        cli_tx.write_blocking("S6 done: I2C1 BUS BUSY TIMEOUT\r\n");
+        boot_fail_wait(PERIPH_IMU, 6, "I2C bus busy timeout");
+    }
+    // 自检：IMU 初始化失败不再继续启动（产品审查 2026-12-21）——
+    // 打出 IMU + 失败原因，写 Flash 记录，停机等待并喂狗。
+    if let Err(e) = imu.init(&mut delay, 400, 8, 1000) {
+        cli_tx.write_blocking("S6 done: I2C1+IMU init FAIL\r\n");
+        let mut rsn = heapless::String::<24>::new();
+        let _ = write!(rsn, "init fail: {}", e);
+        boot_fail_wait(PERIPH_IMU, 6, rsn.as_str());
+    }
+    // 自检：磁力计必须读芯片 ID 核对（原来只配置没读，产品审查点名）
+    if !i2c_bus_free_timeout() {
+        cli_tx.write_blocking("S6 done: I2C1 BUS BUSY TIMEOUT (mag)\r\n");
+        boot_fail_wait(PERIPH_MAG, 6, "I2C bus busy timeout");
+    }
+    if let Err(e) = imu.verify_mag_id(&mut delay) {
+        cli_tx.write_blocking("S6 done: MAGNETOMETER ID FAIL\r\n");
+        let mut rsn = heapless::String::<32>::new();
+        let _ = write!(rsn, "id check: {}", e);
+        boot_fail_wait(PERIPH_MAG, 6, rsn.as_str());
+    }
+    cli_tx.write_blocking("S6 done: I2C1+IMU OK\r\n");
+    // 到这里 IMU 已初始化成功（失败路径已在上面停机等待），imu_ok 恒 true；
+    // 保留变量供后续标定/控制环/Local 使用（运行期失效仍由 ctrl_tick 置 false）。
+    let imu_ok = true;
 
     // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ---- (S7)
     // #39 审查修复 + issue #45 更正：复位原因记录放 **bank2 扇区 2**
@@ -1373,24 +1505,31 @@ mod app {
         unsafe { bootlog_append(&rec) };
     }
     cli_tx.write_blocking("S8 enter: IMU bias load/calib\r\n");
-    if imu_ok {
-        if let Some(rec) = bias_flash_load(&bias_bank, bias_off) {
-            // 有效记录: 直接加载, 免去上电静置标定
-            imu.set_gyro_bias(&rec.gyro);
-            imu.set_accel_bias(&rec.accel);
-            cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL LOADED\r\n");
-        } else {
-            // 无有效记录: 常规上电标定 (需静置 ~2.5s) 并立即落盘
-            let g_ok = imu.calibrate_gyro(500, &mut delay).is_ok();
-            let a_ok = imu.calibrate_accel(500, &mut delay).is_ok();
-            if g_ok && a_ok {
-                let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
-                let _ = bias_flash_save(&mut bias_bank, bias_off, bias_sec, &rec);
-            }
-            cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
-        }
+    if let Some(rec) = bias_flash_load(&bias_bank, bias_off) {
+        // 有效记录: 直接加载, 免去上电静置标定
+        imu.set_gyro_bias(&rec.gyro);
+        imu.set_accel_bias(&rec.accel);
+        cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL LOADED\r\n");
     } else {
-        cli_tx.write_blocking( "PACER NO IMU\r\n");
+        // 无有效记录: 常规上电标定 (需静置 ~2.5s) 并立即落盘
+        let g_ok = imu.calibrate_gyro(500, &mut delay).is_ok();
+        let a_ok = imu.calibrate_accel(500, &mut delay).is_ok();
+        // 自检：标定失败不再打印成功（产品审查 2026-12-21）——
+        // 打出标定失败及具体原因，写 Flash 记录，停机等待并喂狗。
+        if !g_ok || !a_ok {
+            cli_tx.write_blocking("PACER IMU CAL FAIL\r\n");
+            let rsn = if !g_ok && !a_ok {
+                "gyro+accel calibration failed"
+            } else if !g_ok {
+                "gyro calibration failed"
+            } else {
+                "accel calibration failed"
+            };
+            boot_fail_wait(PERIPH_IMU_CAL, 8, rsn);
+        }
+        let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
+        let _ = bias_flash_save(&mut bias_bank, bias_off, bias_sec, &rec);
+        cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
     }
 
     // 姿态滤波 + 控制闭环（每拍逻辑都在 pacer-core::control，固件只做采样与写 PWM）
@@ -1456,6 +1595,19 @@ mod app {
     ch_fr.enable();
     ch_rl.enable();
     ch_rr.enable();
+    // 自检：核对四路 PWM 配置实际写入（产品审查 2026-12-21：原来只打
+    // 完成没核对）。读回 ARR（周期）与四路 CMP（1000us idle 占空），
+    // 任一不符即停机等待喂狗。PwmPin trait 提供 get_duty/get_max_duty。
+    use embedded_hal::PwmPin;
+    let arr_ok = ch_fl.get_max_duty() > 0;
+    let duty_ok = ch_fl.get_duty() == duty_min
+        && ch_fr.get_duty() == duty_min
+        && ch_rl.get_duty() == duty_min
+        && ch_rr.get_duty() == duty_min;
+    if !arr_ok || !duty_ok {
+        cli_tx.write_blocking("S9 done: TIM1 PWM CHECK FAIL\r\n");
+        boot_fail_wait(PERIPH_TIM1_PWM, 9, "config mismatch");
+    }
     cli_tx.write_blocking(
         "PACER PWM ENABLED (1000us idle)\r\nS9 done: TIM1 PWM\r\nPACER LINK DEBUG ON\r\n> ",
     );
@@ -1467,7 +1619,7 @@ mod app {
         unsafe { bootlog_append(&rec) };
     }
     cli_tx.write_blocking("S10 enter: ADC1 battery\r\n");
-    let bat_pin = gpioa.pa5.into_analog();
+    let mut bat_pin = gpioa.pa5.into_analog();
     // ADC 内核时钟默认 mux=PLL2P，但本工程未使能 PLL2_P；切到 PER(HSI)，
     // 否则 HAL adc() 内核时钟检查在 pll2_p_ck().expect 处 panic（adc.rs:401）。
     unsafe {
@@ -1484,7 +1636,40 @@ mod app {
     let mut adc = adc_cal.enable();
     adc.set_resolution(adc::Resolution::TwelveBit);
     adc.set_sample_time(adc::AdcSampleTime::T_64);
-    cli_tx.write_blocking("S10 done: ADC1 OK\r\n");
+    // 自检：启动时实际采样一次电池 ADC（产品审查 2026-12-21：原来只
+    // 打印 "S10 done: ADC1 OK" 没采过样）。用 HAL 的 nb 接口自己驱动
+    // 转换 + **有界轮询**——不用 OneShot::read（它内部 block! 是无限
+    // 自旋，卡死时打不出外设名和原因）。超时按电池 ADC 失败落盘 +
+    // 停机等待喂狗。256MHz 下 ~5ms 转换上限（正常 64 周期采样 ~1µs）。
+    const ADC_CONV_WAIT_CYCLES: u32 = 1_280_000;
+    adc.start_conversion(&mut bat_pin);
+    let bat_sample: Result<u32, ()> = {
+        let start = cortex_m::peripheral::DWT::cycle_count();
+        loop {
+            match adc.read_sample() {
+                Ok(v) => break Ok(v),
+                Err(nb::Error::WouldBlock) => {
+                    if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start)
+                        >= ADC_CONV_WAIT_CYCLES
+                    {
+                        break Err(());
+                    }
+                }
+                Err(nb::Error::Other(_)) => break Err(()),
+            }
+        }
+    };
+    match bat_sample {
+        Ok(raw) => {
+            let mut s = heapless::String::<48>::new();
+            let _ = write!(s, "S10 done: ADC1 OK (raw={})\r\n", raw);
+            cli_tx.write_blocking(s.as_str());
+        }
+        Err(_) => {
+            cli_tx.write_blocking("S10 done: ADC1 FAIL\r\n");
+            boot_fail_wait(PERIPH_BAT_ADC, 10, "sample timeout");
+        }
+    }
 
     // ---- 状态 ----
     let fsm = RemoteFsm::new();
@@ -1515,6 +1700,9 @@ mod app {
     // #24：水平位置输入边界 + 位置保持开关（默认关，未装定位源）
     let pos: PosBoundary = PosBoundary::new(false);
     let pos_hold_on: bool = false;
+    // 产品审查 2026-12-21：GPS / ToF 固件尚未接入，启动时明确打印
+    // "未安装"，不因此停机（只有已接入外设失败才停机等待）。
+    cli_tx.write_blocking("PACER GPS: NOT INSTALLED (not wired)\r\nPACER TOF: NOT INSTALLED (not wired)\r\n");
     // #40：最小飞行记录（RAM 环形，满 256 条后丢弃最旧）
     let log_buf: heapless::Vec<LogEntry, 256> = heapless::Vec::new();
     let mav_raw = MAVLinkV2MessageRaw::new();
@@ -1538,6 +1726,19 @@ mod app {
         &ccdr.clocks,
     );
     tim2.listen(stm32h7xx_hal::timer::Event::TimeOut);
+    // 自检：核对 TIM2 配置实际生效（产品审查 2026-12-21：原来只打
+    // 完成没核对）。tick_timer 已设置 PSC/ARR 并 resume；读回 ARR/PSC
+    // 非零、CR1.CEN=1 即视为配好。任一不符即停机等待喂狗。
+    {
+        let t2 = unsafe { &*pac::TIM2::ptr() };
+        let arr = t2.arr.read().arr().bits();
+        let psc = t2.psc.read().psc().bits();
+        let cen = t2.cr1.read().cen().bit_is_set();
+        if arr == 0 || psc == 0 || !cen {
+            cli_tx.write_blocking("S11 done: TIM2 CHECK FAIL\r\n");
+            boot_fail_wait(PERIPH_TIM2, 11, "config mismatch");
+        }
+    }
 
     cli_tx.write_blocking("PACER RTIC READY\r\nS11 done: TIM2/RTIC READY\r\n> ");
 

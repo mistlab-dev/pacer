@@ -33,6 +33,36 @@ pub const KIND_STAGE_ENTER: u8 = 1;
 pub const KIND_STAGE_DONE: u8 = 2;
 pub const KIND_PANIC: u8 = 3;
 pub const KIND_HARDFAULT: u8 = 4;
+/// 启动外设自检失败（产品审查 2026-12-21）：data[0]=外设 ID
+/// （PERIPH_*），data[1..]=失败原因 ASCII（不足补 0）。失败后固件
+/// 停机等待并喂狗，Flash 记录不会被看门狗复位冲掉，下次启动首行
+/// 回放能直接点出"哪个外设、什么原因"。
+pub const KIND_PERIPH_FAIL: u8 = 5;
+
+/// 启动自检外设 ID（KIND_PERIPH_FAIL 记录的 data[0]）
+pub const PERIPH_USART1: u8 = 1;
+pub const PERIPH_USART3: u8 = 2;
+pub const PERIPH_IMU: u8 = 3;
+pub const PERIPH_IMU_CAL: u8 = 4;
+pub const PERIPH_MAG: u8 = 5;
+pub const PERIPH_BAT_ADC: u8 = 6;
+pub const PERIPH_TIM1_PWM: u8 = 7;
+pub const PERIPH_TIM2: u8 = 8;
+
+/// 外设 ID → 名字（首行回放/CLI 打印用）
+pub fn periph_name(id: u8) -> &'static str {
+    match id {
+        PERIPH_USART1 => "USART1",
+        PERIPH_USART3 => "USART3",
+        PERIPH_IMU => "IMU",
+        PERIPH_IMU_CAL => "IMU_CAL",
+        PERIPH_MAG => "MAGNETOMETER",
+        PERIPH_BAT_ADC => "BATTERY_ADC",
+        PERIPH_TIM1_PWM => "TIM1_PWM",
+        PERIPH_TIM2 => "TIM2",
+        _ => "UNKNOWN",
+    }
+}
 
 /// 阶段号（与固件启动步骤对应；0 = 最早，随日志补打）
 /// 12~15 为 S1 电源/时钟细阶段（产品审查 2026-12-21：S1a~S1d 写入
@@ -104,7 +134,7 @@ pub fn bootlog_decode(buf: &[u8; BOOTLOG_SIZE]) -> Option<BootLogRec> {
         return None;
     }
     let kind = buf[5];
-    if !(KIND_STAGE_ENTER..=KIND_HARDFAULT).contains(&kind) {
+    if !(KIND_STAGE_ENTER..=KIND_PERIPH_FAIL).contains(&kind) {
         return None;
     }
     if buf[6] > STAGE_MAX {
@@ -223,6 +253,22 @@ mod tests {
         // 空槽（0xFF）
         let erased = [0xFF; BOOTLOG_SIZE];
         assert_eq!(bootlog_decode(&erased), None);
+    }
+
+    #[test]
+    fn periph_fail_record_roundtrip() {
+        let mut d = [0u8; 12];
+        d[0] = PERIPH_IMU;
+        d[1..7].copy_from_slice(b"bad id");
+        let rec = bootlog_encode(KIND_PERIPH_FAIL, 6, RST_CODE_POR, 0, &d);
+        let r = bootlog_decode(&rec).unwrap();
+        assert_eq!(r.kind, KIND_PERIPH_FAIL);
+        assert_eq!(r.stage, 6);
+        assert_eq!(r.data[0], PERIPH_IMU);
+        assert_eq!(&r.data[1..7], b"bad id");
+        assert_eq!(periph_name(PERIPH_IMU), "IMU");
+        assert_eq!(periph_name(PERIPH_MAG), "MAGNETOMETER");
+        assert_eq!(periph_name(0), "UNKNOWN");
     }
 
     #[test]
