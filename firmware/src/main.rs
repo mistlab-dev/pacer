@@ -606,14 +606,14 @@ fn boot_fail_wait(periph: u8, stage: u8, reason_code: u8, detail: &str) -> ! {
 // #39：复位记录编码/解码/更新规则已下沉 pacer-core::rst_store（host 单测），
 // 固件侧只保留 Flash 扇区位置与擦写。
 
-/* ---- IWDG: 独立看门狗 500 ms ----
- * LSI 32 kHz, PR = /4 → 8 kHz, RLR = 4000 → 0.5 s。
+/* ---- IWDG: 独立看门狗 2 s ----
+ * LSI 32 kHz, PR = /32 → 1 kHz, RLR = 2000 → 2 s。
  * stm32h7xx-hal 0.16 没有 IWDG 封装, 直接写 pac 寄存器:
  *   KR 0x5555 解锁 PR/RLR, KR 0xCCCC 启动, KR 0xAAAA 喂狗。
  * 喂狗点: 主循环每一拍 + BusyDelay 忙等 (初始化/标定这类阻塞流程的延时都从那儿走)。
  */
-/// 8 kHz 下 4000 个计数 = 500 ms (RLR 12 位, 上限 4095)
-const IWDG_RELOAD: u32 = 4000;
+/// 1 kHz 下 2000 个计数 = 2 s (RLR 12 位, 上限 4095)
+const IWDG_RELOAD: u32 = 2000;
 
 #[inline(always)]
 fn iwdg() -> &'static pac::iwdg::RegisterBlock {
@@ -1166,6 +1166,11 @@ const TICK_BUDGET_CYCLES: u32 = 640_000;
 /// （imu_ok=false，与 I2C 读失败同一处置）。
 const IMU_STALE_LIMIT: u32 = 1000;
 
+/// 融合姿态角自动日志节流：每 N 拍打一行（400Hz / 20 = 20Hz）。
+/// 只打滤波后的 R/P/Y 角度，不带原始六轴/磁力计，串口带宽占用很低；
+/// 嫌密就把这个值调大（40 → 10Hz）。
+const IMU_AUTO_LOG_EVERY: u32 = 20;
+
 /* ---- #29：USART1 发送缓冲队列 — 控制中断里不再阻塞发送 ----
  *
  * 控制拍内所有 USART1 输出（CLI 回复、1Hz 状态、MAVLink）改为入队
@@ -1488,6 +1493,8 @@ mod app {
         imu_last_fp: [u32; 6],
         /// #37：数据不变的连续拍数
         imu_stale_count: u32,
+        /// IMU 自动日志节流计数器
+        imu_auto_log: u32,
         /// #26：待执行的无线命令字节队列（下一拍走 CLI 同一路径）
         rc_pending: heapless::Deque<u8, 160>,
         /// #26：队列溢出丢弃的字节数
@@ -1850,6 +1857,14 @@ mod app {
         cli_tx.write_blocking("S6 done: I2C1 BUS BUSY TIMEOUT\r\n");
         boot_fail_wait(PERIPH_IMU, 6, FAIL_I2C_BUSY_TIMEOUT, "");
     }
+    // #调试：init 前先读 WHO_AM_I，把 NACK/总线挂死与 ID 不匹配区分开。
+    let mut whoami: u8 = 0xFF;
+    let whoami_rd_ok = imu.read_reg(0x00).map(|v| { whoami = v; v }).is_ok();
+    cli_tx.write_blocking(if whoami_rd_ok {
+        "S6 whoami pre: read ok\r\n"
+    } else {
+        "S6 whoami pre: read ERR (NACK/bus hang)\r\n"
+    });
     // 自检：IMU 初始化失败不再继续启动（产品审查 2026-12-21）——
     // 打出 IMU + 失败原因，写 Flash 记录，停机等待并喂狗。
     if let Err(e) = imu.init(&mut delay, 400, 8, 1000) {
@@ -1880,6 +1895,18 @@ mod app {
         }
     }
     cli_tx.write_blocking("S6 done: I2C1+IMU OK\r\n");
+    // #调试：磁力计 master 转发诊断——ext_st1 是 AK ST1，全 0/0xFF 说明
+    // 转发没拿到 AK 数据；mst_status bit0=NACK 指从机不应答；slv*_ctrl
+    // 用于核对 master 从机通道配置是否写入成功。
+    let dg = imu.mag_diag();
+    let mut mb: String<128> = String::new();
+    let _ = write!(
+        mb,
+        "S6 magdiag ST1=0x{:02X} extX=[{:02X},{:02X}] mst=0x{:02X} slv0=[0x{:02X},0x{:02X},0x{:02X}] slv1ctrl=0x{:02X} mstctrl=0x{:02X}\r\n",
+        dg.ext_st1, dg.ext_x[0], dg.ext_x[1], dg.mst_status,
+        dg.slv0_addr, dg.slv0_reg, dg.slv0_ctrl, dg.slv1_ctrl, dg.master_ctrl
+    );
+    cli_tx.write_blocking(mb.as_str());
     // 到这里 IMU 已初始化成功（失败路径已在上面停机等待），imu_ok 恒 true；
     // 保留变量供后续标定/控制环/Local 使用（运行期失效仍由 ctrl_tick 置 false）。
     let imu_ok = true;
@@ -1940,8 +1967,14 @@ mod app {
         iwdg_slow();
         {
             let mut un = bias_bank.unlocked();
-            let _ = un.erase_sector(RST_SECTOR_DUAL);
-            let _ = un.program(RST_OFFSET_DUAL, rst_rec.iter());
+            if let Err(_) = un.erase_sector(RST_SECTOR_DUAL) {
+                cli_tx.write_blocking("#39 rst record FAIL: erase\r\n");
+                panic!("rst record erase failed");
+            }
+            if let Err(_) = un.program(RST_OFFSET_DUAL, rst_rec.iter()) {
+                cli_tx.write_blocking("#39 rst record FAIL: program\r\n");
+                panic!("rst record program failed");
+            }
         }
         iwdg_restore();
     }
@@ -2154,6 +2187,8 @@ mod app {
     // #37：IMU 数据死住检测初值
     let imu_last_fp: [u32; 6] = [0; 6];
     let imu_stale_count: u32 = 0;
+    // IMU 自动日志节流计数器
+    let imu_auto_log: u32 = 0;
     // #26：无线命令字节队列初值
     let rc_pending: heapless::Deque<u8, 160> = heapless::Deque::new();
     let rc_pending_overflow: u32 = 0;
@@ -2186,7 +2221,8 @@ mod app {
         unsafe { bootlog_append(&rec) };
     }
     cli_tx.write_blocking("S11 enter: TIM2/RTIC\r\n");
-    let mut tim2 = dp.TIM2.tick_timer(
+    cli_tx.write_blocking("S11 tim2 timer 400Hz\r\n");
+    let mut tim2 = dp.TIM2.timer(
         config::CFG_CONTROL_HZ.Hz(),
         ccdr.peripheral.TIM2,
         &ccdr.clocks,
@@ -2246,6 +2282,7 @@ mod app {
             telem_last_tick,
             imu_last_fp,
             imu_stale_count,
+            imu_auto_log,
             rc_pending,
             rc_pending_overflow,
             gps,
@@ -2269,7 +2306,7 @@ mod app {
         ch_fl, ch_fr, ch_rl, ch_rr, fsm, cmd_parser, cli_line,
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_off, bias_sec,
-        imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf,
+        imu_last_fp, imu_stale_count, imu_auto_log, rc_pending, rc_pending_overflow, log_buf,
         log_export_idx, gps, tof, pos, pos_hold_on], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
@@ -2297,6 +2334,7 @@ mod app {
             telem_last_tick: telem_last_tick_ref,
             imu_last_fp: imu_last_fp_ref,
             imu_stale_count: imu_stale_count_ref,
+            imu_auto_log: imu_auto_log_ref,
             rc_pending,
             rc_pending_overflow: rc_pending_overflow_ref,
             log_buf,
@@ -2327,6 +2365,7 @@ mod app {
         // #37：IMU 数据死住检测状态（拍尾写回）
         let mut imu_last_fp: [u32; 6] = *imu_last_fp_ref;
         let mut imu_stale_count: u32 = *imu_stale_count_ref;
+        let mut imu_auto_log: u32 = *imu_auto_log_ref;
         // #26：无线命令队列（队列资源本身是引用，直接用；溢出计数拍尾写回）
         let mut rc_pending_overflow: u32 = *rc_pending_overflow_ref;
 
@@ -3135,6 +3174,20 @@ mod app {
                     cli_tx.push_str("PACER IMU STALE\r\n");
                 }
                 sample = Some(s);
+                // #调试：融合姿态角自动上报（节流）。原始 accel/gyro/mag 不上串口，
+                // 避免 400Hz 原始帧把 115200 刷爆；角度取滤波输出而非原始样本。
+                imu_auto_log += 1;
+                if imu_auto_log >= IMU_AUTO_LOG_EVERY {
+                    imu_auto_log = 0;
+                    let att = ctrl.filter.attitude();
+                    let mut il: String<96> = String::new();
+                    let _ = write!(
+                        il,
+                        "ATT R={:.1} P={:.1} Y={:.1}\r\n",
+                        att.roll, att.pitch, att.yaw
+                    );
+                    cli_tx.push_str(il.as_str());
+                }
             }
             Err(_) => {
                 imu_err_count += 1;
@@ -3423,6 +3476,7 @@ mod app {
         *imu_ok_ref = imu_ok;
         *imu_last_fp_ref = imu_last_fp;
         *imu_stale_count_ref = imu_stale_count;
+        *imu_auto_log_ref = imu_auto_log;
         *rc_pending_overflow_ref = rc_pending_overflow;
         *pos_hold_on_ref = pos_hold_on;
         // #28：记录本拍耗时（含 queue drain / CLI / 控制闭环全部）

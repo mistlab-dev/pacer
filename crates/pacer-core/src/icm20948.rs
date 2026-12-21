@@ -48,6 +48,7 @@ pub const R3_SLV0_DO: u8 = 0x06;
 pub const R3_SLV1_ADDR: u8 = 0x07;
 pub const R3_SLV1_REG: u8 = 0x08;
 pub const R3_SLV1_CTRL: u8 = 0x09;
+pub const R3_MST_STATUS: u8 = 0x17; // I2C master 状态: NACK/丢失等
 
 /* AK09916 磁力计 */
 pub const AK_ADDR: u8 = 0x0C;
@@ -151,7 +152,7 @@ where
         self.i2c.write_reg(reg, val).map_err(|_| IcmError::I2c)
     }
 
-    fn read_reg(&mut self, reg: u8) -> Result<u8, IcmError> {
+    pub fn read_reg(&mut self, reg: u8) -> Result<u8, IcmError> {
         let mut buf = [0u8; 1];
         self.read_regs(reg, &mut buf)?;
         Ok(buf[0])
@@ -444,6 +445,60 @@ where
     pub fn i2c_mut(&mut self) -> &mut I2C {
         &mut self.i2c
     }
+
+    /// 磁力计/ICM master 诊断快照（init 后调用）。
+    /// 不切 bank、不改寄存器，只在当前 Bank 视图读回关键寄存器；
+    /// 由固件层把结果拼成日志行，便于定位 AK09916 是没接、地址错还是
+    /// master 转发没通。各字段读不到时填 0xFF。
+    pub fn mag_diag(&mut self) -> MagDiag {
+        let mut d = MagDiag {
+            ext_st1: 0xFF,
+            ext_x: [0xFF, 0xFF],
+            mst_status: 0xFF,
+            slv0_addr: 0xFF,
+            slv0_reg: 0xFF,
+            slv0_ctrl: 0xFF,
+            slv1_ctrl: 0xFF,
+            master_ctrl: 0xFF,
+        };
+        // Bank 0: EXT_SENS_DATA[0] 是 AK ST1, [1..2] 是 HXL/HXH
+        let mut tmp = [0u8; 3];
+        if self.read_regs(R3_EXT_SENS_DATA, &mut tmp).is_ok() {
+            d.ext_st1 = tmp[0];
+            d.ext_x = [tmp[1], tmp[2]];
+        }
+        // 切 Bank 3 读 master 配置/状态，读完恢复 Bank 0
+        let _ = self.select_bank(3);
+        let _ = self.read_reg(R3_MST_STATUS).map(|v| d.mst_status = v);
+        let _ = self.read_reg(R3_SLV0_ADDR).map(|v| d.slv0_addr = v);
+        let _ = self.read_reg(R3_SLV0_REG).map(|v| d.slv0_reg = v);
+        let _ = self.read_reg(R3_SLV0_CTRL).map(|v| d.slv0_ctrl = v);
+        let _ = self.read_reg(R3_SLV1_CTRL).map(|v| d.slv1_ctrl = v);
+        let _ = self.read_reg(R3_I2C_MST_CTRL).map(|v| d.master_ctrl = v);
+        let _ = self.select_bank(0);
+        d
+    }
+}
+
+/// `mag_diag` 读回的寄存器快照（0xFF = 该寄存器读失败）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MagDiag {
+    /// EXT_SENS_DATA[0] (AK ST1)
+    pub ext_st1: u8,
+    /// EXT_SENS_DATA[1..2] (AK HXL/HXH)
+    pub ext_x: [u8; 2],
+    /// Bank3 I2C_MST_STATUS: bit0=NACK, bit3=master丢失等
+    pub mst_status: u8,
+    /// SLV0_ADDR (应 0x8C: 0x0C|读)
+    pub slv0_addr: u8,
+    /// SLV0_REG (应 0x10)
+    pub slv0_reg: u8,
+    /// SLV0_CTRL (应 0x89: 使能+9B)
+    pub slv0_ctrl: u8,
+    /// SLV1_CTRL (应 0x81: 使能+1B)
+    pub slv1_ctrl: u8,
+    /// I2C_MST_CTRL (应 0x17: 400kHz)
+    pub master_ctrl: u8,
 }
 
 #[cfg(test)]
