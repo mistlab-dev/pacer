@@ -34,9 +34,11 @@ pub const KIND_STAGE_DONE: u8 = 2;
 pub const KIND_PANIC: u8 = 3;
 pub const KIND_HARDFAULT: u8 = 4;
 /// 启动外设自检失败（产品审查 2026-12-21）：data[0]=外设 ID
-/// （PERIPH_*），data[1..]=失败原因 ASCII（不足补 0）。失败后固件
-/// 停机等待并喂狗，Flash 记录不会被看门狗复位冲掉，下次启动首行
-/// 回放能直接点出"哪个外设、什么原因"。
+/// （PERIPH_*），data[1]=失败原因码（FAIL_*，回放经 fail_reason_name
+/// 映射完整文案——11B data 放不下文案，2026-12-21 二审第 6 项），
+/// data[2..]=动态细节 ASCII（如读到的坏 ID 值，不足补 0）。失败后
+/// 固件停机等待并喂狗，Flash 记录不会被看门狗复位冲掉，下次启动
+/// 首行回放能直接点出"哪个外设、什么原因"。
 pub const KIND_PERIPH_FAIL: u8 = 5;
 
 /// 启动自检外设 ID（KIND_PERIPH_FAIL 记录的 data[0]）
@@ -48,6 +50,9 @@ pub const PERIPH_MAG: u8 = 5;
 pub const PERIPH_BAT_ADC: u8 = 6;
 pub const PERIPH_TIM1_PWM: u8 = 7;
 pub const PERIPH_TIM2: u8 = 8;
+/// 独立看门狗自身（2026-12-21 二审：IWDG 启动失败=唯一保护手段失效，
+/// 不能继续启动）
+pub const PERIPH_IWDG: u8 = 9;
 
 /// 外设 ID → 名字（首行回放/CLI 打印用）
 pub fn periph_name(id: u8) -> &'static str {
@@ -60,7 +65,50 @@ pub fn periph_name(id: u8) -> &'static str {
         PERIPH_BAT_ADC => "BATTERY_ADC",
         PERIPH_TIM1_PWM => "TIM1_PWM",
         PERIPH_TIM2 => "TIM2",
+        PERIPH_IWDG => "IWDG",
         _ => "UNKNOWN",
+    }
+}
+
+/// 失败原因码（KIND_PERIPH_FAIL 的 data[1]）——11 字节 data 放不下完整
+/// 文案，改存原因码，回放时映射完整文案（产品审查 2026-12-21：失败
+/// 原因回放被截断 → 用原因码映射完整文案）。
+pub const FAIL_NONE: u8 = 0;
+pub const FAIL_INIT: u8 = 1;
+pub const FAIL_I2C_BUSY_TIMEOUT: u8 = 2;
+pub const FAIL_I2C_NACK: u8 = 3;
+pub const FAIL_BAD_ID: u8 = 4;
+pub const FAIL_BAD_MAG_ID: u8 = 5;
+pub const FAIL_NOT_READY: u8 = 6;
+pub const FAIL_I2C: u8 = 7;
+pub const FAIL_GYRO_CAL: u8 = 8;
+pub const FAIL_ACCEL_CAL: u8 = 9;
+pub const FAIL_GYRO_ACCEL_CAL: u8 = 10;
+pub const FAIL_CONFIG_MISMATCH: u8 = 11;
+pub const FAIL_SAMPLE_TIMEOUT: u8 = 12;
+pub const FAIL_ADC_ENABLE_TIMEOUT: u8 = 13;
+pub const FAIL_ADC_CAL_TIMEOUT: u8 = 14;
+pub const FAIL_IWDG_TIMEOUT: u8 = 15;
+
+/// 原因码 → 完整文案（首行回放/CLI 打印用；串口即时打印也可用同文案）
+pub fn fail_reason_name(code: u8) -> &'static str {
+    match code {
+        FAIL_INIT => "init failed",
+        FAIL_I2C_BUSY_TIMEOUT => "I2C bus busy timeout",
+        FAIL_I2C_NACK => "I2C NACK",
+        FAIL_BAD_ID => "bad chip id",
+        FAIL_BAD_MAG_ID => "bad mag id",
+        FAIL_NOT_READY => "not ready",
+        FAIL_I2C => "I2C error",
+        FAIL_GYRO_CAL => "gyro calibration failed",
+        FAIL_ACCEL_CAL => "accel calibration failed",
+        FAIL_GYRO_ACCEL_CAL => "gyro+accel calibration failed",
+        FAIL_CONFIG_MISMATCH => "config mismatch",
+        FAIL_SAMPLE_TIMEOUT => "sample timeout",
+        FAIL_ADC_ENABLE_TIMEOUT => "enable timeout",
+        FAIL_ADC_CAL_TIMEOUT => "calibration timeout",
+        FAIL_IWDG_TIMEOUT => "watchdog start timeout",
+        _ => "unknown",
     }
 }
 
@@ -69,16 +117,42 @@ pub fn periph_name(id: u8) -> &'static str {
 /// Flash 启动记录并推进 BOOT_STAGE，串口静默时灯语也能区分）：
 ///   12 = S1a PWR freeze enter, 13 = S1b PWR freeze done,
 ///   14 = S1c RCC freeze enter, 15 = S1d RCC freeze done。
-/// IWDG 启动（S1e/S1f）不单独落盘——它在启动序列最前，卡死会
-/// 表现为复位循环且最后一条记录仍是 S0/S1 既有阶段。
+/// 16 = S1e IWDG 启动（2026-12-21 二审：看门狗启动失败要写启动记录
+/// 停机——卡在 IWDG 启动本身时最后一条记录停在 16 可定位）。
 pub const STAGE_MIN: u8 = 0;
-pub const STAGE_MAX: u8 = 15;
+pub const STAGE_MAX: u8 = 16;
 
 /// S1 细阶段号（见 STAGE_MAX 注释）
 pub const STAGE_S1A_PWR_ENTER: u8 = 12;
 pub const STAGE_S1B_PWR_DONE: u8 = 13;
 pub const STAGE_S1C_RCC_ENTER: u8 = 14;
 pub const STAGE_S1D_RCC_DONE: u8 = 15;
+pub const STAGE_S1E_IWDG: u8 = 16;
+
+/// 阶段号 → 名字（首行回放用；产品审查 2026-12-21：stage 12~15 不能
+/// 只回放数字，要映射成 S1a~S1d 文案）
+pub fn stage_name(stage: u8) -> &'static str {
+    match stage {
+        0 => "S0 early uart+led",
+        1 => "S1 clock PLL",
+        2 => "S2 DWT",
+        3 => "S3 GPIO",
+        4 => "S4 USART1 CLI",
+        5 => "S5 USART3 remote",
+        6 => "S6 I2C1+IMU",
+        7 => "S7 FLASH",
+        8 => "S8 IMU bias/calib",
+        9 => "S9 TIM1 PWM",
+        10 => "S10 ADC1 battery",
+        11 => "S11 TIM2/RTIC",
+        STAGE_S1A_PWR_ENTER => "S1a pwr freeze enter",
+        STAGE_S1B_PWR_DONE => "S1b pwr freeze done",
+        STAGE_S1C_RCC_ENTER => "S1c rcc freeze enter",
+        STAGE_S1D_RCC_DONE => "S1d rcc freeze done",
+        STAGE_S1E_IWDG => "S1e iwdg start",
+        _ => "S?",
+    }
+}
 
 /// 复用 #39 的复位原因码（RST_CODE_*），直接 use 转出保持单一来源
 pub use crate::rst_store::{
@@ -269,6 +343,44 @@ mod tests {
         assert_eq!(periph_name(PERIPH_IMU), "IMU");
         assert_eq!(periph_name(PERIPH_MAG), "MAGNETOMETER");
         assert_eq!(periph_name(0), "UNKNOWN");
+    }
+
+    /// 原因码映射完整文案（产品审查 2026-12-21：11B 截断 → 原因码），
+    /// FAIL_NONE=0 保留；常见文案非空且关键码不撞名
+    #[test]
+    fn fail_reason_names() {
+        assert_eq!(FAIL_NONE, 0);
+        assert_eq!(fail_reason_name(FAIL_INIT), "init failed");
+        assert_eq!(fail_reason_name(FAIL_I2C_BUSY_TIMEOUT), "I2C bus busy timeout");
+        assert_eq!(fail_reason_name(FAIL_I2C_NACK), "I2C NACK");
+        assert_eq!(fail_reason_name(FAIL_BAD_MAG_ID), "bad mag id");
+        assert_eq!(fail_reason_name(FAIL_GYRO_ACCEL_CAL), "gyro+accel calibration failed");
+        assert_eq!(fail_reason_name(FAIL_CONFIG_MISMATCH), "config mismatch");
+        assert_eq!(fail_reason_name(FAIL_SAMPLE_TIMEOUT), "sample timeout");
+        assert_eq!(fail_reason_name(200), "unknown");
+        // 每个已定义码都映射到非 "unknown" 文案
+        for c in [FAIL_INIT, FAIL_I2C_BUSY_TIMEOUT, FAIL_I2C_NACK, FAIL_BAD_ID, FAIL_BAD_MAG_ID,
+            FAIL_NOT_READY, FAIL_I2C, FAIL_GYRO_CAL, FAIL_ACCEL_CAL, FAIL_GYRO_ACCEL_CAL,
+            FAIL_CONFIG_MISMATCH, FAIL_SAMPLE_TIMEOUT, FAIL_ADC_ENABLE_TIMEOUT,
+            FAIL_ADC_CAL_TIMEOUT, FAIL_IWDG_TIMEOUT] {
+            assert_ne!(fail_reason_name(c), "unknown", "code {} 未映射", c);
+        }
+    }
+
+    /// 阶段号映射文案（产品审查 2026-12-21：S1a~S1d 回放不能只打数字）
+    #[test]
+    fn stage_names_s1_detail() {
+        assert_eq!(stage_name(STAGE_S1A_PWR_ENTER), "S1a pwr freeze enter");
+        assert_eq!(stage_name(STAGE_S1B_PWR_DONE), "S1b pwr freeze done");
+        assert_eq!(stage_name(STAGE_S1C_RCC_ENTER), "S1c rcc freeze enter");
+        assert_eq!(stage_name(STAGE_S1D_RCC_DONE), "S1d rcc freeze done");
+        assert_eq!(stage_name(0), "S0 early uart+led");
+        assert_eq!(stage_name(6), "S6 I2C1+IMU");
+        assert_eq!(stage_name(99), "S?");
+        // 0..=15 全部有映射且非 "S?"
+        for s in STAGE_MIN..=STAGE_MAX {
+            assert_ne!(stage_name(s), "S?", "stage {} 未映射", s);
+        }
     }
 
     #[test]

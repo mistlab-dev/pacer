@@ -33,10 +33,14 @@ use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState}
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
 use pacer_core::bootlog::{
-    bootlog_encode, bootlog_full, bootlog_next_write_slot, bootlog_scan, hardfault_data,
-    periph_name, KIND_HARDFAULT, KIND_PANIC, KIND_PERIPH_FAIL, KIND_STAGE_ENTER,
-    BOOTLOG_BASE_OFF, BOOTLOG_SECTOR, BOOTLOG_SIZE, PERIPH_BAT_ADC, PERIPH_IMU,
-    PERIPH_IMU_CAL, PERIPH_MAG, PERIPH_TIM1_PWM, PERIPH_TIM2, PERIPH_USART1, PERIPH_USART3,
+    bootlog_encode, bootlog_full, bootlog_next_write_slot, bootlog_scan, fail_reason_name,
+    hardfault_data, periph_name, stage_name, KIND_HARDFAULT, KIND_PANIC, KIND_PERIPH_FAIL,
+    KIND_STAGE_ENTER, BOOTLOG_BASE_OFF, BOOTLOG_SECTOR, BOOTLOG_SIZE, FAIL_ACCEL_CAL,
+    FAIL_ADC_CAL_TIMEOUT, FAIL_ADC_ENABLE_TIMEOUT, FAIL_BAD_ID, FAIL_BAD_MAG_ID,
+    FAIL_CONFIG_MISMATCH, FAIL_GYRO_ACCEL_CAL, FAIL_GYRO_CAL, FAIL_I2C, FAIL_I2C_BUSY_TIMEOUT,
+    FAIL_I2C_NACK, FAIL_IWDG_TIMEOUT, FAIL_SAMPLE_TIMEOUT,
+    FAIL_INIT, PERIPH_BAT_ADC, PERIPH_IWDG, PERIPH_IMU, PERIPH_IMU_CAL, PERIPH_MAG,
+    PERIPH_TIM1_PWM, PERIPH_TIM2, PERIPH_USART1, PERIPH_USART3, STAGE_S1E_IWDG,
 };
 use pacer_core::rst_store::{
     rst_decode, rst_encode, rst_next_record, RST_CODE_BOR, RST_CODE_IWDG, RST_CODE_OTHER,
@@ -45,7 +49,7 @@ use pacer_core::rst_store::{
 use pacer_core::params::Params;
 use pacer_core::mixer::Mixer as MixerTrait;
 #[allow(unused_imports)]
-use pacer_core::icm20948::{DelayUs, I2cDev, Icm20948};
+use pacer_core::icm20948::{DelayUs, I2cDev, IcmError, Icm20948};
 #[allow(unused_imports)]
 use pacer_core::motor::power_to_pulse;
 #[allow(unused_imports)]
@@ -64,6 +68,8 @@ use pacer_core::sensor_input::TofBoundary;
 use pacer_core::gps_boundary::GpsBoundary;
 use pacer_core::pos_boundary::PosBoundary;
 use rtic::app;
+#[allow(unused_imports)]
+use embedded_hal::PwmPin; // PWM set_duty/get_duty（init 自检 + 控制拍/宏共用）
 #[allow(unused_imports)]
 use stm32h7xx_hal::{
     adc, gpio::*, pac, prelude::*, pwr::PwrExt, serial::Serial, time::Hertz,
@@ -358,16 +364,42 @@ unsafe fn early_usart1_init() {
 
 /// 寄存器级轮询发送：TXE 写 TDR，末尾等 TC（#45：发送要等真正发完）。
 /// 串口尚未初始化（TE=0）时静默返回——调用方走灯语通路。
+/// **等待 TXE/TC 都有有界超时**（产品审查 2026-12-21 二审第 4 项：
+/// TXE 卡死时原实现无限自旋且不喂狗）——超时即放弃后续字节返回
+/// （USART1 硬件故障时反正打不出内容，Flash+灯语兜底）。IWDG 已启动
+/// 后的调用（S1e 之后）在等待循环里喂狗；IWDG 未启动时喂狗写 KR 无害。
+/// 超时上限按 64MHz 下 100ms 估算（115200 一字节 ~78µs@64M，一个字节
+/// 等待 100ms 已远超正常情形）。
+const EARLY_UART_TXE_WAIT_LOOPS: u32 = 6_400_000;
+
 unsafe fn early_uart_write(s: &str) {
     let usart1 = &*pac::USART1::ptr();
     if usart1.cr1.read().bits() & 0x8 == 0 {
         return; // TE 未使能：串口从未起来
     }
     for b in s.bytes() {
-        while usart1.isr.read().txe().bit_is_clear() {}
+        let mut guard = 0u32;
+        while usart1.isr.read().txe().bit_is_clear() {
+            guard += 1;
+            if guard >= EARLY_UART_TXE_WAIT_LOOPS {
+                return; // TXE 卡死：放弃本次输出（Flash+灯语兜底）
+            }
+            if guard % 64_000 == 0 {
+                iwdg_feed(); // 长等待期分片喂狗
+            }
+        }
         usart1.tdr.write(|w| w.tdr().bits(b as u16));
     }
-    while usart1.isr.read().tc().bit_is_clear() {}
+    let mut guard = 0u32;
+    while usart1.isr.read().tc().bit_is_clear() {
+        guard += 1;
+        if guard >= EARLY_UART_TXE_WAIT_LOOPS {
+            return;
+        }
+        if guard % 64_000 == 0 {
+            iwdg_feed();
+        }
+    }
 }
 
 /// Flash 内存映射直读 #45 启动记录扇区（bank2 扇区 3）
@@ -521,29 +553,37 @@ fn bootlog_stage_detail(stage: u8, line: &str) {
 }
 
 /// 启动外设自检失败统一处理（产品审查 2026-12-21 新增）：
-/// ① 写出 KIND_PERIPH_FAIL Flash 启动记录（data[0]=外设 ID，data[1..]=
-///    失败原因前 11B）——下次启动首行回放能点出"哪个外设、什么原因"；
-/// ② 串口打印外设名 + 失败原因（USART1 若本身坏了走不到这，Flash+灯语
-///    兜底）；③ 四路电机保持停转——本函数在 init 中调用，PWM 要么还没
-///    配（S9 前）要么停在 1000us idle（S9 后），RTIC 控制环尚未启动，
-///    没有任何路径会推油门；④ 停机等待并持续喂狗（不触发看门狗复位，
+/// ① 写出 KIND_PERIPH_FAIL Flash 启动记录——data[0]=外设 ID，
+///    data[1]=**原因码**（11B data 放不下完整文案，回放按码映射完整
+///    文案，产品审查 2026-12-21 二审第 6 项）；② 串口打印外设名 +
+///    完整失败原因（USART1 若本身坏了走不到这，Flash+灯语兜底）；
+/// ③ 四路电机保持停转——本函数在 init 中调用，PWM 要么还没配（S9
+///    前）要么停在 1000us idle（S9 后），RTIC 控制环尚未启动，没有
+///    任何路径会推油门；④ 停机等待并持续喂狗（不触发看门狗复位，
 ///    避免反复复位把失败记录冲掉），PE1 故障灯语持续可观察等地面介入。
-fn boot_fail_wait(periph: u8, stage: u8, reason: &str) -> ! {
+fn boot_fail_wait(periph: u8, stage: u8, reason_code: u8, detail: &str) -> ! {
     iwdg_feed();
     BOOT_STAGE.store(stage, Ordering::Relaxed);
     let mut data = [0u8; 12];
     data[0] = periph;
+    data[1] = reason_code;
+    // data[2..12] 留给动态细节 ASCII（如读到的坏 ID 值），不足补 0
     {
-        let r = reason.as_bytes();
-        let n = r.len().min(11);
-        data[1..1 + n].copy_from_slice(&r[..n]);
+        let r = detail.as_bytes();
+        let n = r.len().min(10);
+        data[2..2 + n].copy_from_slice(&r[..n]);
     }
     let rec = bootlog_encode(KIND_PERIPH_FAIL, stage, RST_CODE_NOW.load(Ordering::Relaxed), 0, &data);
     unsafe { bootlog_append(&rec) };
-    // 串口：early 通路（USART1 若坏了静默返回，Flash+灯语兜底）
+    // 串口：early 通路（USART1 若坏了静默返回，Flash+灯语兜底）。
+    // 原因文案与回放映射共用 fail_reason_name()——串口看到的即回放
+    // 看到的，不出现"串口有回放截断"。
     {
-        let mut s = heapless::String::<80>::new();
-        let _ = write!(s, "BOOT FAIL: {} {}\r\n", periph_name(periph), reason);
+        let mut s = heapless::String::<96>::new();
+        let _ = write!(s, "BOOT FAIL: {} {}\r\n", periph_name(periph), fail_reason_name(reason_code));
+        if !detail.is_empty() {
+            let _ = write!(s, "BOOT FAIL DETAIL: {} {}\r\n", periph_name(periph), detail);
+        }
         unsafe { early_uart_write(s.as_str()) };
     }
     // 故障灯语循环：分片喂狗，不让 500ms 窗口被打断（见
@@ -622,10 +662,14 @@ fn iwdg_restore() {
 
 /// LSI 就绪等待上限（复位态 DWT 未启用，按 HSI 64MHz 下 nop 循环估算）：
 /// LSI 数据手册最长启动时间 ~130µs，6_000_000 次循环远大于 100ms——
-/// 这个上限纯粹是防卡死兜底：LSI 硬件异常永远不 ready 时宁可跳过
-/// PR/RLR 配置继续启动（默认 500ms 超时），也不在无任何输出（串口/
-/// 灯语都已打完）的早期无界挂死。
+/// 这个上限纯粹是防卡死兜底：LSI 硬件异常永远不 ready 时不再无限等。
 const LSI_RDY_WAIT_LOOPS: u32 = 6_000_000;
+
+/// PVU/RVU 更新位等待上限（产品审查 2026-12-21 二审第 2 项：IWDG 启动
+/// 后等 PVU/RVU 清零不能无限自旋——LSI 异常/寄存器写不生效时兜底）。
+/// LSI 8kHz 下 PVU/RVU 最多 5 个 LSI 周期（~625µs）清零，6_000_000 次
+/// 循环（~100ms @HSI）远大于此。
+const IWDG_SR_WAIT_LOOPS: u32 = 6_000_000;
 
 /// 启动 IWDG（500ms）。启动后关不掉。启动点在首行日志 + PE1 灯语
 /// 之后、电源/时钟初始化之前（产品审查 2026-12-21，改回 cd99729
@@ -634,19 +678,30 @@ const LSI_RDY_WAIT_LOOPS: u32 = 6_000_000;
 /// ——放回时钟配置之前，电源/时钟初始化卡死同样受 500ms 看门狗
 /// 保护，复位后能靠启动记录+灯语定位。之后的初始化与标定都要走
 /// BusyDelay，靠那里的喂狗撑住。
-fn iwdg_start() {
+///
+/// 返回 true=看门狗确认启动（KR 已写 0xCCCC）；false=配置失败（LSI
+/// 始终不 ready 或 PVU/RVU 超时）。LSI 超时分支也写 0xCCCC 强启
+/// （RM0433 8.5.2：0xCCCC 硬件强制开 LSI）——产品审查 2026-12-21
+/// 二审第 2 项：旧版超时后直接 return，看门狗实际没启动，但调用方
+/// 仍打 "S1f: iwdg done"，两处自相矛盾且失去看门狗保护。false 时
+/// 调用方写启动记录+停机等待（唯一保护手段失效不能继续启动）。
+fn iwdg_start() -> bool {
     let r = iwdg();
     // LSI 就绪再启动（产品审查 2026-12-21）：0xCCCC 会硬件强制开
     // LSI，但 PVU/RVU 更新位与计数器都由 LSI 驱动——LSI 未就绪时
     // 写 PR/RLR 不生效、等待位也不清。显式置位 RCC_CSR.LSION 并等
-    // LSIRDY，超时兜底直接返回（下次启动灯语停在 S1e 阶段可定位）。
+    // LSIRDY；超时也写 0xCCCC 强启（硬件强制开 LSI），PR/RLR 可能
+    // 没配上（默认 4ms 超时窗口），比没有看门狗强。
     let rcc = unsafe { &*pac::RCC::ptr() };
     rcc.csr.modify(|_, w| w.lsion().on());
     let mut guard = 0u32;
     while rcc.csr.read().lsirdy().bit_is_clear() {
         guard += 1;
         if guard >= LSI_RDY_WAIT_LOOPS {
-            return;
+            // LSI 始终不 ready：仍写 0xCCCC（硬件强制开 LSI），
+            // 但 PR/RLR 配置不再继续（等 PVU/RVU 会死等）。
+            r.kr.write(|w| w.key().start());
+            return false;
         }
     }
     // ST 正确顺序（RM0433 45.3.3 不使用窗口）：先写 0xCCCC 启动
@@ -656,9 +711,22 @@ fn iwdg_start() {
     r.kr.write(|w| w.key().enable()); // 0x5555 解锁 PR/RLR
     r.pr.write(|w| w.pr().divide_by4()); // 32 kHz / 4 = 8 kHz
     r.rlr.write(|w| unsafe { w.bits(IWDG_RELOAD) });
-    while r.sr.read().pvu().bit_is_set() {}
-    while r.sr.read().rvu().bit_is_set() {}
+    let mut g1 = 0u32;
+    while r.sr.read().pvu().bit_is_set() {
+        g1 += 1;
+        if g1 >= IWDG_SR_WAIT_LOOPS {
+            return false;
+        }
+    }
+    let mut g2 = 0u32;
+    while r.sr.read().rvu().bit_is_set() {
+        g2 += 1;
+        if g2 >= IWDG_SR_WAIT_LOOPS {
+            return false;
+        }
+    }
     r.kr.write(|w| w.key().reset()); // 0xAAAA 装满计数器
+    true
 }
 
 /// I2C 总线空闲等待（有界超时，DWT 周期计数）。HAL 的 write_read 内部
@@ -677,6 +745,137 @@ fn i2c_bus_free_timeout() -> bool {
         }
     }
     true
+}
+
+/* ---- 电池 ADC：寄存器级驱动（PA5/ADC1_IN5）----
+ * 产品审查 2026-12-21 二审第 4 项：HAL 的 Adc::adc1()（power_up 等
+ * LDORDY / calibrate 等 ADCAL / enable 等 ADRDY，adc.rs:677/739）和
+ * OneShot::read（内部 block! 无限自旋）都是无超时阻塞——硬件异常时
+ * 打不出外设名和原因就被看门狗复位。这里全部换成寄存器级操作 +
+ * DWT 超时 + 等待期喂狗（序列按 RM0433 25.4.6/25.4.8/25.4.9/25.4.16）。
+ * 前置条件：RCC.D3CCIPR.ADCSSEL 已切 PER（init 里先改）、ADC12 AHB
+ * 时钟已使能（ccdr.peripheral.ADC12.enable()）。
+ * 内核时钟 = per_ck（HSI 64MHz 复位默认），PRESC=/4 → f_ADC=16MHz，
+ * BOOST 按 rev V 表设 lt12_5..lt50 区间（16MHz→lt25）。 */
+
+/// ADC 等待超时（周期数，256MHz 下 ~50ms）
+const ADC_WAIT_TIMEOUT: u32 = 12_800_000;
+
+#[inline]
+fn adc_wait<F: Fn() -> bool>(timeout_fn: F) -> bool {
+    iwdg_feed();
+    let start = cortex_m::peripheral::DWT::cycle_count();
+    while timeout_fn() {
+        if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) >= ADC_WAIT_TIMEOUT {
+            return false;
+        }
+        iwdg_feed();
+    }
+    true
+}
+
+/// 电池 ADC 寄存器级驱动（零状态，全静态访问 pac 寄存器）
+struct BatAdc;
+
+impl BatAdc {
+    /// 使能 AHB 时钟 + 退出 deep power down + 稳压开启 + 校准。
+    /// 调用前提：ADC12 外设时钟尚未使能（本函数完成 enable+reset）。
+    /// 返回 Err=超时（LDORDY/ADCAL 没有按时完成）。
+    fn init() -> Result<(), ()> {
+        let rcc = unsafe { &*pac::RCC::ptr() };
+        // AHB 时钟使能 + 复位（等价 ccdr.peripheral.ADC12.enable().reset()）
+        rcc.ahb1rstr.modify(|_, w| w.adc12rst().set_bit());
+        rcc.ahb1rstr.modify(|_, w| w.adc12rst().clear_bit());
+        rcc.ahb1enr.modify(|_, w| w.adc12en().set_bit());
+        let _ = rcc.ahb1enr.read(); // 读回同步（RM0433 8.5.13 使能后需读回）
+
+        let adc1 = unsafe { &*pac::ADC1::ptr() };
+        // 25.4.6 稳压开启：DEEPPWD=0 → ADVREGEN=1
+        adc1.cr.modify(|_, w| w.deeppwd().clear_bit());
+        adc1.cr.modify(|_, w| w.advregen().set_bit());
+        // 等 LDORDY（rev V 有此位，isr bit12）
+        if !adc_wait(|| adc1.isr.read().bits() & 0x1000 == 0) {
+            return Err(());
+        }
+        // 25.4.8 校准（单端、全通道）：ADCALDIF=0 ADCALLIN=1 → ADCAL=1
+        adc1.cr.modify(|_, w| w.adcaldif().clear_bit().adcallin().set_bit());
+        adc1.cr.modify(|_, w| w.adcal().set_bit());
+        if !adc_wait(|| adc1.cr.read().adcal().bit_is_set()) {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// 配置 + 使能（校准成功后调用）。返回 Err=超时（ADRDY 没置位）。
+    fn enable() -> Result<(), ()> {
+        let adc1 = unsafe { &*pac::ADC1::ptr() };
+        let common = unsafe { &*pac::ADC12_COMMON::ptr() };
+        // 分频：ker_ck(per_ck=64MHz 复位默认)/4 = 16MHz f_ADC
+        // （HAL pac 里 ADC12_COMMON 用 adc3_common 布局，PRESC_A 在其 ccr 模块）
+        use stm32h7xx_hal::pac::adc3_common::ccr::PRESC_A;
+        common.ccr.modify(|_, w| w.presc().variant(PRESC_A::Div4));
+        // BOOST（rev V）：16MHz → lt25
+        adc1.cr.modify(|_, w| w.boost().lt25());
+        // 25.4.9 使能：清 ADRDY → ADEN=1 → 等 ADRDY=1 → 再清一次
+        adc1.isr.modify(|_, w| w.adrdy().set_bit());
+        adc1.cr.modify(|_, w| w.aden().set_bit());
+        if !adc_wait(|| adc1.isr.read().adrdy().bit_is_clear()) {
+            return Err(());
+        }
+        adc1.isr.modify(|_, w| w.adrdy().set_bit());
+        // 单次转换 + 软件触发 + 禁连续
+        adc1.cfgr.modify(|_, w| w.cont().clear_bit().exten().disabled().discen().set_bit());
+        // 12bit 分辨率（RES=00）
+        adc1.cfgr.modify(|_, w| unsafe { w.res().bits(0) });
+        // 采样时间：IN5 → SMPR1.SMP5 = T_64（编码 6；通道 5 ≤9 在 SMPR1）
+        adc1.smpr1.modify(|_, w| w.smp5().bits(6));
+        // 通道预选（PCSEL bit5）+ 规则序列：L=0（1 转换），SQ1=IN5
+        adc1.pcsel.modify(|r, w| unsafe { w.pcsel().bits(r.pcsel().bits() | (1 << 5)) });
+        adc1.sqr1.modify(|_, w| unsafe { w.sq1().bits(5).l().bits(0) });
+        Ok(())
+    }
+
+    /// 启动一次转换（PA5=ADC1_IN5）
+    fn start_conversion() {
+        let adc1 = unsafe { &*pac::ADC1::ptr() };
+        adc1.cr.modify(|_, w| w.adstart().set_bit());
+    }
+
+    /// 非阻塞读（转换完成返回值，否则 None）
+    fn read_sample() -> Option<u32> {
+        let adc1 = unsafe { &*pac::ADC1::ptr() };
+        if adc1.isr.read().eoc().bit_is_set() {
+            let v = adc1.dr.read().bits();
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    /// 带超时的完整一次采样（启动 + 有界轮询）。等待期喂狗。
+    /// 返回 Err=启动或转换超时。
+    fn sample_bounded() -> Result<u32, ()> {
+        let adc1 = unsafe { &*pac::ADC1::ptr() };
+        // 前置：无转换进行中（ADSTART 已清）——上一次转换没结束时
+        // 写 ADSTART 无效（RM0433），有界等待其清零。
+        if !adc_wait(|| adc1.cr.read().adstart().bit_is_set()) {
+            return Err(());
+        }
+        Self::start_conversion();
+        let start = cortex_m::peripheral::DWT::cycle_count();
+        loop {
+            if let Some(v) = Self::read_sample() {
+                // 读后清 EOC（EOC 由读 DR 清除/或写 1 清——HAL 配置
+                // 默认 EOSMP/EOC 写 1 清，读 DR 在单次模式下也清 EOC）
+                adc1.isr.modify(|_, w| w.eoc().set_bit());
+                return Ok(v);
+            }
+            if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) >= ADC_WAIT_TIMEOUT {
+                return Err(());
+            }
+            iwdg_feed();
+        }
+    }
 }
 
 /// delay (DWT 忙等, 精确微秒)
@@ -702,23 +901,159 @@ impl stm32h7xx_hal::hal::blocking::delay::DelayUs<u8> for BusyDelay {
     }
 }
 
-/// I2cDev 适配器: stm32h7xx-hal (embedded-hal 0.2) → pacer-core::I2cDev
-struct HalI2c(stm32h7xx_hal::i2c::I2c<stm32h7xx_hal::device::I2C1>);
+/* ---- 寄存器级 I2C 传输（I2C1，IMU 用）----
+ * 产品审查 2026-12-21 二审第 4 项：HAL 的 write/read 内部 busy_wait
+ * （等 START 清除 i2c.rs:423/455、等 TXIS/RXNE/TCR/STOPF、等总线空闲
+ * i2c.rs:125-146）都没有超时——SDA/SCL 物理拉死或器件卡死时无限自旋，
+ * IWDG 500ms 复位后打不出外设名和原因。I2C 外设的时序配置仍由 HAL
+ * `I2C1.i2c(...)` 完成（TIMINGR/滤波/时钟使能），传输本身全部走这里的
+ * 寄存器级函数：每个等待点 DWT 超时 + 喂狗，超时/NACK/BERR/ARLO 返回
+ * 明确错误（调用方转成对应外设失败落盘+停机）。
+ * 序列按 RM0433 52.4.7/52.4.8/52.4.9（软件触发 + AUTOEND）。 */
+
+/// I2C 等待超时（周期数）。256MHz 下 ~5ms：400kHz 下一字节 ~22.5µs，
+/// 14 字节读 ~320µs，5ms 上限已含最坏总线拉扯（时钟延展 25 倍余量）。
+const I2C_XFER_TIMEOUT: u32 = 1_280_000;
+
+/// 清错误与停止标志（NACKF/BERR/ARLO/TIMEOUT/STOP）
+fn i2c_clear_errors() {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    i2c.icr.write(|w| {
+        w.nackcf().set_bit().arlocf().set_bit().timoutcf().set_bit().stopcf().set_bit()
+    });
+}
+
+/// 等待总线空闲（有界）。Err=超时。
+fn i2c_wait_bus_free() -> Result<(), ()> {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    iwdg_feed();
+    let start = cortex_m::peripheral::DWT::cycle_count();
+    while i2c.isr.read().busy().bit_is_set() {
+        if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) >= I2C_XFER_TIMEOUT {
+            return Err(());
+        }
+        iwdg_feed();
+    }
+    Ok(())
+}
+
+/// 等待一个 ISR 条件（有界 + 喂狗）。cond 返回 true 表示继续等。
+fn i2c_wait<F: Fn() -> bool>(cond: F) -> Result<(), ()> {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    iwdg_feed();
+    let start = cortex_m::peripheral::DWT::cycle_count();
+    loop {
+        let isr = i2c.isr.read();
+        if isr.berr().is_error() || isr.arlo().is_lost() || isr.nackf().bit_is_set() {
+            i2c_clear_errors();
+            return Err(());
+        }
+        if !cond() {
+            return Ok(());
+        }
+        if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) >= I2C_XFER_TIMEOUT {
+            return Err(());
+        }
+        iwdg_feed();
+    }
+}
+
+/// 发送 START + 地址（写方向），返回是否成功。调用前必须确认总线空闲。
+fn i2c_start_write(addr7: u8, nbytes: usize) -> Result<(), ()> {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    i2c.cr2.write(|w| {
+        w.sadd()
+            .bits((addr7 as u16) << 1)
+            .rd_wrn()
+            .write()
+            .nbytes()
+            .bits(nbytes as u8)
+            .start()
+            .set_bit()
+            .autoend()
+            .set_bit()
+    });
+    i2c_wait(|| i2c.isr.read().txis().bit_is_clear())
+}
+
+/// 发送 START + 地址（读方向）。等待 RXNE 或 TCR（nbytes>255 时）。
+fn i2c_start_read(addr7: u8, nbytes: usize) -> Result<(), ()> {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    i2c.cr2.write(|w| {
+        w.sadd()
+            .bits((addr7 as u16) << 1)
+            .rd_wrn()
+            .read()
+            .nbytes()
+            .bits(nbytes as u8)
+            .start()
+            .set_bit()
+            .autoend()
+            .set_bit()
+    });
+    i2c_wait(|| i2c.isr.read().rxne().bit_is_clear())
+}
+
+/// 寄存器写：addr 写 bytes（单次 START，AUTOEND）
+fn i2c_reg_write(addr7: u8, bytes: &[u8]) -> Result<(), ()> {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    i2c_wait_bus_free()?;
+    i2c_start_write(addr7, bytes.len())?;
+    for &b in bytes {
+        i2c.txdr.write(|w| w.txdata().bits(b));
+        i2c_wait(|| i2c.isr.read().txis().bit_is_clear())?;
+    }
+    // 等 STOPF（AUTOEND 自动发停止）
+    i2c_wait(|| i2c.isr.read().stopf().bit_is_clear())?;
+    i2c_clear_errors();
+    Ok(())
+}
+
+/// 寄存器读（write-then-read 两段式）：先写寄存器地址（写段 AUTOEND
+/// 发 STOP，读段重新 START——ICM20948 标准随机读时序），再读。
+fn i2c_reg_read(addr7: u8, reg: u8, buf: &mut [u8]) -> Result<(), ()> {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    i2c_wait_bus_free()?;
+    // 写阶段：1 字节寄存器地址
+    i2c_start_write(addr7, 1)?;
+    i2c.txdr.write(|w| w.txdata().bits(reg));
+    i2c_wait(|| i2c.isr.read().txis().bit_is_clear())?;
+    // 等 STOPF（写段结束）
+    i2c_wait(|| i2c.isr.read().stopf().bit_is_clear())?;
+    i2c_clear_errors();
+    i2c_wait_bus_free()?;
+    // 读阶段
+    i2c_start_read(addr7, buf.len())?;
+    for b in buf.iter_mut() {
+        i2c_wait(|| i2c.isr.read().rxne().bit_is_clear())?;
+        *b = i2c.rxdr.read().rxdata().bits();
+    }
+    i2c_wait(|| i2c.isr.read().stopf().bit_is_clear())?;
+    i2c_clear_errors();
+    Ok(())
+}
+
+/// I2cDev 适配器：传输走寄存器级实现（带超时），HAL I2c 句柄只用于
+/// 完成时序/时钟配置（构造后不再调用其阻塞传输方法）。
+struct HalI2c {
+    _hal: core::mem::ManuallyDrop<stm32h7xx_hal::i2c::I2c<stm32h7xx_hal::device::I2C1>>,
+}
 
 impl I2cDev for HalI2c {
     type Error = ();
     fn write_reg(&mut self, reg: u8, val: u8) -> Result<(), Self::Error> {
-        self.0.write(IMU_ADDR, &[reg, val]).map_err(|_| ())
+        i2c_reg_write(IMU_ADDR, &[reg, val]).map_err(|_| ())
     }
     fn read_regs(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.write_read(IMU_ADDR, &[reg], buf).map_err(|_| ())
+        i2c_reg_read(IMU_ADDR, reg, buf).map_err(|_| ())
     }
 }
 
 impl HalI2c {
     /// 总线级探测 (CLI `scan`): 对任意 7 位地址做 1 字节 write_read
     fn probe(&mut self, addr: u8) -> Result<(), ()> {
-        self.0.write_read(addr, &[0x00], &mut [0u8; 1]).map_err(|_| ())
+        let mut b = [0u8; 1];
+        i2c_reg_read(addr, 0x00, &mut b)
     }
 }
 
@@ -832,24 +1167,54 @@ impl UartTxQueue {
     }
 
     /// 队列 + 硬件全部发完（init/reboot 专用，阻塞）
+    /// TXE 等待有界超时 + 等待期喂狗（产品审查 2026-12-21 二审第 4 项）。
+    /// 超时丢弃剩余内容返回——调用方随后多半走 boot_fail_wait（Flash+灯语兜底）。
     fn flush_blocking(&mut self) {
+        let start = cortex_m::peripheral::DWT::cycle_count();
+        const FLUSH_TIMEOUT: u32 = 64_000_000; // ~250ms @256MHz
         while !self.buf.is_empty() {
             // TX 忙时短暂自旋（init 阶段无控制拍在跑，可阻塞）
-            while !self.tx.is_txe() {}
+            while !self.tx.is_txe() {
+                if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) >= FLUSH_TIMEOUT {
+                    return;
+                }
+                iwdg_feed();
+            }
             if let Some(b) = self.buf.pop_front() {
                 let _ = self.tx.write(b);
             }
         }
-        while !self.tx.is_txe() {}
+        while !self.tx.is_txe() {
+            if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) >= FLUSH_TIMEOUT {
+                return;
+            }
+            iwdg_feed();
+        }
     }
 
     /// 阻塞直写（init 阶段专用；不经队列）
+    /// TXE 等待有界超时 + 等待期喂狗。超时放弃剩余字节（串口硬件
+    /// 故障打不出内容，Flash+灯语兜底）。
     fn write_blocking(&mut self, s: &str) {
         for b in s.bytes() {
-            while !self.tx.is_txe() {}
+            let start = cortex_m::peripheral::DWT::cycle_count();
+            // ~1ms @256MHz 单字节等待上限（115200 一字节 ~87µs）
+            const BYTE_TIMEOUT: u32 = 256_000;
+            while !self.tx.is_txe() {
+                if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) >= BYTE_TIMEOUT {
+                    return;
+                }
+                iwdg_feed();
+            }
             let _ = self.tx.write(b);
         }
-        while !self.tx.is_txe() {}
+        let start = cortex_m::peripheral::DWT::cycle_count();
+        while !self.tx.is_txe() {
+            if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start) >= 256_000 {
+                return;
+            }
+            iwdg_feed();
+        }
     }
 }
 
@@ -978,8 +1343,7 @@ mod app {
     use super::*;
     use stm32h7xx_hal::pwm::{Pwm, ComplementaryDisabled, ComplementaryImpossible};
     use stm32h7xx_hal::serial::{Rx, Serial};
-    use stm32h7xx_hal::adc::{self, Adc, Enabled as AdcEnabled};
-    use stm32h7xx_hal::device::{ADC1, TIM1, USART1, USART3};
+    use stm32h7xx_hal::device::{TIM1, USART1, USART3};
     #[allow(unused_imports)]
     use stm32h7xx_hal::{gpio::*, prelude::*, pwr::PwrExt, time::Hertz};
     use pacer_core::icm20948::Icm20948;
@@ -1053,8 +1417,6 @@ mod app {
         ch_fr: Pwm<TIM1, 1, ComplementaryDisabled>,
         ch_rl: Pwm<TIM1, 2, ComplementaryDisabled>,
         ch_rr: Pwm<TIM1, 3, ComplementaryImpossible>,
-        adc: Adc<ADC1, AdcEnabled>,
-        bat_pin: PA5<Analog>,
         fsm: RemoteFsm,
         cmd_parser: CmdFrameParser,
         cli_line: CliBuf,
@@ -1153,29 +1515,35 @@ mod app {
                 KIND_PERIPH_FAIL => "PERIPH_FAIL",
                 _ => "?",
             };
-            let mut s = heapless::String::<160>::new();
+            let mut s = heapless::String::<200>::new();
             if rec.kind == KIND_HARDFAULT {
                 let pc = u32::from_le_bytes([rec.data[0], rec.data[1], rec.data[2], rec.data[3]]);
                 let hfsr = u32::from_le_bytes([rec.data[4], rec.data[5], rec.data[6], rec.data[7]]);
                 let cfsr = u32::from_le_bytes([rec.data[8], rec.data[9], rec.data[10], rec.data[11]]);
                 let _ = write!(
                     s,
-                    "BOOTLOG: last={} stage={} reason={} pc=0x{:08X} hfsr=0x{:08X} cfsr=0x{:08X}\r\n",
-                    kind_name, rec.stage, rec.reason, pc, hfsr, cfsr
+                    "BOOTLOG: last={} stage={}({}) reason={} pc=0x{:08X} hfsr=0x{:08X} cfsr=0x{:08X}\r\n",
+                    kind_name, rec.stage, stage_name(rec.stage), rec.reason, pc, hfsr, cfsr
                 );
             } else if rec.kind == KIND_PERIPH_FAIL {
-                // 外设自检失败：data[0]=外设 ID，data[1..]=失败原因 ASCII
-                let mut msg = heapless::String::<12>::new();
-                for b in rec.data[1..].iter() {
+                // 外设自检失败：data[0]=外设 ID，data[1]=原因码（映射完整
+                // 文案，产品审查 2026-12-21：旧版原因 ASCII 截 11B 回放
+                // 不完整），data[2..]=动态细节 ASCII（如坏 ID 值）。
+                // 阶段号同时映射文案（S1a~S1d 不能只回放数字）。
+                let mut detail = heapless::String::<12>::new();
+                for b in rec.data[2..].iter() {
                     if *b == 0 { break; }
-                    let _ = msg.push(*b as char);
+                    let _ = detail.push(*b as char);
                 }
                 let _ = write!(
                     s,
-                    "BOOTLOG: last={} stage={} reason={} periph={} msg=\"{}\"\r\n",
-                    kind_name, rec.stage, rec.reason,
-                    periph_name(rec.data[0]), msg.as_str()
+                    "BOOTLOG: last={} stage={}({}) reason={} periph={} msg=\"{}\"\r\n",
+                    kind_name, rec.stage, stage_name(rec.stage), rec.reason,
+                    periph_name(rec.data[0]), fail_reason_name(rec.data[1])
                 );
+                if !detail.is_empty() {
+                    let _ = write!(s, "BOOTLOG: fail detail: {}\r\n", detail.as_str());
+                }
             } else if rec.kind == KIND_PANIC {
                 let mut msg = heapless::String::<16>::new();
                 for b in rec.data.iter() {
@@ -1184,14 +1552,14 @@ mod app {
                 }
                 let _ = write!(
                     s,
-                    "BOOTLOG: last={} stage={} reason={} line={} msg=\"{}\"\r\n",
-                    kind_name, rec.stage, rec.reason, rec.line, msg.as_str()
+                    "BOOTLOG: last={} stage={}({}) reason={} line={} msg=\"{}\"\r\n",
+                    kind_name, rec.stage, stage_name(rec.stage), rec.reason, rec.line, msg.as_str()
                 );
             } else {
                 let _ = write!(
                     s,
-                    "BOOTLOG: last={} stage={} reason={}\r\n",
-                    kind_name, rec.stage, rec.reason
+                    "BOOTLOG: last={} stage={}({}) reason={}\r\n",
+                    kind_name, rec.stage, stage_name(rec.stage), rec.reason
                 );
             }
             early_uart_write(s.as_str());
@@ -1254,7 +1622,21 @@ mod app {
     // IWDG 无副作用，其余路径不变。
     unsafe { early_uart_write("S1e: iwdg start\r\n") };
     if !cfg!(feature = "diag_no_iwdg") {
-        iwdg_start();
+        // 自检：IWDG 启动失败（LSI 不 ready / PVU-RVU 超时）也写 0xCCCC
+        // 强启过，但 PR/RLR 可能没配上——唯一保护手段失效时不能继续
+        // 启动（产品审查 2026-12-21 二审第 2 项：旧版超时静默返回但
+        // 照打 "iwdg done"）。写启动记录+串口+灯语后停机等待。
+        // boot_fail_wait 内部持续"喂狗"对未正常配置的 IWDG 无害（KR
+        // 写入即刷新计数），停机循环不受 500ms 窗口约束。
+        if !iwdg_start() {
+            unsafe { early_uart_write("S1f: iwdg START FAIL\r\n") };
+            boot_fail_wait(
+                PERIPH_IWDG,
+                STAGE_S1E_IWDG,
+                FAIL_IWDG_TIMEOUT,
+                "",
+            );
+        }
     }
     unsafe { early_uart_write("S1f: iwdg done\r\n") };
     // 启动后立即喂一次：S1 记录落盘走 bootlog_append，扇区恰好写满
@@ -1354,7 +1736,7 @@ mod app {
             &ccdr.clocks,
         ) {
         Ok(s) => s,
-        Err(_) => boot_fail_wait(PERIPH_USART1, 4, "init failed"),
+        Err(_) => boot_fail_wait(PERIPH_USART1, 4, FAIL_INIT, ""),
     };
     let (cli_tx_raw, cli_rx) = usart1.split();
     // #29：USART1 输出走队列缓冲，控制拍内只做非阻塞 drain
@@ -1381,7 +1763,7 @@ mod app {
             &ccdr.clocks,
         ) {
         Ok(s) => s,
-        Err(_) => boot_fail_wait(PERIPH_USART3, 5, "init failed"),
+        Err(_) => boot_fail_wait(PERIPH_USART3, 5, FAIL_INIT, ""),
     };
     let (_remote_tx, remote_rx) = usart3.split();
     cli_tx.write_blocking("S5 done: USART3 remote\r\n");
@@ -1395,37 +1777,49 @@ mod app {
     cli_tx.write_blocking("S6 enter: I2C1+IMU\r\n");
     let scl = gpiob.pb6.into_alternate::<4>().set_open_drain();
     let sda = gpiob.pb7.into_alternate::<4>().set_open_drain();
-    let hal_i2c = HalI2c(dp.I2C1.i2c(
-        (scl, sda),
-        400.kHz(),
-        ccdr.peripheral.I2C1,
-        &ccdr.clocks,
-    ));
+    let hal_i2c = HalI2c {
+        _hal: core::mem::ManuallyDrop::new(dp.I2C1.i2c(
+            (scl, sda),
+            400.kHz(),
+            ccdr.peripheral.I2C1,
+            &ccdr.clocks,
+        )),
+    };
     let mut imu = Icm20948::new(hal_i2c);
     // 自检：I2C 总线有界预检（总线物理卡死时 HAL 会无限自旋，见
     // i2c_bus_free_timeout 注释）——超时按 IMU 失败落盘+停机等待。
     if !i2c_bus_free_timeout() {
         cli_tx.write_blocking("S6 done: I2C1 BUS BUSY TIMEOUT\r\n");
-        boot_fail_wait(PERIPH_IMU, 6, "I2C bus busy timeout");
+        boot_fail_wait(PERIPH_IMU, 6, FAIL_I2C_BUSY_TIMEOUT, "");
     }
     // 自检：IMU 初始化失败不再继续启动（产品审查 2026-12-21）——
     // 打出 IMU + 失败原因，写 Flash 记录，停机等待并喂狗。
     if let Err(e) = imu.init(&mut delay, 400, 8, 1000) {
         cli_tx.write_blocking("S6 done: I2C1+IMU init FAIL\r\n");
-        let mut rsn = heapless::String::<24>::new();
-        let _ = write!(rsn, "init fail: {}", e);
-        boot_fail_wait(PERIPH_IMU, 6, rsn.as_str());
+        match e {
+            IcmError::BadId(id) => {
+                let mut rsn = heapless::String::<16>::new();
+                let _ = write!(rsn, "id=0x{:02x}", id);
+                boot_fail_wait(PERIPH_IMU, 6, FAIL_BAD_ID, rsn.as_str());
+            }
+            _ => boot_fail_wait(PERIPH_IMU, 6, FAIL_I2C, ""),
+        }
     }
     // 自检：磁力计必须读芯片 ID 核对（原来只配置没读，产品审查点名）
     if !i2c_bus_free_timeout() {
         cli_tx.write_blocking("S6 done: I2C1 BUS BUSY TIMEOUT (mag)\r\n");
-        boot_fail_wait(PERIPH_MAG, 6, "I2C bus busy timeout");
+        boot_fail_wait(PERIPH_MAG, 6, FAIL_I2C_BUSY_TIMEOUT, "");
     }
     if let Err(e) = imu.verify_mag_id(&mut delay) {
         cli_tx.write_blocking("S6 done: MAGNETOMETER ID FAIL\r\n");
-        let mut rsn = heapless::String::<32>::new();
-        let _ = write!(rsn, "id check: {}", e);
-        boot_fail_wait(PERIPH_MAG, 6, rsn.as_str());
+        match e {
+            IcmError::BadMagId(id) => {
+                let mut rsn = heapless::String::<16>::new();
+                let _ = write!(rsn, "id=0x{:02x}", id);
+                boot_fail_wait(PERIPH_MAG, 6, FAIL_BAD_MAG_ID, rsn.as_str());
+            }
+            _ => boot_fail_wait(PERIPH_MAG, 6, FAIL_I2C_NACK, ""),
+        }
     }
     cli_tx.write_blocking("S6 done: I2C1+IMU OK\r\n");
     // 到这里 IMU 已初始化成功（失败路径已在上面停机等待），imu_ok 恒 true；
@@ -1518,14 +1912,14 @@ mod app {
         // 打出标定失败及具体原因，写 Flash 记录，停机等待并喂狗。
         if !g_ok || !a_ok {
             cli_tx.write_blocking("PACER IMU CAL FAIL\r\n");
-            let rsn = if !g_ok && !a_ok {
-                "gyro+accel calibration failed"
+            let code = if !g_ok && !a_ok {
+                FAIL_GYRO_ACCEL_CAL
             } else if !g_ok {
-                "gyro calibration failed"
+                FAIL_GYRO_CAL
             } else {
-                "accel calibration failed"
+                FAIL_ACCEL_CAL
             };
-            boot_fail_wait(PERIPH_IMU_CAL, 8, rsn);
+            boot_fail_wait(PERIPH_IMU_CAL, 8, code, "");
         }
         let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
         let _ = bias_flash_save(&mut bias_bank, bias_off, bias_sec, &rec);
@@ -1596,17 +1990,44 @@ mod app {
     ch_rl.enable();
     ch_rr.enable();
     // 自检：核对四路 PWM 配置实际写入（产品审查 2026-12-21：原来只打
-    // 完成没核对）。读回 ARR（周期）与四路 CMP（1000us idle 占空），
-    // 任一不符即停机等待喂狗。PwmPin trait 提供 get_duty/get_max_duty。
-    use embedded_hal::PwmPin;
-    let arr_ok = ch_fl.get_max_duty() > 0;
-    let duty_ok = ch_fl.get_duty() == duty_min
-        && ch_fr.get_duty() == duty_min
-        && ch_rl.get_duty() == duty_min
-        && ch_rr.get_duty() == duty_min;
-    if !arr_ok || !duty_ok {
-        cli_tx.write_blocking("S9 done: TIM1 PWM CHECK FAIL\r\n");
-        boot_fail_wait(PERIPH_TIM1_PWM, 9, "config mismatch");
+    // 完成没核对；二审第 5 项：get_max_duty() 返回 ARR+1，测不出
+    // ARR==0——必须直接读 TIM1 寄存器）。核对项：ARR>0、CR1.CEN=1、
+    // BDTR.MOE=1（主输出使能，关了四路引脚无输出）、四路 CCER 使能位、
+    // 四路 CMP=1000µs 怠速值。任一不符：先把四路写回 1000µs 怠速
+    // （防止停在带占空的状态），再打出 TIM1 PWM + 失败原因后停机等待
+    // 喂狗。
+    {
+        let t1 = unsafe { &*pac::TIM1::ptr() };
+        let arr = t1.arr.read().arr().bits();
+        let cen = t1.cr1.read().cen().bit_is_set();
+        let moe = t1.bdtr.read().moe().bit_is_set();
+        // CCER：CH1/CH2/CH3/CH4 输出使能 = bit0/4/8/12（CCxE）
+        let ccer = t1.ccer.read().bits();
+        let ccx_en = (ccer & 0x0001) != 0
+            && (ccer & 0x0010) != 0
+            && (ccer & 0x0100) != 0
+            && (ccer & 0x1000) != 0;
+        // 四路 CMP 与 1000µs 怠速值核对（PWM 句柄的 get_duty 即 CCRx）
+        let cmp_ok = ch_fl.get_duty() == duty_min
+            && ch_fr.get_duty() == duty_min
+            && ch_rl.get_duty() == duty_min
+            && ch_rr.get_duty() == duty_min;
+        if arr == 0 || !cen || !moe || !ccx_en || !cmp_ok {
+            // 失败先写回四路 1000µs 怠速（停在确定的安全占空）
+            esc_idle!(ch_fl, ch_fr, ch_rl, ch_rr);
+            cli_tx.write_blocking("S9 done: TIM1 PWM CHECK FAIL\r\n");
+            if arr == 0 {
+                boot_fail_wait(PERIPH_TIM1_PWM, 9, FAIL_CONFIG_MISMATCH, "arr=0");
+            } else if !cen {
+                boot_fail_wait(PERIPH_TIM1_PWM, 9, FAIL_CONFIG_MISMATCH, "cr1.cen=0");
+            } else if !moe {
+                boot_fail_wait(PERIPH_TIM1_PWM, 9, FAIL_CONFIG_MISMATCH, "bdtr.moe=0");
+            } else if !ccx_en {
+                boot_fail_wait(PERIPH_TIM1_PWM, 9, FAIL_CONFIG_MISMATCH, "ccer.en=0");
+            } else {
+                boot_fail_wait(PERIPH_TIM1_PWM, 9, FAIL_CONFIG_MISMATCH, "cmp mismatch");
+            }
+        }
     }
     cli_tx.write_blocking(
         "PACER PWM ENABLED (1000us idle)\r\nS9 done: TIM1 PWM\r\nPACER LINK DEBUG ON\r\n> ",
@@ -1619,46 +2040,33 @@ mod app {
         unsafe { bootlog_append(&rec) };
     }
     cli_tx.write_blocking("S10 enter: ADC1 battery\r\n");
-    let mut bat_pin = gpioa.pa5.into_analog();
-    // ADC 内核时钟默认 mux=PLL2P，但本工程未使能 PLL2_P；切到 PER(HSI)，
-    // 否则 HAL adc() 内核时钟检查在 pll2_p_ck().expect 处 panic（adc.rs:401）。
+    // PA5 保持模拟输入态（引脚配置一次即可；采样走 BatAdc 寄存器级
+    // 静态函数，句柄不需要进 Local——原来 bat_pin 传进控制拍是为
+    // OneShot::read 的类型参数，现在已无必要）。
+    let _ = gpioa.pa5.into_analog();
+    // ADC 内核时钟默认 mux=PLL2P，但本工程未使能 PLL2_P；切到 PER(HSI)。
     unsafe {
         (*pac::RCC::ptr())
             .d3ccipr
             .modify(|_, w| w.adcsel().per());
     }
-    let adc_cal = dp.ADC1.adc(
-        ccdr.clocks.per_ck().unwrap_or(Hertz::MHz(25)),
-        &mut delay,
-        ccdr.peripheral.ADC12,
-        &ccdr.clocks,
-    );
-    let mut adc = adc_cal.enable();
-    adc.set_resolution(adc::Resolution::TwelveBit);
-    adc.set_sample_time(adc::AdcSampleTime::T_64);
-    // 自检：启动时实际采样一次电池 ADC（产品审查 2026-12-21：原来只
-    // 打印 "S10 done: ADC1 OK" 没采过样）。用 HAL 的 nb 接口自己驱动
-    // 转换 + **有界轮询**——不用 OneShot::read（它内部 block! 是无限
-    // 自旋，卡死时打不出外设名和原因）。超时按电池 ADC 失败落盘 +
-    // 停机等待喂狗。256MHz 下 ~5ms 转换上限（正常 64 周期采样 ~1µs）。
-    const ADC_CONV_WAIT_CYCLES: u32 = 1_280_000;
-    adc.start_conversion(&mut bat_pin);
-    let bat_sample: Result<u32, ()> = {
-        let start = cortex_m::peripheral::DWT::cycle_count();
-        loop {
-            match adc.read_sample() {
-                Ok(v) => break Ok(v),
-                Err(nb::Error::WouldBlock) => {
-                    if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start)
-                        >= ADC_CONV_WAIT_CYCLES
-                    {
-                        break Err(());
-                    }
-                }
-                Err(nb::Error::Other(_)) => break Err(()),
-            }
-        }
-    };
+    // 自检（产品审查 2026-12-21 二审第 4 项）：HAL 的 Adc::adc1()/enable()
+    // 内部（power_up 等 LDORDY、calibrate 等 ADCAL、enable 等 ADRDY，
+    // adc.rs:677/739）都是无超时阻塞——改用寄存器级 BatAdc（见其注释），
+    // 每步等待都有 DWT 超时 + 喂狗。校准/使能失败打出电池 ADC + 原因
+    // 后停机等待喂狗。
+    if let Err(_) = BatAdc::init() {
+        cli_tx.write_blocking("S10 done: ADC1 FAIL (cal)\r\n");
+        boot_fail_wait(PERIPH_BAT_ADC, 10, FAIL_ADC_CAL_TIMEOUT, "");
+    }
+    if let Err(_) = BatAdc::enable() {
+        cli_tx.write_blocking("S10 done: ADC1 FAIL (en)\r\n");
+        boot_fail_wait(PERIPH_BAT_ADC, 10, FAIL_ADC_ENABLE_TIMEOUT, "");
+    }
+    // 自检：启动时实际采样一次电池 ADC（原实现只打印 OK 没采过样；
+    // 一审整改后用 HAL nb 接口——二审指出 OneShot::read 内部 block!
+    // 无限自旋，现统一走 BatAdc 寄存器级有界采样）。
+    let bat_sample: Result<u32, ()> = BatAdc::sample_bounded();
     match bat_sample {
         Ok(raw) => {
             let mut s = heapless::String::<48>::new();
@@ -1667,7 +2075,7 @@ mod app {
         }
         Err(_) => {
             cli_tx.write_blocking("S10 done: ADC1 FAIL\r\n");
-            boot_fail_wait(PERIPH_BAT_ADC, 10, "sample timeout");
+            boot_fail_wait(PERIPH_BAT_ADC, 10, FAIL_SAMPLE_TIMEOUT, "");
         }
     }
 
@@ -1736,7 +2144,13 @@ mod app {
         let cen = t2.cr1.read().cen().bit_is_set();
         if arr == 0 || psc == 0 || !cen {
             cli_tx.write_blocking("S11 done: TIM2 CHECK FAIL\r\n");
-            boot_fail_wait(PERIPH_TIM2, 11, "config mismatch");
+            if arr == 0 {
+                boot_fail_wait(PERIPH_TIM2, 11, FAIL_CONFIG_MISMATCH, "arr=0");
+            } else if psc == 0 {
+                boot_fail_wait(PERIPH_TIM2, 11, FAIL_CONFIG_MISMATCH, "psc=0");
+            } else {
+                boot_fail_wait(PERIPH_TIM2, 11, FAIL_CONFIG_MISMATCH, "cr1.cen=0");
+            }
         }
     }
 
@@ -1763,8 +2177,6 @@ mod app {
             ch_fr,
             ch_rl,
             ch_rr,
-            adc,
-            bat_pin,
             fsm,
             cmd_parser,
             cli_line,
@@ -1796,7 +2208,7 @@ mod app {
 
     // ---- 控制任务: 400Hz (TIM2 中断驱动, 替代原忙等主循环; 每拍逻辑与原循环逐行等价) ----
     #[task(local = [led, cli_tx, cli_rx, remote_rx, imu, imu_ok, ctrl,
-        ch_fl, ch_fr, ch_rl, ch_rr, adc, bat_pin, fsm, cmd_parser, cli_line,
+        ch_fl, ch_fr, ch_rl, ch_rr, fsm, cmd_parser, cli_line,
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_off, bias_sec,
         imu_last_fp, imu_stale_count, rc_pending, rc_pending_overflow, log_buf,
@@ -1816,8 +2228,6 @@ mod app {
             ch_fr,
             ch_rl,
             ch_rr,
-            adc,
-            bat_pin,
             fsm,
             cmd_parser,
             cli_line,
@@ -2680,12 +3090,7 @@ mod app {
     /* --- 电池 (10Hz 节流) --- */
     let mut bat_raw: Option<u16> = None;
     if tick % (config::CFG_CONTROL_HZ / config::CFG_BATTERY_SAMPLE_HZ) == 0 {
-        if let Ok(raw) = <adc::Adc<_, adc::Enabled> as embedded_hal::adc::OneShot<
-            stm32h7xx_hal::device::ADC1,
-            u32,
-            _,
-        >>::read(&mut *adc, &mut *bat_pin)
-        {
+        if let Ok(raw) = BatAdc::sample_bounded() {
             bat_raw = Some(raw as u16);
         }
     }

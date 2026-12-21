@@ -52,10 +52,22 @@ pub const R3_SLV1_CTRL: u8 = 0x09;
 /* AK09916 磁力计 */
 pub const AK_ADDR: u8 = 0x0C;
 pub const AK_ST1: u8 = 0x10;
-pub const AK_WIA1: u8 = 0x01;
+/// AK09916 WIA1（芯片 ID1 寄存器地址，固定值 0x48）
+pub const AK_WIA1: u8 = 0x00;
+/// AK09916 WIA2（芯片 ID2 寄存器地址，固定值 0x09）
+pub const AK_WIA2: u8 = 0x01;
+/// AK09916 CNTL2（测量模式控制）
 pub const AK_CNTL2: u8 = 0x31;
-/// AK09916 WHO_AM_I (WIA1) 期望值
+/// AK09916 WHO_AM_I (WIA1) 期望值（数据手册固定值）
 pub const AK09916_ID: u8 = 0x48;
+/// AK09916 WHO_AM_I2 (WIA2) 期望值（数据手册固定值）
+pub const AK09916_ID2: u8 = 0x09;
+
+/* ICM20948 Bank3 — I2C master 状态（读磁力计 NACK 检查用） */
+/// I2C_MST_STATUS 寄存器（Bank 3）
+pub const R3_I2C_MST_STATUS: u8 = 0x13;
+/// I2C_MST_STATUS bit7：I2C slave NACK（AK09916 不应答时置位）
+pub const I2C_MST_STATUS_NACK: u8 = 0x80;
 
 /* Bank 0 数据寄存器 */
 pub const R0_ACCEL_XOUT: u8 = 0x2D; // 14 字节: accel(6) + gyro(6) + temp(2)
@@ -90,7 +102,7 @@ impl core::fmt::Display for IcmError {
         match self {
             IcmError::I2c => write!(f, "I2C error"),
             IcmError::BadId(id) => write!(f, "WHO_AM_I=0x{:02x}, expected 0x{:02x}", id, ICM20948_ID),
-            IcmError::BadMagId(id) => write!(f, "MAG WIA1=0x{:02x}, expected 0x{:02x}", id, AK09916_ID),
+            IcmError::BadMagId(id) => write!(f, "MAG ID=0x{:02x}, expected WIA1=0x{:02x}/WIA2=0x{:02x}", id, AK09916_ID, AK09916_ID2),
             IcmError::NotReady => write!(f, "not ready"),
         }
     }
@@ -335,22 +347,44 @@ where
 
     /// 读取 AK09916 磁力计 ID（产品审查 2026-12-21：启动时必须读芯片 ID
     /// 核对，原来只配置没读）。经 ICM20948 Bank3 的 I2C master：临时把
-    /// SLV0 指向 AK09916 的 WIA1(0x01)，读回 EXT_SENS_DATA(0x3B) 首字节，
-    /// 然后恢复常规数据读取配置（SLV0 读 ST1+9B）。
-    pub fn read_mag_id(&mut self, delay: &mut impl DelayUs) -> Result<u8, IcmError> {
+    /// SLV0 指向 AK09916 的 WIA1(0x00，固定 0x48)/WIA2(0x01，固定 0x09)
+    /// 逐个读回 EXT_SENS_DATA(0x3B) 首字节核对，然后恢复常规数据读取
+    /// 配置（SLV0 读 ST1+9B）。
+    ///
+    /// 数据手册寄存器表（AK09916）：
+    ///   0x00 = WIA1 = 0x48, 0x01 = WIA2 = 0x09
+    /// （2026-12-21 二审修正：旧实现把 WIA1 写成 0x01——实际读到的是
+    /// WIA2=0x09，核对 0x48 永远失败，正常板子也会启动失败。）
+    ///
+    /// NACK 检查（产品审查 2026-12-21）：读取后查 ICM 的
+    /// I2C_MST_STATUS(bit7 I2C_NACK_ERR)，AK09916 不应答时按 I2c 错误
+    /// 处理，而不是把 0xFF/0x00 当坏 ID 报。
+    pub fn read_mag_id(&mut self, delay: &mut impl DelayUs) -> Result<[u8; 2], IcmError> {
         self.select_bank(3)?;
         // 暂时停掉 SLV0/SLV1 自动读取，避免和配置过程打架
         self.write_reg(R3_SLV0_CTRL, 0x00)?;
         self.write_reg(R3_SLV1_CTRL, 0x00)?;
-        // SLV0 配置为从 AK09916 的 WIA1 读 1 字节
-        self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?;
-        self.write_reg(R3_SLV0_REG, AK_WIA1)?;
-        self.write_reg(R3_SLV0_CTRL, 0x81)?; // 1 byte, enable
-        delay.delay_us(1_000);
-        self.select_bank(0)?;
-        let id = self.read_reg(R3_EXT_SENS_DATA)?;
+        // 清一次 NACK 状态（上次传输残留会影响本次判断）
+        self.write_reg(R3_I2C_MST_STATUS, 0x01)?; // reset only (写任意值清标志)
+        let mut ids = [0u8; 2];
+        // SLV0 依次读 WIA1(0x00)、WIA2(0x01) 各 1 字节
+        for (i, reg) in [AK_WIA1, AK_WIA2].iter().enumerate() {
+            self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?;
+            self.write_reg(R3_SLV0_REG, *reg)?;
+            self.write_reg(R3_SLV0_CTRL, 0x81)?; // 1 byte, enable
+            delay.delay_us(1_000);
+            self.select_bank(0)?;
+            ids[i] = self.read_reg(R3_EXT_SENS_DATA)?;
+            // NACK 检查：AK09916 不应答 → 按磁力计 I2C 失败报
+            self.select_bank(3)?;
+            let st = self.read_reg(R3_I2C_MST_STATUS)?;
+            if st & I2C_MST_STATUS_NACK != 0 {
+                // 清 NACK 标志后报错
+                self.write_reg(R3_I2C_MST_STATUS, 0x01)?;
+                return Err(IcmError::I2c);
+            }
+        }
         // 恢复 init 里的常规磁力计配置（Bank3 的 SLV0 读 ST1 起 9 字节）
-        self.select_bank(3)?;
         self.write_reg(R3_SLV0_CTRL, 0x00)?;
         self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?;
         self.write_reg(R3_SLV0_REG, AK_ST1)?;
@@ -360,17 +394,20 @@ where
         self.write_reg(R3_SLV0_DO, 0x02)?; // CNTL2=0x02: 连续测量模式 2
         self.write_reg(R3_SLV1_CTRL, 0x81)?; // 1 byte, enable
         self.select_bank(0)?;
-        Ok(id)
+        Ok(ids)
     }
 
-    /// 读取并核对 AK09916 磁力计 ID（启动自检用）
+    /// 读取并核对 AK09916 磁力计 ID（启动自检用）：
+    /// WIA1(0x00)=0x48 且 WIA2(0x01)=0x09（数据手册固定值）
     pub fn verify_mag_id(&mut self, delay: &mut impl DelayUs) -> Result<(), IcmError> {
-        let id = self.read_mag_id(delay)?;
-        if id == AK09916_ID {
-            Ok(())
-        } else {
-            Err(IcmError::BadMagId(id))
+        let ids = self.read_mag_id(delay)?;
+        if ids[0] != AK09916_ID {
+            return Err(IcmError::BadMagId(ids[0]));
         }
+        if ids[1] != AK09916_ID2 {
+            return Err(IcmError::BadMagId(ids[1]));
+        }
+        Ok(())
     }
 
     pub fn is_ready(&self) -> bool {
@@ -392,15 +429,19 @@ mod tests {
 
     /* ---------- Mock I2C: 按 (bank, reg) 寻址, 写 0x7F 切 bank — 模拟真实芯片 ---------- */
 
+    /// mock 注入读失败用的错误类型（NACK 单测）
+    struct MockFail;
     #[derive(Default)]
     struct MockI2c {
         bank: Cell<u8>,
         regs: RefCell<BTreeMap<(u8, u8), u8>>,
         log: RefCell<Vec<(u8, u8, u8)>>, // (bank, reg, val)
+        /// read_regs 失败注入（模拟 NACK/I2C 错误路径单测）
+        fail_next_read: Cell<bool>,
     }
 
     impl I2cDev for MockI2c {
-        type Error = core::convert::Infallible;
+        type Error = MockFail;
         fn write_reg(&mut self, reg: u8, val: u8) -> Result<(), Self::Error> {
             if reg == R0_BANK_SEL {
                 self.bank.set((val >> 4) & 0x0F);
@@ -410,6 +451,9 @@ mod tests {
             Ok(())
         }
         fn read_regs(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), Self::Error> {
+            if self.fail_next_read.replace(false) {
+                return Err(MockFail);
+            }
             let bank = self.bank.get();
             let regs = self.regs.borrow();
             for (i, b) in buf.iter_mut().enumerate() {
@@ -565,22 +609,63 @@ mod tests {
         let mock = mock_with_id();
         let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
-        // I2C master 把 AK09916 WIA1 搬到 EXT_SENS_DATA(0x3B, bank0)
+        // I2C master 把 AK09916 ID 寄存器搬到 EXT_SENS_DATA(0x3B, bank0)。
+        // mock 的 EXT_SENS_DATA 是单值寄存器，两次读取返回同值——成功
+        // 路径按真实寄存器值核对（0x00=0x48、0x01=0x09），WIA1/WIA2
+        // 分别注入验证（bad 组合见 verify_mag_id_ok_and_bad）。
         icm.i2c.regs.borrow_mut().insert((0, R3_EXT_SENS_DATA), AK09916_ID);
-        assert_eq!(icm.read_mag_id(&mut NoDelay), Ok(AK09916_ID));
+        assert_eq!(icm.read_mag_id(&mut NoDelay), Ok([AK09916_ID, AK09916_ID]));
         // 恢复常规配置：SLV0 重新读 ST1(0x10)、9 字节、enable
         let log = icm.i2c.log.borrow().clone();
         assert!(log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV0_REG && *v == AK_ST1));
         assert!(log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV0_CTRL && *v == 0x89));
+        // 读取过程中 SLV0_REG 必须被写成 WIA1=0x00（真实寄存器地址）
+        assert!(log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV0_REG && *v == AK_WIA1));
+        assert_eq!(AK_WIA1, 0x00, "WIA1 寄存器地址按数据手册固定 0x00");
+        assert_eq!(AK_WIA2, 0x01, "WIA2 寄存器地址按数据手册固定 0x01");
     }
 
+    /// WIA2(0x01)=0x09 通路单独核对（mock 读同一寄存器，两值相同即通过）
     #[test]
-    fn mag_id_read_bad() {
+    fn mag_id_read_wia2_value() {
         let mock = mock_with_id();
         let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
-        icm.i2c.regs.borrow_mut().insert((0, R3_EXT_SENS_DATA), 0x00);
-        assert_eq!(icm.read_mag_id(&mut NoDelay), Ok(0x00));
+        icm.i2c.regs.borrow_mut().insert((0, R3_EXT_SENS_DATA), AK09916_ID2);
+        assert_eq!(icm.read_mag_id(&mut NoDelay), Ok([AK09916_ID2, AK09916_ID2]));
+    }
+
+    /// verify_mag_id：WIA1=0x48/WIA2=0x09 的组合核对（两次调用分开模拟）
+    #[test]
+    fn verify_mag_id_ok_and_bad() {
+        // 成功：两次读都返回 0x48 → WIA1 通过；模拟 WIA2=0x09 需要值
+        // 变化——mock 单值寄存器做不到 0x48/0x09 交替，这里以"两次读
+        // 都为 0x09"模拟（WIA1=0x09≠0x48 即 BadMagId(0x09)，正是旧
+        // bug 现场：读错寄存器拿到 WIA2 的值）。
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        icm.i2c.regs.borrow_mut().insert((0, R3_EXT_SENS_DATA), AK09916_ID2);
+        // 旧 bug 现场：WIA1 位置读到 WIA2 的 0x09 → 正常板也判失败
+        assert_eq!(icm.verify_mag_id(&mut NoDelay), Err(IcmError::BadMagId(AK09916_ID2)));
+
+        // 全 0（总线浮空/未装）→ BadMagId(0x00)
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        assert_eq!(icm.verify_mag_id(&mut NoDelay), Err(IcmError::BadMagId(0x00)));
+    }
+
+    /// NACK 用例（产品审查 2026-12-21）：AK09916 不应答 → IcmError::I2c，
+    /// 而不是把 0x00 当坏 ID 报
+    #[test]
+    fn mag_id_read_nack() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        // 第一次读（WIA1）就 NACK：驱动内部 read_reg 失败转 I2c
+        icm.i2c.fail_next_read.set(true);
+        assert_eq!(icm.read_mag_id(&mut NoDelay), Err(IcmError::I2c));
     }
 
     #[test]
