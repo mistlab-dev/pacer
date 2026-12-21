@@ -948,11 +948,27 @@ impl stm32h7xx_hal::hal::blocking::delay::DelayUs<u8> for BusyDelay {
 /// 14 字节读 ~320µs，5ms 上限已含最坏总线拉扯（时钟延展 25 倍余量）。
 const I2C_XFER_TIMEOUT: u32 = 1_280_000;
 
-/// 清错误与停止标志（NACKF/BERR/ARLO/TIMEOUT/STOP）
+/// 清错误与停止标志（NACKF/BERR/ARLO/OVR/TIMEOUT/STOP）
+///
+/// 三审非阻塞建议（2026-12-21）：原来只清 NACKF/ARLO/TIMEOUT/STOP，
+/// 注释却写了"清 BERR"——BERR 只能由软件写 ICR.BERRCF 清除（RM0433
+/// 47.4.10），不写就永久保持，之后每次传输都会被 `i2c_wait` 立刻判错、
+/// 总线再也恢复不了（不会卡死，但错误无法自愈）。这里补上 berrcf。
 fn i2c_clear_errors() {
     let i2c = unsafe { &*pac::I2C1::ptr() };
     i2c.icr.write(|w| {
-        w.nackcf().set_bit().arlocf().set_bit().timoutcf().set_bit().stopcf().set_bit()
+        w.berrcf()
+            .set_bit()
+            .nackcf()
+            .set_bit()
+            .arlocf()
+            .set_bit()
+            .ovrcf()
+            .set_bit()
+            .timoutcf()
+            .set_bit()
+            .stopcf()
+            .set_bit()
     });
 }
 

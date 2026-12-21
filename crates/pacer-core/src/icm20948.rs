@@ -364,7 +364,25 @@ where
     /// I2C_MST_STATUS(0x17) bit0（SLV0_NACK）**——旧实现读 Bank3 的
     /// 0x13（那是 SLV4_ADDR）并看 bit7（PASS_THROUGH），既读错寄存器
     /// 又看错位。该寄存器读后硬件自动清除，因此不写任何清除值。
+    ///
+    /// 三审非阻塞建议（2026-12-21）：探测中途出错时也必须把 SLV0 恢复成
+    /// 常规"读 ST1 起 9 字节"配置并切回 Bank 0——旧实现出错直接 `return`，
+    /// SLV0 停在 1 字节的 ID 探测配置且 bank 还在 3，后续 `read()` 读到的
+    /// 磁力计数据是错的。启动自检失败即停机，实际不影响；但运行中若调用
+    /// 它就必须留总线在可用状态，所以这里做成"无条件恢复"。
     pub fn read_mag_id(&mut self, delay: &mut impl DelayUs) -> Result<[u8; 2], IcmError> {
+        let probe = self.probe_mag_id(delay);
+        // 无条件恢复常规磁力计配置（成功失败都做）。
+        let restored = self.restore_mag_config();
+        match probe {
+            // 探测错误优先返回（比恢复错误信息量更大）
+            Err(e) => Err(e),
+            Ok(ids) => restored.map(|()| ids),
+        }
+    }
+
+    /// ID 探测的内层：只做 WIA1/WIA2 读取与 NACK 核对，不负责恢复配置。
+    fn probe_mag_id(&mut self, delay: &mut impl DelayUs) -> Result<[u8; 2], IcmError> {
         self.select_bank(3)?;
         // 暂时停掉 SLV0/SLV1 自动读取，避免和配置过程打架
         self.write_reg(R3_SLV0_CTRL, 0x00)?;
@@ -386,7 +404,12 @@ where
                 return Err(IcmError::I2c);
             }
         }
-        // 恢复 init 里的常规磁力计配置（Bank3 的 SLV0 读 ST1 起 9 字节）
+        Ok(ids)
+    }
+
+    /// 恢复 init 里的常规磁力计配置（Bank3 的 SLV0 读 ST1 起 9 字节），
+    /// 结束时切回 Bank 0（`read()` 依赖 bank 0 已选定）。
+    fn restore_mag_config(&mut self) -> Result<(), IcmError> {
         self.select_bank(3)?;
         self.write_reg(R3_SLV0_CTRL, 0x00)?;
         self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?;
@@ -397,7 +420,7 @@ where
         self.write_reg(R3_SLV0_DO, 0x02)?; // CNTL2=0x02: 连续测量模式 2
         self.write_reg(R3_SLV1_CTRL, 0x81)?; // 1 byte, enable
         self.select_bank(0)?;
-        Ok(ids)
+        Ok(())
     }
 
     /// 读取并核对 AK09916 磁力计 ID（启动自检用）：
@@ -632,6 +655,31 @@ mod tests {
         icm.i2c.ext_by_slv_reg.borrow_mut().insert(slv_reg, val);
     }
 
+    /// 核对 SLV0 已回到常规配置（读 ST1 起 9 字节 + 写 CNTL2 1 字节），
+    /// 且当前 bank 是 0（`read()` 依赖 bank 0 已选定）。
+    /// 三审非阻塞建议（2026-12-21）：`read_mag_id` 无论成功失败都要恢复。
+    fn assert_restored_to_regular(icm: &Icm20948<MockI2c>) {
+        let log = icm.i2c.log.borrow().clone();
+        // 取每个寄存器最后一次写入
+        let last = |bank: u8, reg: u8| {
+            log.iter()
+                .rev()
+                .find(|(b, r, _)| *b == bank && *r == reg)
+                .map(|(_, _, v)| *v)
+        };
+        assert_eq!(last(3, R3_SLV0_REG), Some(AK_ST1), "SLV0 应回到读 ST1");
+        assert_eq!(last(3, R3_SLV0_CTRL), Some(0x89), "SLV0 应回到 9 字节");
+        assert_eq!(last(3, R3_SLV1_REG), Some(AK_CNTL2), "SLV1 应回到写 CNTL2");
+        assert_eq!(last(3, R3_SLV0_DO), Some(0x02), "CNTL2 值应回到连续测量模式 2");
+        assert_eq!(last(3, R3_SLV1_CTRL), Some(0x81), "SLV1 应回到 1 字节使能");
+        // 恢复流程最后一步是 select_bank(0)
+        let bank_last = log.iter().rev().find(|(_, r, _)| *r == R0_BANK_SEL);
+        if let Some((_, _, v)) = bank_last {
+            assert_eq!((*v >> 4) & 0x0F, 0, "结束时必须切回 Bank 0");
+        }
+        assert_eq!(icm.i2c.bank.get(), 0, "结束时 bank 寄存器应为 0");
+    }
+
     #[test]
     fn mag_id_read_ok() {
         let mock = mock_with_id();
@@ -719,6 +767,8 @@ mod tests {
         set_ext(&icm, AK_WIA1, 0xFF); // AK09916 没应答时 EXT_SENS_DATA 是垃圾
         icm.i2c.regs.borrow_mut().insert((0, R0_I2C_MST_STATUS), I2C_MST_STATUS_SLV0_NACK);
         assert_eq!(icm.read_mag_id(&mut NoDelay), Err(IcmError::I2c));
+        // 三审非阻塞建议（2026-12-21）：出错也必须恢复常规 9 字节配置并切回 Bank0
+        assert_restored_to_regular(&icm);
 
         // 只有 bit7（PASS_THROUGH）置位不能判 NACK（旧实现的错误位）
         let mock = mock_with_id();
@@ -738,6 +788,8 @@ mod tests {
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
         icm.i2c.fail_next_read.set(true);
         assert_eq!(icm.read_mag_id(&mut NoDelay), Err(IcmError::I2c));
+        // 出错也要把总线留在可用状态（SLV0 恢复 9B、bank 0）
+        assert_restored_to_regular(&icm);
     }
 
     #[test]
