@@ -262,10 +262,11 @@ mod tests {
         let m = preview_mix(h, 0.0, 0.2, 0.0);
         assert!(m[0] < 0.5 && m[1] < 0.5, "FL/FR 应减: {m:?}");
         assert!(m[2] > 0.5 && m[3] > 0.5, "RL/RR 应加: {m:?}");
-        // 右滚 roll>0：FL/RR 加、FR/RL 减
+        // 右滚 roll>0：按 X 型公式 FL=thr+roll、RL=thr+roll 加，
+        // FR=thr−roll、RR=thr−roll 减（与 quad_mixer.rs 公式一致）
         let m = preview_mix(h, 0.2, 0.0, 0.0);
-        assert!(m[0] > 0.5 && m[3] > 0.5, "FL/RR 应加: {m:?}");
-        assert!(m[1] < 0.5 && m[2] < 0.5, "FR/RL 应减: {m:?}");
+        assert!(m[0] > 0.5 && m[2] > 0.5, "FL/RL 应加: {m:?}");
+        assert!(m[1] < 0.5 && m[3] < 0.5, "FR/RR 应减: {m:?}");
         // clamp：极端角度不越界
         let m = preview_mix(0.8, 1.5, 1.5, 0.0);
         for v in m {
