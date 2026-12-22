@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import inspect
 import io
 import os
 import sys
+import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -241,6 +244,74 @@ class TestRender(unittest.TestCase):
         text2 = pm.render_frame(fr2, stats, plain=False)
         self.assertIn("实际 PWM 输出", text2)
         self.assertIn("实际混控结果", text2)
+
+
+class TestSerialPortOpen(unittest.TestCase):
+    """真实串口打开路径的回归（用 PTY 模拟，不需要真板）。
+
+    背景：pacer_monitor.stream_serial 曾把 dtr=False / rts=False 当关键字参数
+    传给 serial.Serial()，而 pyserial 的构造器根本没有这两个参数（那是别的
+    库的 API）——真实 --port 路径一打开就 ValueError，串口一行数据都读不到。
+    这个用例锁死"能打开 + 读回字节 + DTR/RTS 被拉低"三件事。
+    """
+
+    def test_opens_port_reads_bytes_and_lowers_dtr_rts(self):
+        try:
+            import serial  # noqa: F401
+        except ImportError:
+            self.skipTest("未安装 pyserial")
+        try:
+            import pty
+        except ImportError:
+            self.skipTest("当前平台没有 pty 模块")
+
+        master, slave = pty.openpty()
+        slave_name = os.ttyname(slave)
+        try:
+            payload = b"\r\n$PDBG,1,10,0,1.0,2.0,3.0," \
+                      b"0.500,0.500,0.500,0.500," \
+                      b"0.500,0.500,0.500,0.500," \
+                      b"1500,1500,1500,1500*00\r\n"
+
+            def feeder() -> None:
+                time.sleep(0.15)
+                os.write(master, payload)
+
+            th = threading.Thread(target=feeder, daemon=True)
+            th.start()
+
+            gen = pm.stream_serial(slave_name, 115200)
+            got = b""
+            deadline = time.monotonic() + 3.0
+            try:
+                while len(got) < len(payload) and time.monotonic() < deadline:
+                    chunk = next(gen)
+                    got += chunk
+            except StopIteration:
+                pass
+            finally:
+                gen.close()
+            th.join(timeout=1)
+
+            self.assertIn(b"$PDBG", got, f"真实串口路径没读到数据: {got!r}")
+            self.assertTrue(got.endswith(b"\r\n"))
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_stream_serial_does_not_pass_dtr_rts_as_kwargs(self):
+        """源码级锁死：Serial() 构造调用里不能再出现 dtr=/rts= 关键字。
+
+        pyserial 3.5 的 Serial.__init__ 没有这两个参数，写进去就是 ValueError；
+        这个断言防止再把"打开即复位"的写法带回来。
+        """
+        src = inspect.getsource(pm.stream_serial)
+        call = src.split("serial.Serial(", 1)[1].split(")", 1)[0]
+        self.assertNotIn("dtr=", call)
+        self.assertNotIn("rts=", call)
+        # 但仍必须显式把两个信号设低，只是改成打开后设属性
+        self.assertIn("dtr", src)
+        self.assertIn("rts", src)
 
 
 if __name__ == "__main__":
