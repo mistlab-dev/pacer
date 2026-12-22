@@ -191,6 +191,14 @@ python3 scripts/pacer_attitude_viewer.py --demo                        # 内置�
 python3 scripts/test_pacer_attitude_viewer.py                          # 单元测试（unittest，不需要串口）
 ```
 
+单元测试里有 `TestPageRuntimeSmoke`：用 `node` 把页面里的整段 `<script>`
+真实执行一遍（`scripts/_page_smoke_node.js` 给 `document`、`EventSource`、
+`requestAnimationFrame` 等做最小替身），断言 `connectSSE()` 真的把
+`onmessage` 挂上、喂 `$PDBG` / `ATT` 帧后状态栏与电机面板被更新、
+`frameLoop()` 不抛错；并把历史 bug（`es.onmessage` 未定义、被 `try/catch`
+吞掉导致画面不刷新）注回去，反向验证这条回归确实抓得住。这两项需要本机有
+`node`（没装时自动 skip 并写明原因）；其余 Python 单测只用标准库。
+
 参数：数据源 `--port` / `--replay` / `--demo` 三选一；`--baud`（默认 115200）、
 `--host`（默认 127.0.0.1）、`--http-port`（默认 8765，被占用时给出清楚提示）、
 `--no-open`（不自动开浏览器）、`--speed`（回放倍率，0=尽快）、`--no-loop`

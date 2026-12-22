@@ -134,7 +134,7 @@ function connectSSE(){
     sse = new EventSource("/events");
     sse.onopen = function(){ sseReady = true; };
     sse.onerror = function(){ sseReady = false; };
-    es.onmessage = function(e){
+    sse.onmessage = function(e){
       var ev; try { ev = JSON.parse(e.data); } catch(err){ return; }
       applyEvent(ev, "串口");
     };

@@ -12,6 +12,10 @@ r"""test_pacer_attitude_viewer.py — pacer_attitude_viewer.py 单元测试（is
 - 中途截断首行、二进制 0xFD 噪声被计数且不产生姿态事件。
 - ATT R=.. P=.. Y=.. 被解析成姿态值。
 - 未解锁帧标为 preview，实际 PWM 0% / 1000μs。
+- 页面脚本用 node 真跑一遍（TestPageRuntimeSmoke）：connectSSE() 必须真的
+  挂上 EventSource.onmessage、喂 $PDBG/ATT 帧后状态栏与电机面板被更新、
+  frameLoop 不抛错；并把历史 bug（es.onmessage 未定义被 try/catch 吞掉）
+  注回去反向验证这条回归真的能抓到。
 
 运行：python3 -m unittest scripts/test_pacer_attitude_viewer.py
 """
@@ -20,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -361,6 +366,82 @@ class TestHttpServer(unittest.TestCase):
         self.assertEqual(e2["type"], "att")
         self.assertEqual((e2["roll"], e2["pitch"], e2["yaw"]), (12.4, -6.0, 272.0))
         self.assertIsNone(e2["out"])
+
+
+class TestPageRuntimeSmoke(unittest.TestCase):
+    """c-wind #57 二审（2026-12-22）阻塞项回归：页面脚本必须真能跑起来。
+
+    5075968 把 `es` 改名成 `sse` 时漏改了 `es.onmessage`，`ReferenceError`
+    被 connectSSE() 的 try/catch 吞掉 → `/events` 连上了但 onmessage 没挂，
+    页面永远停在初始状态。这类「运行期才炸、Python 单测看不出来」的问题，
+    用 node 把整段 <script> 放进严格模式函数里真实执行来兜住：
+    见 scripts/_page_smoke_node.js（给 document/EventSource/
+    requestAnimationFrame 做最小替身，然后喂 $PDBG/ATT 帧断言状态栏、
+    电机面板、数据源与 frameLoop 都不抛错）。
+    """
+
+    SMOKE = os.path.join(HERE, "_page_smoke_node.js")
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("node") is None:
+            raise unittest.SkipTest(
+                "本机没有 node，跳过页面运行时冒烟（python3 -m unittest 其余项不受影响）")
+
+    @classmethod
+    def _node(cls, page_path):
+        p = subprocess.run(["node", cls.SMOKE, page_path],
+                           capture_output=True, text=True, timeout=60)
+        try:
+            data = json.loads(p.stdout.strip() or "{}")
+        except json.JSONDecodeError:
+            raise AssertionError(
+                f"node 冒烟脚本输出无法解析: {p.stdout!r} / {p.stderr!r}")
+        return p, data
+
+    def test_page_script_runs_without_runtime_error(self):
+        p, data = self._node(pav.PAGE_PATH)
+        self.assertEqual(p.returncode, 0,
+                         f"页面脚本运行期失败: {data.get('errors')} "
+                         f"失败项: {[k for k, v in (data.get('checks') or {}).items() if not v]}"
+                         f" 备注: {data.get('notes')}")
+        checks = data.get("checks") or {}
+        for key in ("scriptLoadsClean", "eventSourceCreated", "onmessageSet",
+                    "onopenSet", "onerrorSet", "onmessageSetAfterRecall",
+                    "pdbgApplied", "sourceFromBackend", "motorDataPresent",
+                    "statusRpynum", "statusFramesOk", "statusSourceName",
+                    "badgeActualOutput", "frameLoopNoThrow",
+                    "attApplied", "attClearsMotors", "attSourceBackend",
+                    "attNoteNoMotorData"):
+            self.assertTrue(checks.get(key), f"页面冒烟检查未通过: {key}")
+        self.assertEqual(data.get("errors"), [])
+        # 收帧后状态栏真的被更新（不是停在初始态）
+        self.assertRegex(data["dom"]["rpynum"], r"R=3\.4")
+        self.assertEqual(str(data["dom"]["nok"]), "7")
+        self.assertEqual(data["dom"]["demosel"], "演示")
+
+    def test_smoke_detects_undefined_es_regression(self):
+        """反向验证冒烟脚本本身有效：把 bug 注回去必须被抓到。"""
+        with open(pav.PAGE_PATH, "r", encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("    sse.onmessage = function(e){", text,
+                      "connectSSE() 里应使用 sse.onmessage")
+        buggy = text.replace("    sse.onmessage = function(e){",
+                             "    es.onmessage = function(e){", 1)
+        self.assertNotEqual(buggy, text, "注入 bug 失败，页面写法已变")
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False,
+                                         encoding="utf-8") as fp:
+            fp.write(buggy)
+            bad_path = fp.name
+        try:
+            p, data = self._node(bad_path)
+            self.assertNotEqual(p.returncode, 0,
+                                "注入 es.onmessage 回归后冒烟脚本仍报通过")
+            self.assertFalse((data.get("checks") or {}).get("onmessageSet"),
+                             "冒烟脚本没有发现 onmessage 未挂上")
+        finally:
+            os.unlink(bad_path)
 
 
 class TestNoExternalResources(unittest.TestCase):
