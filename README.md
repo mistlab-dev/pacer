@@ -105,6 +105,7 @@ cargo run -p pacer-sim -- balance -v         # 单场景 + 逐帧表
 cargo run -p pacer-sim -- --csv nominal      # 导出 CSV 画图
 
 python3 scripts/test_pacer_monitor.py        # #53 上位机工具单测（纯标准库）
+python3 scripts/test_pacer_attitude_viewer.py  # #56 3D 姿态展示工具单测（纯标准库）
 
 cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
 ```
@@ -171,6 +172,77 @@ python3 scripts/test_pacer_monitor.py                      # 单元测试（unit
   （原样显示）；二进制噪声（如 MAVLink `0xFD`）与坏校验帧单独计数，不输出乱码。
 - 界面区分「实际 PWM 输出」与「未解锁混控预览（安全，电机停转）」两组数据，
   实时显示 R/P/Y、状态、帧率与 M1~M4 柱状条；`--plain` 逐行打印便于存日志。
+
+### 3D 姿态展示工具（#56）
+
+`scripts/pacer_attitude_viewer.py` + `scripts/pacer_attitude_viewer.html`：PC 端
+图形化机身姿态展示。本地 HTTP 服务 + SSE 推送，浏览器打开即用；页面纯
+HTML5 Canvas 2D + 自写 3D 透视投影实现，**100% 离线，无任何外网资源**。
+解析复用 `pacer_monitor.py` 同一套实现（含 `$` 的异或校验、中途接入同步、
+二进制噪声只计数）。
+
+```bash
+pip install pyserial                      # 只有真实串口需要；replay/demo/测试用标准库
+
+python3 scripts/pacer_attitude_viewer.py --port COM3 --baud 115200     # 真实串口
+python3 scripts/pacer_attitude_viewer.py --port /dev/ttyUSB0           # Linux 串口
+python3 scripts/pacer_attitude_viewer.py --replay scripts/sample_pacer_serial.log   # 回放日志（按原节奏，循环）
+python3 scripts/pacer_attitude_viewer.py --demo                        # 内置模拟流
+python3 scripts/test_pacer_attitude_viewer.py                          # 单元测试（unittest，不需要串口）
+```
+
+单元测试里有 `TestPageRuntimeSmoke`：用 `node` 把页面里的整段 `<script>`
+真实执行一遍（`scripts/_page_smoke_node.js` 给 `document`、`EventSource`、
+`requestAnimationFrame` 等做最小替身），断言 `connectSSE()` 真的把
+`onmessage` 挂上、喂 `$PDBG` / `ATT` 帧后状态栏与电机面板被更新、
+`frameLoop()` 不抛错；并把历史 bug（`es.onmessage` 未定义、被 `try/catch`
+吞掉导致画面不刷新）注回去，反向验证这条回归确实抓得住。这两项需要本机有
+`node`（没装时自动 skip 并写明原因）；其余 Python 单测只用标准库。
+
+页面脚本的替身统一用 `Object.defineProperty(globalThis, ...)` 定义：较新的
+Node（21+）把 `navigator`、`EventSource` 等内建量定义为只读 getter，直接赋值
+会抛 `Cannot set property ... which has only a getter`；这样 Node 20 和
+Node 24 都能跑。
+
+SSE 推送是**事件驱动、随到随发**：`/events` 队列空时用条件变量等待并大约每秒
+发一条注释行保活，一有新帧立刻写出，不会攒成「一秒一批」（否则浏览器每批只
+画得出最后一帧，回放会长时间停在每轮末尾的 `R=2.1`）。`TestSseDeliveryLatency`
+按 50ms 发布节奏断言单帧「发布→到达」延迟与相邻间隔都在毫秒级，并把旧实现
+（`sleep(1.0)` 轮询）注回去验证这两条测试确实抓得住。
+
+参数：数据源 `--port` / `--replay` / `--demo` 三选一；`--baud`（默认 115200）、
+`--host`（默认 127.0.0.1）、`--http-port`（默认 8765，被占用时给出清楚提示）、
+`--no-open`（不自动开浏览器）、`--speed`（回放倍率，0=尽快）、`--no-loop`
+（回放不循环）。
+
+两种串口连接方式：
+
+- **默认：Python 后端经 pyserial 读串口**，SSE（`/events`）实时推页面。
+  打开串口显式 `dtr=False, rts=False` 防误复位；只读串口，不向板子发数据。
+  兼容所有浏览器，也支持 `--demo` / `--replay`。
+- **可选：页面「浏览器直连串口」按钮**，Web Serial API（Chrome/Edge 在
+  `localhost` 下可用），不支持的浏览器按钮置灰并说明原因。Web Serial 读到
+  的字节走页面内同一套解析逻辑（同样含 `$` 校验、`ATT` 解析），打开时同样
+  不拉高 DTR/RTS。
+
+界面各区域：
+
+- **3D 机身视图**：X 型布局，电机 `M1 FL`（左前）/`M2 FR`（右前）/`M3 RL`
+  （左后）/`M4 RR`（右后），机头红色箭头 + `FRONT` 标识；随 Roll/Pitch/Yaw
+  实时 3D 旋转；鼠标拖拽调观察视角、「重置视角」「偏航归零」按钮；四个电机
+  圆盘颜色/大小随展示值强弱变化（未解锁用预览混控，解锁飞行用实际输出）。
+- **人工地平线**：地平线随 Roll 旋转、随 Pitch 上下移动，显示 R/P/Y 实时数值
+  （1 位小数）。
+- **四路电机面板**：M1~M4 柱状图、百分比与 PWM 脉宽；state 0/1 醒目标注
+  「未解锁混控预览（安全，电机停转）」（实际 PWM 显示 0% / 1000μs），state≥2
+  标注「实际 PWM 输出」；`ATT` 行无电机数据时显示「无电机数据」而不是 0。
+- **链路状态栏**：数据源模式、帧率、有效帧/坏帧/噪声计数、飞行状态名、
+  最近的启动或状态日志；超 1 秒无新帧提示「无数据」。截断/坏校验帧与二进制
+  噪声（MAVLink `0xFD` 等）只计数不显示乱码，姿态保持上一帧有效值。
+
+**姿态方向约定（与 pacer-core 一致）**：Roll 正 = 右滚（右侧向下、左侧抬起）；
+Pitch 正 = 机头向下（前倾/低头）；Yaw 正 = 机头向左（从上往下看逆时针）。
+
 
 ## 安全
 
