@@ -13,7 +13,7 @@ Rust 编写的四旋翼飞控固件：算法层抽成 no_std 纯逻辑库 `pacer
 | IMU | ICM20948，I2C1 PB6/PB7 @ 400 kHz，AD0=0 → `0x68` |
 | ESC | TIM1 四通道 50 Hz，1000–2000 μs：CH1 FL/PA8、CH2 FR/PE11、CH3 RL/PE13、CH4 RR/PE14 |
 | 遥控 | USART3 PD8/PD9 @ 115200（19 B 帧，`0xAA55`） |
-| 调试 / CLI | USART1 PA9/PA10 @ 115200（板载 CH347 UART0） |
+| 调试 / CLI | USART1 PA9/PA10 @ 115200（板载 CH347 UART0；#53 起默认输出 20Hz `$PDBG` 调试帧） |
 | 电池 | ADC1 PA5，3S LiPo，10 Hz 采样 + 8 点滑动平均 |
 | LED / 看门狗 | PE1；IWDG 500 ms |
 
@@ -42,6 +42,7 @@ crates/pacer-core/src/
   flight.rs      347  飞行状态机 + 安全链
   icm20948.rs    461  ICM20948/AK09916 驱动（bank 感知，mock I2C 单测）
   imu_types.rs    47  IMU 数据类型
+  dbg_frame.rs   170  #53 串口调试帧 $PDBG：格式化/异或校验/未解锁预览混控（宿主单测）
   math_util.rs   103  数学工具
   motor.rs       136  油门 → 脉宽映射 / arm 门控
   pid.rs         133  通用 PID（抗积分饱和、输出限幅、D 项低通）
@@ -74,6 +75,12 @@ firmware/
 - 串级 PID 姿态控制 + X 型混控 + 解锁门控输出；Rate（手动）/ Angle（自稳）双模式，
   **上电默认 Rate**，要自稳先 `mode angle`
 - CLI 完整命令集（`pid set` / `mode` / `config` / `bias` / `calib` / `telem` / `scan` / `dump` …）
+- **串口调试帧 `$PDBG`（#53，默认开 20Hz）**：一行 ASCII 帧同时带融合姿态
+  R/P/Y、四轴电机实际输出（归一化 + PWM 脉宽）与混控结果，异或校验；
+  未解锁时输出安全预览混控（随倾斜实时变化）但实际输出恒 0、PWM 恒
+  1000μs；CLI `dbg on|off|hz <N>`（1~50）开关；调试帧开启时 USART1
+  不再混发二进制 MAVLink 心跳（防中途接入看到乱码），上位机工具见
+  `scripts/pacer_monitor.py`
 - 20 B 二进制遥测无线回传
 - 单拍控制链集中在 `pacer-core::control::ControlLoop`，固件与 PC 仿真共用同一份实现
 - 宿主机闭环仿真器 `pacer-sim`：刚体 + IMU 合成 + ToF 模型 + 场景脚本，无需硬件即可验证飞行流程
@@ -91,11 +98,13 @@ firmware/
 ```bash
 rustup target add thumbv7em-none-eabihf
 
-cargo test -p pacer-core                     # 89 项单测（算法层）
+cargo test -p pacer-core                     # 单测（算法层，含 #53 $PDBG/预览混测）
 cargo test -p pacer-sim                      # 8 项闭环集成测试
 cargo run -p pacer-sim                       # 跑全部仿真场景，打印结论
 cargo run -p pacer-sim -- balance -v         # 单场景 + 逐帧表
 cargo run -p pacer-sim -- --csv nominal      # 导出 CSV 画图
+
+python3 scripts/test_pacer_monitor.py        # #53 上位机工具单测（纯标准库）
 
 cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
 ```
@@ -125,6 +134,43 @@ thumb 目标链接），本机构建请带上 `--target` 或用 `--exclude pacer
 | 无线命令 | `0xAA5A` 头 | PC → 飞控远程下发 CLI 命令 |
 | 遥测 | 20 B 二进制 | 姿态 / 电机 / 电池 / 状态位 |
 | CLI | 文本行 | USART1 交互 |
+| 调试帧 | `$PDBG,...*CS` 文本行（#53） | USART1，默认 20Hz：姿态 R/P/Y + 四轴输出/混控/脉宽，XOR 校验 |
+
+### 串口调试帧与上位机工具（#53）
+
+固件在 USART1（115200 8N1）默认输出 20Hz 调试帧：
+
+```
+\r\n$PDBG,seq,t_ms,state,R,P,Y,out1,out2,out3,out4,mix1,mix2,mix3,mix4,us1,us2,us3,us4*CS\r\n
+```
+
+- 电机顺序固定 `1=FL, 2=FR, 3=RL, 4=RR`；`out` 是实际写 PWM 的归一化输出，
+  `us` 是实际脉宽（1000~2000μs）；`mix` 是混控计算值。
+- **未解锁（Disarmed/Armed）安全语义**：`out1..4` 恒 0、`us1..4` 恒 1000，
+  `mix1..4` 是随倾斜实时变化的**预览混控**（只用于打印，没有任何写 PWM 的
+  路径）——桌面无桨倾斜机身即可看四轴会怎么响应。
+- 校验 `CS` = `$` 与 `*` 之间（不含）所有字节的异或，2 位大写 hex。
+- CLI：`dbg`（查询）、`dbg on`、`dbg off`、`dbg hz <N>`（1~50）。
+- 调试帧开启时不发二进制 MAVLink 心跳（防乱码）；`telem on` 仍可显式打开。
+
+上位机工具 `scripts/pacer_monitor.py`（跨平台 Python 3）：
+
+```bash
+pip install pyserial                      # 只有真实串口需要；replay/demo/测试用标准库
+
+python3 scripts/pacer_monitor.py --port COM3 --baud 115200   # 真实串口（dtr/rts 拉低，防误复位）
+python3 scripts/pacer_monitor.py --replay scripts/sample_pacer_serial.log --plain
+python3 scripts/pacer_monitor.py --demo                    # 内置模拟流
+python3 scripts/pacer_monitor.py --demo --csv frames.csv   # 帧存 CSV
+python3 scripts/test_pacer_monitor.py                      # 单元测试（unittest）
+```
+
+- 中途接入自动同步：按字节缓冲遇 `\n` 切行、丢弃接入后的残段，行内查找
+  `$PDBG,` 前缀并校验 `*CS`，粘着 `> ` 或乱码也能取出完整帧。
+- 兼容旧 `ATT R=.. P=.. Y=..`、`[STATUS]`、`S0~S11`/`BOOT FAIL` 启动日志
+  （原样显示）；二进制噪声（如 MAVLink `0xFD`）与坏校验帧单独计数，不输出乱码。
+- 界面区分「实际 PWM 输出」与「未解锁混控预览（安全，电机停转）」两组数据，
+  实时显示 R/P/Y、状态、帧率与 M1~M4 柱状条；`--plain` 逐行打印便于存日志。
 
 ## 安全
 

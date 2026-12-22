@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+r"""test_pacer_monitor.py — pacer_monitor.py 的单元测试（标准库 unittest）。
+
+覆盖：回放样例日志、中途接入同步、坏校验、二进制噪声、旧格式兼容、
+CSV 输出、demo 帧格式与固件格式一致性。
+
+运行：python3 scripts/test_pacer_monitor.py
+（只依赖标准库与 scripts/pacer_monitor.py，不需要 pyserial）
+"""
+from __future__ import annotations
+
+import contextlib
+import csv
+import io
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import pacer_monitor as pm  # noqa: E402
+
+SAMPLE = os.path.join(HERE, "sample_pacer_serial.log")
+
+
+def run_lines(raw_lines):
+    """把文本行列表过一遍 iter_text_lines + run_sink，返回 (stats, stdout, stderr)。"""
+    stats_out = {}
+
+    def gen():
+        for l in raw_lines:
+            yield l.encode("latin1")
+
+    buf_out, buf_err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+        stats = pm.run_sink(pm.iter_text_lines(gen()), None, plain=True)
+    return stats, buf_out.getvalue(), buf_err.getvalue()
+
+
+class TestChecksumAndMakeFrame(unittest.TestCase):
+    def test_checksum_matches_firmware_format(self):
+        # 与 pacer_core 同格式：异或、2 位大写 hex
+        body = "$PDBG,0,0,0,0.0,0.0,0.0,0.000,0.000,0.000,0.000,0.500,0.500,0.500,0.500,1000,1000,1000,1000"
+        expected = 0
+        for b in body.encode():
+            expected ^= b
+        self.assertEqual(pm.checksum(body), f"{expected:02X}")
+
+    def test_make_frame_roundtrip(self):
+        line = pm.make_frame(1, 250, 0, 0.0, 0.0, 0.0, [0.0] * 4, [0.5] * 4)
+        self.assertTrue(line.startswith("\r\n$PDBG,"))
+        self.assertTrue(line.endswith("\r\n"))
+        fr = pm.parse_pdbg(line.strip())
+        self.assertIsNotNone(fr)
+        self.assertEqual(fr.seq, 1)
+        self.assertEqual(fr.us, [1000, 1000, 1000, 1000])
+
+    def test_make_frame_us_mapping(self):
+        line = pm.make_frame(0, 0, 2, 0, 0, 0, [0.0, 0.5, 1.0, 0.25], [0.5] * 4)
+        fr = pm.parse_pdbg(line.strip())
+        self.assertEqual(fr.us, [1000, 1500, 2000, 1250])
+
+
+class TestParsePdbg(unittest.TestCase):
+    def test_ok_with_prefix(self):
+        line = "> " + pm.make_frame(5, 100, 2, 1.0, 2.0, 3.0, [0.5] * 4, [0.5] * 4).strip()
+        fr = pm.parse_pdbg(line)
+        self.assertEqual(fr.seq, 5)
+        self.assertEqual(fr.state_name, "Flying")
+
+    def test_bad_checksum_raises(self):
+        line = pm.make_frame(5, 100, 0, 0, 0, 0, [0.0] * 4, [0.5] * 4).strip()
+        bad = line[:-4] + "FF\r\n"  # 破坏校验
+        with self.assertRaises(ValueError):
+            pm.parse_pdbg(bad)
+
+    def test_non_frame_returns_none(self):
+        self.assertIsNone(pm.parse_pdbg("ATT R=1.0 P=2.0 Y=3.0"))
+        self.assertIsNone(pm.parse_pdbg("[STATUS] x"))
+        self.assertIsNone(pm.parse_pdbg("S6 done: I2C1+IMU OK"))
+
+
+class TestReplaySampleLog(unittest.TestCase):
+    def test_replay_counts_and_content(self):
+        stats, out, err = run_lines([open(SAMPLE, "rb").read().decode("latin1")])
+        # 样例里：4 帧完整（seq 8=坏CS、9、10、11）+ 1 截断首行
+        self.assertEqual(stats.frames_bad_cs, 2, "截断首行 + *FF 坏帧")
+        self.assertEqual(stats.frames_ok, 3, "seq 9/10/11 三帧好帧")
+        self.assertEqual(stats.att_lines, 1)
+        self.assertEqual(stats.status_lines, 1)
+        # 启动日志行：S6 done、S6 magdiag、#39、BOOT FAIL = 4 行
+        self.assertEqual(stats.boot_lines, 4)
+        self.assertEqual(stats.noise_lines, 2, "二进制噪声行 + '> status'")
+        # 输出不含 0xFD 原始乱码（latin1 里是 ý）
+        self.assertNotIn("\xfd", out)
+        # 好帧被渲染
+        self.assertIn("seq=9", out)
+        self.assertIn("seq=11", out)
+        # 帧内容正确
+        self.assertIsNotNone(stats.last_frame)
+        self.assertEqual(stats.last_frame.seq, 11)
+        self.assertEqual(stats.last_frame.state_name, "Flying")
+        self.assertEqual(stats.last_frame.us, [1520, 1480, 1510, 1490])
+
+    def test_replay_plain_output_has_no_binary_garbage(self):
+        stats, out, err = run_lines([open(SAMPLE, "rb").read().decode("latin1")])
+        for ch in out:
+            self.assertTrue(ord(ch) < 128 or ch in "\r\n", f"输出混入非 ASCII: {ch!r}")
+
+
+class TestMidStreamSync(unittest.TestCase):
+    def test_midstream_partial_first_chunk(self):
+        """中途接入：第一段是不完整的 $PDBG（无 \\n），应丢弃并对齐下一帧。"""
+        good = pm.make_frame(100, 5000, 2, 1.0, 2.0, 3.0, [0.5] * 4, [0.5] * 4)
+        partial = "$PDBG,99,4990,0,0.0,0.0,0.0,0.000,0.0"  # 截断，无 \n
+        # 分两个 chunk 模拟接入时机：先收到残段（无 \n），再收到完整行
+        chunk1 = (partial + good[:40]).encode()          # 残段+好帧前半
+        chunk2 = (good[40:] + "\r\n").encode()           # 好帧后半+换行
+        stats, out, _ = run_lines([chunk1.decode("latin1"), chunk2.decode("latin1")])
+        # 残行（partial+前40字节）不成帧：找 $PDBG 但字段不完整/坏校验
+        self.assertEqual(stats.frames_ok, 1, "只有一个完整好帧")
+        self.assertEqual(stats.frames_bad_cs, 1, "残段计坏帧")
+
+    def test_alignment_after_prefix_garbage(self):
+        """帧前粘着提示符也能对齐。"""
+        good = pm.make_frame(7, 700, 0, 0, 0, 0, [0.0] * 4, [0.5] * 4).strip()
+        stats, out, _ = run_lines(["> > > " + good + "\r\n"])
+        self.assertEqual(stats.frames_ok, 1)
+        self.assertIn("seq=7", out)
+
+
+class TestBinaryNoise(unittest.TestCase):
+    def test_mavlink_fd_noise_counted(self):
+        noise = "\xfd\x09\x00\x00\x01\x2c\xff\x01\x01\x2c\x00\x00\r\n"
+        good = pm.make_frame(3, 300, 0, 0, 0, 0, [0.0] * 4, [0.5] * 4)
+        stats, out, _ = run_lines([noise, good])
+        self.assertEqual(stats.frames_ok, 1)
+        self.assertGreaterEqual(stats.noise_lines, 1, "二进制噪声按噪声计数")
+        self.assertNotIn("\xfd", out, "不输出乱码原文")
+
+
+class TestLegacyFormats(unittest.TestCase):
+    def test_att_and_status_and_boot(self):
+        lines = [
+            "ATT R=1.5 P=-2.5 Y=90.0\r\n",
+            "[STATUS] R=1 P=-2 Y=90 imu=1 bat=11.9V st=2 t=100ms\r\n",
+            "S0 early uart ok\r\n",
+            "S6 done: I2C1+IMU OK\r\n",
+            "S6 magdiag ST1=0x01 mst=0x00 bank_err=1\r\n",
+            "BOOT FAIL: IMU bad chip id\r\n",
+            "#39 rst record done\r\n",
+        ]
+        stats, _, err = run_lines(lines)
+        self.assertEqual(stats.att_lines, 1)
+        self.assertEqual(stats.status_lines, 1)
+        self.assertEqual(stats.boot_lines, 5)
+        # 启动日志原样显示
+        self.assertIn("[boot] S6 done: I2C1+IMU OK", err)
+        self.assertIn("[boot] BOOT FAIL: IMU bad chip id", err)
+
+
+class TestCsvOutput(unittest.TestCase):
+    def test_csv_written(self):
+        import tempfile
+        good1 = pm.make_frame(1, 100, 0, 0, 0, 0, [0.0] * 4, [0.5] * 4)
+        good2 = pm.make_frame(2, 150, 2, 1.0, -1.0, 2.0, [0.5] * 4, [0.5] * 4)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as f:
+            path = f.name
+        try:
+            buf_out, buf_err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                pm.run_sink(pm.iter_text_lines([(good1 + good2).encode("latin1")]),
+                            path, plain=True)
+            with open(path, newline="") as f:
+                rows = list(csv.reader(f))
+            self.assertEqual(len(rows), 3, "表头+2 帧")
+            self.assertEqual(rows[0][:4], ["seq", "t_ms", "state", "roll"])
+            self.assertEqual(rows[1][0], "1")
+            self.assertEqual(rows[2][0], "2")
+            self.assertEqual(rows[2][7], "0.5")  # out1
+        finally:
+            os.unlink(path)
+
+
+class TestDemo(unittest.TestCase):
+    def test_demo_frames_parse_and_preview_changes(self):
+        """--demo 生成的帧可解析、格式合法、预览混控随姿态变化。"""
+        gen = pm.stream_demo()
+        frames = []
+        for _ in range(8):
+            raw = next(gen)
+            fr = pm.parse_pdbg(raw.decode("ascii").strip())
+            self.assertIsNotNone(fr)
+            self.assertEqual(fr.state, 0, "demo 是未解锁状态")
+            self.assertEqual(fr.us, [1000] * 4, "未解锁脉宽必须 1000")
+            for v in fr.out:
+                self.assertEqual(v, 0.0, "未解锁实际输出必须 0")
+            frames.append(fr)
+        # 姿态在动 → 预览混控在动
+        mixes = [tuple(f.mix) for f in frames]
+        self.assertGreater(len(set(mixes)), 1, "预览混控应随姿态变化")
+
+    def test_demo_matches_core_preview_math(self):
+        """demo 预览混控与 pacer-core preview_mix 的 X 型公式一致（折叠对照）。
+
+        core: FL = h - sin(p) + sin(r) - yaw；FR = h - sin(p) - sin(r) + yaw
+              RL = h + sin(p) + sin(r) + yaw；RR = h + sin(p) - sin(r) - yaw
+        demo: 同公式 yaw=0。
+        """
+        import math
+        roll_deg, pitch_deg = 10.0, -15.0
+        h, r, p = 0.5, math.sin(math.radians(roll_deg)), math.sin(math.radians(pitch_deg))
+        cl = lambda v: max(0.0, min(1.0, v))
+        expected = [cl(h - p + r), cl(h - p - r), cl(h + p + r), cl(h + p - r)]
+        got = pm.preview_mix_from_angles(roll_deg, pitch_deg)
+        for a, b in zip(expected, got):
+            self.assertAlmostEqual(a, b, places=6)
+
+
+class TestRender(unittest.TestCase):
+    def test_plain_render_fields(self):
+        fr = pm.PdbgFrame(seq=9, t_ms=510, state=0, roll=8.1, pitch=-3.5, yaw=271.0,
+                          out=[0.0] * 4, mix=[0.47, 0.53, 0.54, 0.46],
+                          us=[1000] * 4)
+        stats = pm.LineStats()
+        text = pm.render_frame(fr, stats, plain=True)
+        self.assertIn("Disarmed", text)
+        self.assertIn("M1=  0.0%/1000us", text)
+        self.assertIn("0.470", text)
+
+    def test_interactive_render_labels_preview_safety(self):
+        fr = pm.PdbgFrame(seq=1, t_ms=10, state=1, roll=0.0, pitch=0.0, yaw=0.0,
+                          out=[0.0] * 4, mix=[0.5] * 4, us=[1000] * 4)
+        stats = pm.LineStats()
+        text = pm.render_frame(fr, stats, plain=False)
+        self.assertIn("未解锁混控预览（安全，电机停转）", text)
+        # 飞行状态标注为实际混控结果
+        fr2 = pm.PdbgFrame(seq=2, t_ms=20, state=2, roll=0.0, pitch=0.0, yaw=0.0,
+                           out=[0.5] * 4, mix=[0.5] * 4, us=[1500] * 4)
+        text2 = pm.render_frame(fr2, stats, plain=False)
+        self.assertIn("实际 PWM 输出", text2)
+        self.assertIn("实际混控结果", text2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

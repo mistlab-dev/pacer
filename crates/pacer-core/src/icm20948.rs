@@ -68,7 +68,9 @@ pub const R3_SLV4_CTRL_EN: u8 = 0x80;
 pub const R3_MST_STATUS_SLV4_DONE: u8 = 0x20;
 /// MST_STATUS bit4 = SLV4_NACK
 pub const R3_MST_STATUS_SLV4_NACK: u8 = 0x10;
-pub const R3_MST_STATUS: u8 = 0x17; // I2C master 状态: NACK/丢失等
+/// Bank3 0x17 = I2C_SLV4_DI（#53：不是 master 状态；master 状态在
+/// Bank0 0x17 = R0_I2C_MST_STATUS）
+pub const R3_MST_STATUS: u8 = 0x17;
 /// USER_CTRL bit5 = I2C_MST_EN；bit1 = I2C_MST_RST（复位 I2C master
 /// 子模块。SparkFun 官方流程：软复位后 AK09916 可能不再应答 master，
 /// 需 MST_RST + 重试恢复）
@@ -598,9 +600,15 @@ where
     }
 
     /// 磁力计/ICM master 诊断快照（init 后调用）。
-    /// 不切 bank、不改寄存器，只在当前 Bank 视图读回关键寄存器；
-    /// 由固件层把结果拼成日志行，便于定位 AK09916 是没接、地址错还是
-    /// master 转发没通。各字段读不到时填 0xFF。
+    /// #53 修正：master 状态 I2C_MST_STATUS 在 **Bank 0** 的 0x17（读后
+    /// 自动清零，日志含义按「上次读取以来」理解）；SLV0/SLV1 配置和
+    /// I2C_MST_CTRL 在 Bank 3。旧版切到 Bank 3 后读 0x17，读到的是
+    /// I2C_SLV4_DI，不是 NACK 状态。读取顺序：
+    ///   1. Bank 0：EXT_SENS_DATA（AK ST1/HXL/HXH）+ I2C_MST_STATUS；
+    ///   2. 切 Bank 3 读 SLV0/SLV1 配置与 I2C_MST_CTRL；
+    ///   3. 切回 Bank 0——失败重试一次，仍失败置 `bank_restore_failed`
+    ///      （`read()` 依赖 Bank 0 已选定，这个标志必须体现在日志里）。
+    /// 不修改任何寄存器，不影响正常的磁力计转发。各字段读不到时填 0xFF。
     pub fn mag_diag(&mut self) -> MagDiag {
         let mut d = MagDiag {
             ext_st1: 0xFF,
@@ -612,23 +620,46 @@ where
             slv1_ctrl: 0xFF,
             slv1_do: 0xFF,
             master_ctrl: 0xFF,
+            bank_restore_failed: false,
         };
-        // Bank 0: EXT_SENS_DATA[0] 是 AK ST1, [1..2] 是 HXL/HXH
-        let mut tmp = [0u8; 3];
-        if self.read_regs(R3_EXT_SENS_DATA, &mut tmp).is_ok() {
-            d.ext_st1 = tmp[0];
-            d.ext_x = [tmp[1], tmp[2]];
+        // Bank 0：先确认停在 Bank 0 再读 EXT_SENS_DATA 与 master 状态
+        // （I2C_MST_STATUS 读后自动清零，这里读到的是上次读取以来的状态）。
+        if self.select_bank(0).is_ok() {
+            let mut tmp = [0u8; 3];
+            if self.read_regs(R3_EXT_SENS_DATA, &mut tmp).is_ok() {
+                d.ext_st1 = tmp[0];
+                d.ext_x = [tmp[1], tmp[2]];
+            }
+            if let Ok(v) = self.read_reg(R0_I2C_MST_STATUS) {
+                d.mst_status = v;
+            }
         }
-        // 切 Bank 3 读 master 配置/状态，读完恢复 Bank 0
-        let _ = self.select_bank(3);
-        let _ = self.read_reg(R3_MST_STATUS).map(|v| d.mst_status = v);
-        let _ = self.read_reg(R3_SLV0_ADDR).map(|v| d.slv0_addr = v);
-        let _ = self.read_reg(R3_SLV0_REG).map(|v| d.slv0_reg = v);
-        let _ = self.read_reg(R3_SLV0_CTRL).map(|v| d.slv0_ctrl = v);
-        let _ = self.read_reg(R3_SLV1_CTRL).map(|v| d.slv1_ctrl = v);
-        let _ = self.read_reg(R3_SLV1_DO).map(|v| d.slv1_do = v);
-        let _ = self.read_reg(R3_I2C_MST_CTRL).map(|v| d.master_ctrl = v);
-        let _ = self.select_bank(0);
+        // 切 Bank 3 读 master/从机配置，读完必须切回 Bank 0
+        if self.select_bank(3).is_ok() {
+            if let Ok(v) = self.read_reg(R3_SLV0_ADDR) {
+                d.slv0_addr = v;
+            }
+            if let Ok(v) = self.read_reg(R3_SLV0_REG) {
+                d.slv0_reg = v;
+            }
+            if let Ok(v) = self.read_reg(R3_SLV0_CTRL) {
+                d.slv0_ctrl = v;
+            }
+            if let Ok(v) = self.read_reg(R3_SLV1_CTRL) {
+                d.slv1_ctrl = v;
+            }
+            if let Ok(v) = self.read_reg(R3_SLV1_DO) {
+                d.slv1_do = v;
+            }
+            if let Ok(v) = self.read_reg(R3_I2C_MST_CTRL) {
+                d.master_ctrl = v;
+            }
+        }
+        // 切回 Bank 0：失败重试一次，仍失败置错误标志（后续 read() 会
+        // 读错寄存器，固件日志要体现 bank_err）
+        if self.select_bank(0).is_err() && self.select_bank(0).is_err() {
+            d.bank_restore_failed = true;
+        }
         d
     }
 }
@@ -640,7 +671,9 @@ pub struct MagDiag {
     pub ext_st1: u8,
     /// EXT_SENS_DATA[1..2] (AK HXL/HXH)
     pub ext_x: [u8; 2],
-    /// Bank3 I2C_MST_STATUS: bit0=NACK, bit3=master丢失等
+    /// Bank 0 I2C_MST_STATUS (#53 修正，原误读 Bank3 0x17=I2C_SLV4_DI)：
+    /// bit0=SLV0 NACK、bit3=master 丢失等；读后自动清零，含义按
+    /// 「上次读取以来」理解
     pub mst_status: u8,
     /// SLV0_ADDR (应 0x8C: 0x0C|读)
     pub slv0_addr: u8,
@@ -654,6 +687,9 @@ pub struct MagDiag {
     pub slv1_do: u8,
     /// I2C_MST_CTRL (应 0x87: CLK=7|P_NSR=1)
     pub master_ctrl: u8,
+    /// #53：mag_diag 结束时切回 Bank 0 失败（重试一次仍失败）——后续
+    /// read() 会读错寄存器，固件日志要体现 bank_err=1
+    pub bank_restore_failed: bool,
 }
 
 #[cfg(test)]
@@ -675,6 +711,9 @@ mod tests {
         read_log: RefCell<Vec<(u8, u8)>>,
         /// read_regs 失败注入（模拟 NACK/I2C 错误路径单测）
         fail_next_read: Cell<bool>,
+        /// write_reg 失败注入（#53：mag_diag 切回 Bank0 失败单测）——
+        /// 接下来 N 次「写 R0_BANK_SEL 切到 Bank 0」的写操作失败
+        fail_bank0_select: Cell<u8>,
         /// Bank3 最近写入的 SLV0_REG（决定 EXT_SENS_DATA 读到哪个寄存器的值）
         slv0_reg: Cell<u8>,
         /// 按 SLV0_REG 映射的外设寄存器值：模拟 ICM 经 I2C master 把
@@ -697,6 +736,7 @@ mod tests {
                 log: RefCell::new(Vec::new()),
                 read_log: RefCell::new(Vec::new()),
                 fail_next_read: Cell::new(false),
+                fail_bank0_select: Cell::new(0),
                 slv0_reg: Cell::new(0),
                 ext_by_slv_reg: RefCell::new(BTreeMap::new()),
                 // 默认模拟"AK09916 在 master 后面正常应答"——绝大多数
@@ -710,6 +750,14 @@ mod tests {
     impl I2cDev for MockI2c {
         type Error = MockFail;
         fn write_reg(&mut self, reg: u8, val: u8) -> Result<(), Self::Error> {
+            // #53 单测注入：切到 Bank 0 的写失败 N 次
+            if reg == R0_BANK_SEL
+                && (val >> 4) & 0x0F == 0
+                && self.fail_bank0_select.get() > 0
+            {
+                self.fail_bank0_select.set(self.fail_bank0_select.get() - 1);
+                return Err(MockFail);
+            }
             if reg == R0_BANK_SEL {
                 self.bank.set((val >> 4) & 0x0F);
             }
@@ -1119,5 +1167,120 @@ mod tests {
         let mut s = ImuSample::default();
         icm.read(&mut s).unwrap();
         assert_eq!(s.mag.x, 511.0);
+    }
+
+    /* ---------- #53：mag_diag bank/寄存器正确性 ---------- */
+
+    /// 各字段读自正确的 bank/寄存器：master 状态必须来自 **Bank 0** 的
+    /// R0_I2C_MST_STATUS（0x17）——旧实现切到 Bank 3 后读 0x17，读到的
+    /// 是 I2C_SLV4_DI，不是 NACK 状态。SLV 配置和 I2C_MST_CTRL 仍在
+    /// Bank 3。结束后停在 Bank 0。不修改 SLV 配置。
+    #[test]
+    fn mag_diag_reads_mst_status_from_bank0() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        // 预置：Bank0 0x17 = SLV0 NACK；Bank3 0x17（I2C_SLV4_DI）= 0xAA
+        // ——若从 Bank3 读，mst_status 会是 0xAA 而不是 NACK 位
+        icm.i2c.regs.borrow_mut().insert((0, R0_I2C_MST_STATUS), I2C_MST_STATUS_SLV0_NACK);
+        icm.i2c.regs.borrow_mut().insert((3, R3_MST_STATUS), 0xAA);
+        // EXT_SENS_DATA：SLV0 当前指向的 AK 寄存器值（init 后 SLV0_REG=AK_ST1）
+        set_ext(&icm, AK_ST1, 0x11);
+        // Bank3 配置寄存器（init 已写入，注入不同值验证读到的是 Bank3 视图）
+        icm.i2c.regs.borrow_mut().insert((3, R3_SLV0_ADDR), 0x8C);
+        icm.i2c.regs.borrow_mut().insert((3, R3_SLV0_CTRL), 0x89);
+        icm.i2c.regs.borrow_mut().insert((3, R3_SLV1_CTRL), 0x81);
+        icm.i2c.regs.borrow_mut().insert((3, R3_I2C_MST_CTRL), 0x87);
+
+        let read_log_before = icm.i2c.read_log.borrow().len();
+        let d = icm.mag_diag();
+        // master 状态 = Bank0 0x17（NACK 位），不是 Bank3 的 0xAA
+        assert_eq!(d.mst_status, I2C_MST_STATUS_SLV0_NACK,
+            "mst_status 必须读自 Bank0 0x17");
+        // SLV/master 配置 = Bank3 视图
+        assert_eq!(d.slv0_addr, 0x8C);
+        assert_eq!(d.slv0_ctrl, 0x89);
+        assert_eq!(d.slv1_ctrl, 0x81);
+        assert_eq!(d.master_ctrl, 0x87); // I2C_MST_CTRL 官方值 0x87（CLK=7|P_NSR=1），0952949 起生效
+        // EXT_SENS_DATA = SLV0 指向的 AK ST1 值
+        assert_eq!(d.ext_st1, 0x11);
+        // 结束后停在 Bank 0（read() 依赖）
+        assert_eq!(icm.i2c.bank.get(), 0, "mag_diag 结束必须停在 Bank 0");
+        // 读取顺序：先 Bank0 的 EXT_SENS_DATA/R0_I2C_MST_STATUS，再切
+        // Bank3 读配置，最后写 R0_BANK_SEL 切回 Bank0
+        let new_reads = &icm.i2c.read_log.borrow()[read_log_before..];
+        assert!(new_reads.contains(&(0, R0_I2C_MST_STATUS)),
+            "必须从 Bank0 读 0x17: {new_reads:?}");
+        assert!(!new_reads.contains(&(3, R0_I2C_MST_STATUS)));
+        assert!(new_reads.contains(&(3, R3_SLV0_CTRL)),
+            "SLV0_CTRL 应读自 Bank3: {new_reads:?}");
+        // 不修改 SLV 配置：mag_diag 期间没有 Bank3 的写操作（除 bank 切换）
+        let log = icm.i2c.log.borrow().clone();
+        // 允许 init 阶段已有的写入；mag_diag 期间不应新增（用计数不精确，
+        // 改为验证最后一次写入值仍是 init 的配置）
+        let last = |reg: u8| {
+            log.iter().rev()
+                .find(|(b, r, _)| *b == 3 && *r == reg)
+                .map(|(_, _, v)| *v)
+        };
+        assert_eq!(last(R3_SLV0_ADDR), Some(0x8C));
+        assert_eq!(last(R3_SLV0_CTRL), Some(0x89));
+        assert_eq!(last(R3_SLV1_CTRL), Some(0x81));
+        // bank_restore_failed = false
+        assert!(!d.bank_restore_failed);
+    }
+
+    /// 读取失败时填 0xFF（不部分填充旧值）
+    #[test]
+    fn mag_diag_read_failure_fills_ff() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        // 主机侧读全部失败
+        icm.i2c.fail_next_read.set(true);
+        // mag_diag 里第一次读是 Bank0 EXT_SENS_DATA——之后的读不再注入
+        // fail_next_read（replace(false) 一次失效），所以只挡第一拍。
+        // 要全失败：每次读前都置位做不到，改为只验证「读失败的字段=0xFF
+        // 且不 panic」。逐次注入：mock 一次失败后继续成功。
+        icm.i2c.fail_next_read.set(true);
+        let d = icm.mag_diag();
+        // 第一次读（EXT_SENS_DATA 3 字节）失败 → ext 字段 0xFF
+        assert_eq!(d.ext_st1, 0xFF);
+        assert_eq!(d.ext_x, [0xFF, 0xFF]);
+        assert_eq!(icm.i2c.bank.get(), 0);
+        assert!(!d.bank_restore_failed);
+    }
+
+    /// 切回 Bank 0 失败（重试一次仍失败）→ bank_restore_failed 置位
+    #[test]
+    fn mag_diag_bank_restore_failure_flag() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        // 注入 3 次「切 Bank 0」写失败：预检 select_bank(0)、结尾第一次
+        // 切回、重试——全部失败 → bank_restore_failed 置位。Bank3 切换
+        // 不受影响，Bank3 配置仍正常读回。
+        icm.i2c.fail_bank0_select.set(3);
+        let d = icm.mag_diag();
+        assert!(d.bank_restore_failed, "重试仍失败应置位");
+        // Bank0 侧字段因预检失败保持 0xFF
+        assert_eq!(d.ext_st1, 0xFF);
+        assert_eq!(d.mst_status, 0xFF);
+        // Bank3 侧字段不受影响（fail_bank0_select 只挡切 Bank0）
+        assert_eq!(d.slv0_ctrl, 0x89);
+        assert_eq!(d.master_ctrl, 0x87); // I2C_MST_CTRL 官方值 0x87（CLK=7|P_NSR=1），0952949 起生效
+    }
+
+    /// 切回 Bank 0 第一次失败、重试成功 → 不置位
+    #[test]
+    fn mag_diag_bank_restore_retry_succeeds() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        // 只挡预检和结尾第一次切回（2 次）：结尾重试成功 → 不置位。
+        icm.i2c.fail_bank0_select.set(2);
+        let d = icm.mag_diag();
+        assert!(!d.bank_restore_failed, "重试成功不应置位");
+        assert_eq!(icm.i2c.bank.get(), 0, "重试成功后应停在 Bank 0");
     }
 }

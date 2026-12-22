@@ -87,6 +87,11 @@ pub enum CliCmd {
     },
     /// #33：磁力计质量状态查询，命令字 "mag"（上板复核真机读数用）
     Mag,
+    /// #53：串口 $PDBG 调试帧开关（None=查询, Some=on/off, hz=帧率 1~50）
+    Dbg {
+        on: Option<bool>,
+        hz: Option<u8>,
+    },
     Unknown(heapless::String<24>),
 }
 
@@ -266,6 +271,39 @@ pub fn parse(line: &str) -> Option<CliCmd> {
             }
         }
         "imu" => Some(CliCmd::Imu),
+        "dbg" => {
+            // #53：dbg                     → 查询当前状态
+            //      dbg on / dbg off        → 开/关调试帧
+            //      dbg hz <N>              → 帧率 1~50（400Hz 拍整除分频）
+            if argv.len() < 2 {
+                return Some(CliCmd::Dbg { on: None, hz: None });
+            }
+            match argv[1] {
+                "on" => {
+                    if argv.len() >= 3 {
+                        return None;
+                    }
+                    Some(CliCmd::Dbg { on: Some(true), hz: None })
+                }
+                "off" => {
+                    if argv.len() >= 3 {
+                        return None;
+                    }
+                    Some(CliCmd::Dbg { on: Some(false), hz: None })
+                }
+                "hz" => {
+                    if argv.len() < 3 || argv.len() >= 4 {
+                        return None;
+                    }
+                    let h = argv[2].parse::<u8>().ok()?;
+                    if !(1..=50).contains(&h) {
+                        return None;
+                    }
+                    Some(CliCmd::Dbg { on: None, hz: Some(h) })
+                }
+                _ => None,
+            }
+        }
         "gps" => Some(CliCmd::Gps),
         "mag" => Some(CliCmd::Mag),
         "sysinfo" => Some(CliCmd::Sysinfo),
@@ -613,6 +651,40 @@ mod tests {
         assert_eq!(parse("mem"), Some(CliCmd::Mem));
         assert_eq!(parse("reboot"), Some(CliCmd::Reboot));
         assert!(parse("status").is_some());
+    }
+
+    /// #53：dbg 调试帧 CLI 解析（查询 / on / off / hz 1~50 / 非法参数）
+    #[test]
+    fn dbg_forms() {
+        assert_eq!(parse("dbg"), Some(CliCmd::Dbg { on: None, hz: None }));
+        assert_eq!(
+            parse("dbg on"),
+            Some(CliCmd::Dbg { on: Some(true), hz: None })
+        );
+        assert_eq!(
+            parse("dbg off"),
+            Some(CliCmd::Dbg { on: Some(false), hz: None })
+        );
+        assert_eq!(
+            parse("dbg hz 20"),
+            Some(CliCmd::Dbg { on: None, hz: Some(20) })
+        );
+        assert_eq!(
+            parse("dbg hz 1"),
+            Some(CliCmd::Dbg { on: None, hz: Some(1) })
+        );
+        assert_eq!(
+            parse("dbg hz 50"),
+            Some(CliCmd::Dbg { on: None, hz: Some(50) })
+        );
+        // 非法：越界 / 非数字 / 多余参数 / 未知子命令
+        assert!(parse("dbg hz 0").is_none());
+        assert!(parse("dbg hz 51").is_none());
+        assert!(parse("dbg hz abc").is_none());
+        assert!(parse("dbg hz").is_none());
+        assert!(parse("dbg on 20").is_none());
+        assert!(parse("dbg off x").is_none());
+        assert!(parse("dbg foo").is_none());
     }
 
     #[test]

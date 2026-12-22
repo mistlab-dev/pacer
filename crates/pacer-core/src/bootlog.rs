@@ -53,6 +53,9 @@ pub const PERIPH_TIM2: u8 = 8;
 /// 独立看门狗自身（2026-12-21 二审：IWDG 启动失败=唯一保护手段失效，
 /// 不能继续启动）
 pub const PERIPH_IWDG: u8 = 9;
+/// Flash（#53：复位记录所在扇区擦除/写入失败改走统一 boot_fail_wait，
+/// 不再 panic）
+pub const PERIPH_FLASH: u8 = 10;
 
 /// 外设 ID → 名字（首行回放/CLI 打印用）
 pub fn periph_name(id: u8) -> &'static str {
@@ -66,6 +69,7 @@ pub fn periph_name(id: u8) -> &'static str {
         PERIPH_TIM1_PWM => "TIM1_PWM",
         PERIPH_TIM2 => "TIM2",
         PERIPH_IWDG => "IWDG",
+        PERIPH_FLASH => "FLASH",
         _ => "UNKNOWN",
     }
 }
@@ -89,6 +93,10 @@ pub const FAIL_SAMPLE_TIMEOUT: u8 = 12;
 pub const FAIL_ADC_ENABLE_TIMEOUT: u8 = 13;
 pub const FAIL_ADC_CAL_TIMEOUT: u8 = 14;
 pub const FAIL_IWDG_TIMEOUT: u8 = 15;
+/// Flash 扇区擦除失败（#53：复位记录擦除失败，不再 panic）
+pub const FAIL_FLASH_ERASE: u8 = 16;
+/// Flash 页编程失败（#53：复位记录写入失败，不再 panic）
+pub const FAIL_FLASH_PROGRAM: u8 = 17;
 
 /// 原因码 → 完整文案（首行回放/CLI 打印用；串口即时打印也可用同文案）
 pub fn fail_reason_name(code: u8) -> &'static str {
@@ -108,6 +116,8 @@ pub fn fail_reason_name(code: u8) -> &'static str {
         FAIL_ADC_ENABLE_TIMEOUT => "enable timeout",
         FAIL_ADC_CAL_TIMEOUT => "calibration timeout",
         FAIL_IWDG_TIMEOUT => "watchdog start timeout",
+        FAIL_FLASH_ERASE => "flash erase failed",
+        FAIL_FLASH_PROGRAM => "flash program failed",
         _ => "unknown",
     }
 }
@@ -362,9 +372,37 @@ mod tests {
         for c in [FAIL_INIT, FAIL_I2C_BUSY_TIMEOUT, FAIL_I2C_NACK, FAIL_BAD_ID, FAIL_BAD_MAG_ID,
             FAIL_NOT_READY, FAIL_I2C, FAIL_GYRO_CAL, FAIL_ACCEL_CAL, FAIL_GYRO_ACCEL_CAL,
             FAIL_CONFIG_MISMATCH, FAIL_SAMPLE_TIMEOUT, FAIL_ADC_ENABLE_TIMEOUT,
-            FAIL_ADC_CAL_TIMEOUT, FAIL_IWDG_TIMEOUT] {
+            FAIL_ADC_CAL_TIMEOUT, FAIL_IWDG_TIMEOUT, FAIL_FLASH_ERASE, FAIL_FLASH_PROGRAM] {
             assert_ne!(fail_reason_name(c), "unknown", "code {} 未映射", c);
         }
+    }
+
+    /// #53：复位记录 Flash 失败走 boot_fail_wait（不再 panic）——
+    /// 新增 PERIPH_FLASH 与 FAIL_FLASH_ERASE/PROGRAM 映射可回放
+    #[test]
+    fn flash_fail_names() {
+        assert_eq!(periph_name(PERIPH_FLASH), "FLASH");
+        assert_eq!(fail_reason_name(FAIL_FLASH_ERASE), "flash erase failed");
+        assert_eq!(fail_reason_name(FAIL_FLASH_PROGRAM), "flash program failed");
+        // 组合出的串口首行（固件 boot_fail_wait 的格式）
+        let mut d = [0u8; 12];
+        d[0] = PERIPH_FLASH;
+        d[1] = FAIL_FLASH_ERASE;
+        let rec = bootlog_encode(KIND_PERIPH_FAIL, 7, RST_CODE_POR, 0, &d);
+        let r = bootlog_decode(&rec).unwrap();
+        assert_eq!(r.data[0], PERIPH_FLASH);
+        assert_eq!(r.data[1], FAIL_FLASH_ERASE);
+        // 组合出的串口首行（固件 boot_fail_wait 的格式；不用 std format!，
+        // 按字段逐一断言）
+        let mut line: heapless::String<64> = heapless::String::new();
+        use core::fmt::Write as _;
+        let _ = write!(
+            line,
+            "BOOT FAIL: {} {}",
+            periph_name(r.data[0]),
+            fail_reason_name(r.data[1])
+        );
+        assert_eq!(line.as_str(), "BOOT FAIL: FLASH flash erase failed");
     }
 
     /// 阶段号映射文案（产品审查 2026-12-21：S1a~S1d 回放不能只打数字）

@@ -37,9 +37,10 @@ use pacer_core::bootlog::{
     hardfault_data, periph_name, stage_name, KIND_HARDFAULT, KIND_PANIC, KIND_PERIPH_FAIL,
     KIND_STAGE_ENTER, BOOTLOG_BASE_OFF, BOOTLOG_SECTOR, BOOTLOG_SIZE, FAIL_ACCEL_CAL,
     FAIL_ADC_CAL_TIMEOUT, FAIL_ADC_ENABLE_TIMEOUT, FAIL_BAD_ID, FAIL_BAD_MAG_ID,
-    FAIL_CONFIG_MISMATCH, FAIL_GYRO_ACCEL_CAL, FAIL_GYRO_CAL, FAIL_I2C, FAIL_I2C_BUSY_TIMEOUT,
+    FAIL_CONFIG_MISMATCH, FAIL_FLASH_ERASE, FAIL_FLASH_PROGRAM, FAIL_GYRO_ACCEL_CAL,
+    FAIL_GYRO_CAL, FAIL_I2C, FAIL_I2C_BUSY_TIMEOUT,
     FAIL_I2C_NACK, FAIL_IWDG_TIMEOUT, FAIL_SAMPLE_TIMEOUT,
-    FAIL_INIT, PERIPH_BAT_ADC, PERIPH_IWDG, PERIPH_IMU, PERIPH_IMU_CAL, PERIPH_MAG,
+    FAIL_INIT, PERIPH_BAT_ADC, PERIPH_FLASH, PERIPH_IWDG, PERIPH_IMU, PERIPH_IMU_CAL, PERIPH_MAG,
     PERIPH_TIM1_PWM, PERIPH_TIM2, PERIPH_USART1, PERIPH_USART3, STAGE_S1E_IWDG,
 };
 use pacer_core::rst_store::{
@@ -606,14 +607,17 @@ fn boot_fail_wait(periph: u8, stage: u8, reason_code: u8, detail: &str) -> ! {
 // #39：复位记录编码/解码/更新规则已下沉 pacer-core::rst_store（host 单测），
 // 固件侧只保留 Flash 扇区位置与擦写。
 
-/* ---- IWDG: 独立看门狗 2 s ----
- * LSI 32 kHz, PR = /32 → 1 kHz, RLR = 2000 → 2 s。
+/* ---- IWDG: 独立看门狗 500 ms ----
+ * LSI 32 kHz, PR = /4 → 8 kHz, RLR = 4000 → 0.5 s。
  * stm32h7xx-hal 0.16 没有 IWDG 封装, 直接写 pac 寄存器:
  *   KR 0x5555 解锁 PR/RLR, KR 0xCCCC 启动, KR 0xAAAA 喂狗。
  * 喂狗点: 主循环每一拍 + BusyDelay 忙等 (初始化/标定这类阻塞流程的延时都从那儿走)。
+ * （#53：0bb5084 误把 RLR 改成 2000 且注释写成 /32 → 1 kHz → 2 s，
+ * 但 iwdg_start/iwdg_restore 实际写 divide_by4 = 8 kHz，真实超时只有
+ * ~250ms；这里恢复 4000，与 README 和 PR #52 的 500ms 结论一致。）
  */
-/// 1 kHz 下 2000 个计数 = 2 s (RLR 12 位, 上限 4095)
-const IWDG_RELOAD: u32 = 2000;
+/// 8 kHz 下 4000 个计数 = 500 ms (RLR 12 位, 上限 4095)
+const IWDG_RELOAD: u32 = 4000;
 
 #[inline(always)]
 fn iwdg() -> &'static pac::iwdg::RegisterBlock {
@@ -1524,6 +1528,14 @@ mod app {
         mav_raw: MAVLinkV2MessageRaw,
         /// MAVLink 发送头（system/component/sequence，sequence 递增）
         mav_hdr: MavHeader,
+        /// #53：$PDBG 调试帧开关（默认开；CLI dbg on/off）
+        dbg_enabled: bool,
+        /// #53：$PDBG 帧率 1~50Hz（默认 20Hz；CLI dbg hz <N>）
+        dbg_hz: u8,
+        /// #53：$PDBG 帧序号（逐帧 +1）
+        dbg_seq: u32,
+        /// #53：队列空间不足被整行丢弃的调试帧计数
+        dbg_drop_count: u32,
         /// 心跳节拍计数（1Hz）
         hb_last_tick: u32,
         delay: BusyDelay,
@@ -1858,13 +1870,16 @@ mod app {
         boot_fail_wait(PERIPH_IMU, 6, FAIL_I2C_BUSY_TIMEOUT, "");
     }
     // #调试：init 前先读 WHO_AM_I，把 NACK/总线挂死与 ID 不匹配区分开。
+    // #53：读到值要打印出来（0xEA=ICM-20948），否则区分不了 ID 不匹配。
     let mut whoami: u8 = 0xFF;
     let whoami_rd_ok = imu.read_reg(0x00).map(|v| { whoami = v; v }).is_ok();
-    cli_tx.write_blocking(if whoami_rd_ok {
-        "S6 whoami pre: read ok\r\n"
+    if whoami_rd_ok {
+        let mut wb: String<48> = String::new();
+        let _ = write!(wb, "S6 whoami pre: id=0x{:02X}\r\n", whoami);
+        cli_tx.write_blocking(wb.as_str());
     } else {
-        "S6 whoami pre: read ERR (NACK/bus hang)\r\n"
-    });
+        cli_tx.write_blocking("S6 whoami pre: read ERR (NACK/bus hang)\r\n");
+    }
     // 自检：IMU 初始化失败不再继续启动（产品审查 2026-12-21）——
     // 打出 IMU + 失败原因，写 Flash 记录，停机等待并喂狗。
     if let Err(e) = imu.init(&mut delay, 400, 8, 1000) {
@@ -1900,12 +1915,16 @@ mod app {
     // 用于核对 master 从机通道配置是否写入成功；slv1_do 应为 0x02
     // （CNTL2 连续测量模式 2），为 0x00 说明 AK 从未被点亮（读数全零）。
     let dg = imu.mag_diag();
-    let mut mb: String<136> = String::new();
+    // 合并 #53（bank_err）与 0952949（slv1_do）：两个字段都在日志里体现
+    let mut mb: String<160> = String::new();
     let _ = write!(
         mb,
-        "S6 magdiag ST1=0x{:02X} extX=[{:02X},{:02X}] mst=0x{:02X} slv0=[0x{:02X},0x{:02X},0x{:02X}] slv1ctrl=0x{:02X} slv1do=0x{:02X} mstctrl=0x{:02X}\r\n",
+        "S6 magdiag ST1=0x{:02X} extX=[{:02X},{:02X}] mst=0x{:02X} slv0=[0x{:02X},0x{:02X},0x{:02X}] slv1ctrl=0x{:02X} slv1do=0x{:02X} mstctrl=0x{:02X}{}\r\n",
         dg.ext_st1, dg.ext_x[0], dg.ext_x[1], dg.mst_status,
-        dg.slv0_addr, dg.slv0_reg, dg.slv0_ctrl, dg.slv1_ctrl, dg.slv1_do, dg.master_ctrl
+        dg.slv0_addr, dg.slv0_reg, dg.slv0_ctrl, dg.slv1_ctrl, dg.slv1_do, dg.master_ctrl,
+        // #53：mag_diag 结束时切回 Bank 0 失败（重试一次仍失败）——
+        // 后续 read() 会读错 bank 寄存器，必须体现在日志里
+        if dg.bank_restore_failed { " bank_err=1" } else { "" }
     );
     cli_tx.write_blocking(mb.as_str());
     // 到这里 IMU 已初始化成功（失败路径已在上面停机等待），imu_ok 恒 true；
@@ -1968,13 +1987,16 @@ mod app {
         iwdg_slow();
         {
             let mut un = bias_bank.unlocked();
+            // #53：擦除/写入失败不再 panic——panic 打印 PACER PANIC 不符
+            // 合外设自检失败统一格式，且 panic 路径写的是 panic 记录而非
+            // 自检失败记录。改走 boot_fail_wait：统一 "BOOT FAIL:" 文案 +
+            // 写 Flash 启动记录 + 停机等待持续喂狗（电机停转）。detail 里
+            // 写明是复位记录所在扇区，便于区分其它 Flash 失败。
             if let Err(_) = un.erase_sector(RST_SECTOR_DUAL) {
-                cli_tx.write_blocking("#39 rst record FAIL: erase\r\n");
-                panic!("rst record erase failed");
+                boot_fail_wait(PERIPH_FLASH, 7, FAIL_FLASH_ERASE, "rst sector erase");
             }
             if let Err(_) = un.program(RST_OFFSET_DUAL, rst_rec.iter()) {
-                cli_tx.write_blocking("#39 rst record FAIL: program\r\n");
-                panic!("rst record program failed");
+                boot_fail_wait(PERIPH_FLASH, 7, FAIL_FLASH_PROGRAM, "rst sector program");
             }
         }
         iwdg_restore();
@@ -2209,6 +2231,11 @@ mod app {
     let log_buf: heapless::Vec<LogEntry, 256> = heapless::Vec::new();
     let mav_raw = MAVLinkV2MessageRaw::new();
     let hb_last_tick: u32 = 0;
+    // #53：$PDBG 调试帧——默认开启 20Hz（400Hz 拍每 20 拍一帧）
+    let dbg_enabled = true;
+    let dbg_hz: u8 = 20;
+    let dbg_seq: u32 = 0;
+    let dbg_drop_count: u32 = 0;
     let mav_hdr = MavHeader {
         system_id: PACER_SYSTEM_ID as u32,
         component_id: PACER_COMPONENT_ID,
@@ -2230,7 +2257,7 @@ mod app {
     );
     tim2.listen(stm32h7xx_hal::timer::Event::TimeOut);
     // 自检：核对 TIM2 配置实际生效（产品审查 2026-12-21：原来只打
-    // 完成没核对）。tick_timer 已设置 PSC/ARR 并 resume；读回 ARR/PSC
+    // 完成没核对）。timer(400Hz) 已设置 PSC/ARR 并 resume；读回 ARR/PSC
     // 非零、CR1.CEN=1 即视为配好。任一不符即停机等待喂狗。
     {
         let t2 = unsafe { &*pac::TIM2::ptr() };
@@ -2295,6 +2322,10 @@ mod app {
             mav_raw,
             mav_hdr,
             hb_last_tick,
+            dbg_enabled,
+            dbg_hz,
+            dbg_seq,
+            dbg_drop_count,
             delay,
             bias_off,
             bias_sec,
@@ -2306,7 +2337,8 @@ mod app {
     #[task(local = [led, cli_tx, cli_rx, remote_rx, imu, imu_ok, ctrl,
         ch_fl, ch_fr, ch_rl, ch_rr, fsm, cmd_parser, cli_line,
         tick, status_count, imu_err_count, telem_enabled, telem_hz,
-        telem_last_tick, mav_raw, mav_hdr, hb_last_tick, delay, bias_off, bias_sec,
+        telem_last_tick, mav_raw, mav_hdr, hb_last_tick, dbg_enabled, dbg_hz, dbg_seq, dbg_drop_count,
+        delay, bias_off, bias_sec,
         imu_last_fp, imu_stale_count, imu_auto_log, rc_pending, rc_pending_overflow, log_buf,
         log_export_idx, gps, tof, pos, pos_hold_on], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
@@ -2347,6 +2379,10 @@ mod app {
             mav_raw,
             mav_hdr,
             hb_last_tick,
+            dbg_enabled: dbg_enabled_ref,
+            dbg_hz: dbg_hz_ref,
+            dbg_seq: dbg_seq_ref,
+            dbg_drop_count: dbg_drop_count_ref,
             delay,
             bias_off: bias_off_ref,
             bias_sec: bias_sec_ref,
@@ -2367,6 +2403,11 @@ mod app {
         let mut imu_last_fp: [u32; 6] = *imu_last_fp_ref;
         let mut imu_stale_count: u32 = *imu_stale_count_ref;
         let mut imu_auto_log: u32 = *imu_auto_log_ref;
+        // #53：$PDBG 调试帧状态（拍尾写回）
+        let mut dbg_enabled: bool = *dbg_enabled_ref;
+        let mut dbg_hz: u8 = *dbg_hz_ref;
+        let mut dbg_seq: u32 = *dbg_seq_ref;
+        let mut dbg_drop_count: u32 = *dbg_drop_count_ref;
         // #26：无线命令队列（队列资源本身是引用，直接用；溢出计数拍尾写回）
         let mut rc_pending_overflow: u32 = *rc_pending_overflow_ref;
 
@@ -2409,7 +2450,7 @@ mod app {
                     let line: &str = line.as_str();
                     match cli::parse(line) {
                         Some(CliCmd::Help) => cli_tx.push_str(
-                            "\r\nCommands: help status sysinfo imu gps pos mag dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
+                            "\r\nCommands: help status sysinfo imu gps pos mag dbg dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
                         ),
                         Some(CliCmd::Status) => {
                             let a = ctrl.filter.attitude();
@@ -2827,6 +2868,25 @@ mod app {
                             );
                             cli_tx.push_str(s.as_str());
                         }
+                        Some(CliCmd::Dbg { on, hz }) => {
+                            // #53：$PDBG 调试帧开关。hz 只改帧率不动开关；
+                            // on 只动开关不改帧率。telem（MAVLink 心跳/遥测）
+                            // 与 dbg 互斥由发送侧处理（dbg 开时心跳不发）。
+                            if let Some(h) = hz {
+                                dbg_hz = h;
+                            }
+                            if let Some(o) = on {
+                                dbg_enabled = o;
+                            }
+                            let mut s = String::<64>::new();
+                            let _ = write!(
+                                s,
+                                "\r\n[DBG] {} @ {}Hz\r\n> ",
+                                if dbg_enabled { "ON" } else { "OFF" },
+                                dbg_hz
+                            );
+                            cli_tx.push_str(s.as_str());
+                        }
                         Some(CliCmd::Dump) => {
                             let a = ctrl.filter.attitude();
                             let stats = fsm.stats();
@@ -3177,17 +3237,21 @@ mod app {
                 sample = Some(s);
                 // #调试：融合姿态角自动上报（节流）。原始 accel/gyro/mag 不上串口，
                 // 避免 400Hz 原始帧把 115200 刷爆；角度取滤波输出而非原始样本。
-                imu_auto_log += 1;
-                if imu_auto_log >= IMU_AUTO_LOG_EVERY {
-                    imu_auto_log = 0;
-                    let att = ctrl.filter.attitude();
-                    let mut il: String<96> = String::new();
-                    let _ = write!(
-                        il,
-                        "ATT R={:.1} P={:.1} Y={:.1}\r\n",
-                        att.roll, att.pitch, att.yaw
-                    );
-                    cli_tx.push_str(il.as_str());
+                // #53：$PDBG 调试帧开启时不再输出 ATT 行（R/P/Y 已含在
+                // 调试帧里，避免同屏两份重复刷屏）；dbg off 时恢复。
+                if !dbg_enabled {
+                    imu_auto_log += 1;
+                    if imu_auto_log >= IMU_AUTO_LOG_EVERY {
+                        imu_auto_log = 0;
+                        let att = ctrl.filter.attitude();
+                        let mut il: String<96> = String::new();
+                        let _ = write!(
+                            il,
+                            "ATT R={:.1} P={:.1} Y={:.1}\r\n",
+                            att.roll, att.pitch, att.yaw
+                        );
+                        cli_tx.push_str(il.as_str());
+                    }
                 }
             }
             Err(_) => {
@@ -3208,11 +3272,14 @@ mod app {
     }
 
     /* --- 遥测流发送 (USART1, MAVLink v2 common dialect) ---
-     * 心跳恒 1Hz；ATTITUDE + SYS_STATUS 随 telem_hz（telem on 时） */
+     * 心跳恒 1Hz；ATTITUDE + SYS_STATUS 随 telem_hz（telem on 时）。
+     * #53：$PDBG 调试帧开启时默认不发二进制 MAVLink（文本终端中途
+     * 接入会看到 0xFD 开头的乱码/错行）；`telem on` 仍可显式打开——
+     * 用户显式要遥测就尊重，dbg off 后恢复默认心跳。 */
     // --- HEARTBEAT @1Hz ---
     let hb_last_tick_local = *hb_last_tick;
     let hb_elapsed = tick.wrapping_sub(hb_last_tick_local);
-    if hb_elapsed >= config::CFG_CONTROL_HZ as u32 {
+    if !dbg_enabled && hb_elapsed >= config::CFG_CONTROL_HZ as u32 {
         *hb_last_tick = tick;
             let armed = ctrl.flight.state == FlightState::Armed
                 || ctrl.flight.state == FlightState::Flying
@@ -3249,6 +3316,7 @@ mod app {
         }
 
         // --- ATTITUDE + SYS_STATUS @telem_hz ---
+        // #53：`telem on` 是显式动作，dbg 开启也不挡它（只挡默认心跳）
         if telem_enabled {
             let interval_ticks = (config::CFG_CONTROL_HZ as u32) / (telem_hz as u32).max(1);
             let elapsed = tick.wrapping_sub(telem_last_tick);
@@ -3434,6 +3502,73 @@ mod app {
         );
         esc_set!(ch_fl, ch_fr, ch_rl, ch_rr, &out);
 
+        /* --- #53：串口统一调试帧 $PDBG（默认开，20Hz）---
+         * 在 ctrl.step() 之后输出：能拿到同一拍的融合姿态和电机输出。
+         * - 行首先发 "\r\n"（帧内已含），避免接在 CLI 提示符后。
+         * - 飞行中：out=实际 PWM 输出、mix=实际混控结果、us=实际脉宽。
+         * - 未解锁（Disarmed/Armed）：实际输出恒 0、脉宽恒 1000μs
+         *   （与 esc 保持怠速一致），mix=安全预览混控（preview_mix，
+         *   只打印、没有任何写 PWM 的路径——esc_set! 在本块之前已经
+         *   用 out 写完，这里不再碰 PWM）。
+         * - 整行先在本地缓冲组好，入队前查队列剩余空间，不足整行
+         *   丢弃并计数（半行比丢帧更伤——上位机会把断行当噪声）。
+         * - 调试帧开启时不再发二进制 MAVLink 心跳（见发送侧）。 */
+        if dbg_enabled {
+            // 帧间隔拍数 = 400 / dbg_hz（hz≥1，CLI 已限制 1~50）
+            let dbg_interval = ((config::CFG_CONTROL_HZ as u32) / (dbg_hz as u32).max(1)).max(1);
+            if tick % dbg_interval == 0 {
+                let att = ctrl.filter.attitude();
+                let st = out.state as u8;
+                // 未解锁（Disarmed/Armed）= 预览混控；其它状态（含
+                // Flying/LostLinkWait/Rth/Landing/Emergency）mix 用
+                // 实际混控结果 out.motors。预览只在真正没输出时给。
+                let disarmed_like = out.state == FlightState::Disarmed
+                    || out.state == FlightState::Armed;
+                let mix: [f32; 4] = if disarmed_like {
+                    pacer_core::dbg_frame::preview_mix(
+                        ctrl.mixer.hover_throttle(),
+                        att.roll.to_radians(),
+                        att.pitch.to_radians(),
+                        0.0,
+                    )
+                } else {
+                    [
+                        out.motors[0],
+                        out.motors[1],
+                        out.motors[2],
+                        out.motors[3],
+                    ]
+                };
+                let frame = pacer_core::dbg_frame::PdbgFrame {
+                    seq: dbg_seq,
+                    t_ms: tick * LOOP_US / 1000,
+                    state: st,
+                    roll: att.roll,
+                    pitch: att.pitch,
+                    yaw: att.yaw,
+                    out: if disarmed_like {
+                        [0.0; 4] // 未解锁：实际输出恒 0（硬性安全要求）
+                    } else {
+                        [
+                            out.motors[0],
+                            out.motors[1],
+                            out.motors[2],
+                            out.motors[3],
+                        ]
+                    },
+                    mix,
+                };
+                dbg_seq = dbg_seq.wrapping_add(1);
+                let line = frame.format_line();
+                // 队列空间不足：整行丢弃并计数（不能写半行截断）
+                if cli_tx.free() >= line.len() {
+                    cli_tx.push_str(line.as_str());
+                } else {
+                    dbg_drop_count = dbg_drop_count.wrapping_add(1);
+                }
+            }
+        }
+
         /* --- #40：最小飞行记录（10Hz 采样，RAM 环形）---
          * 只做内存写入（μs 级），不做任何阻塞发送；导出走 CLI `log`
          * （经 #29 发送队列异步出）。放在闭环块内——TickOutput `out`
@@ -3486,13 +3621,20 @@ mod app {
         // #40：分批导出进度写回（下一拍 log 断点续传用）
         *log_export_idx_ref = log_export_idx;
 
+        // #53：$PDBG 调试帧状态写回
+        *dbg_enabled_ref = dbg_enabled;
+        *dbg_hz_ref = dbg_hz;
+        *dbg_seq_ref = dbg_seq;
+        *dbg_drop_count_ref = dbg_drop_count;
+
         /* ---- #32：清除 TIM2 更新标志（UIF）----
          * 核对结论（源码证据，未上板实测）：
          * 1) rtic-macros 2.4.0 的 cortex 后端不代清外设标志——
          *    bindings/cortex.rs 的 interrupt_entry/interrupt_exit 均
          *    返回空 vec，生成的 TIM2 handler 只做优先级管理；
-         * 2) stm32h7xx-hal 0.16 的 tick_timer() 只在配置阶段调用过
-         *    一次 clear_irq()，之后不再清。
+         * 2) stm32h7xx-hal 0.16 的 timer()（原 tick_timer，0bb5084 起换
+         *    用 timer(400Hz)，行为等价）只在配置阶段调用过一次
+         *    clear_irq()，之后不再清。
          * 若不清 UIF：UIF&UIE 保持有效 → 中断返回后立即重入，400Hz
          * 节拍被打乱。因此每拍末尾必须写 SR.UIF=0（写 SR 的清 bit 需
          * 读回两拍延迟，参照 hal clear_irq 的实现）。 */
