@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -387,6 +388,88 @@ class TestNoExternalResources(unittest.TestCase):
         # 没有引用 three.js 等库（纯手写投影）
         self.assertNotIn("three.js", text.lower().replace(" ", ""))
         self.assertNotIn("cdn", text.lower())
+
+
+class TestRot3DBaseline(unittest.TestCase):
+    """c-wind 初审 #57（2026-12-22）整改回归：
+
+    1. 电机圆盘/标签必须随姿态旋转（draw3D 里 project(R([...]))）。
+    2. rotXYZ 语义：roll→pitch→yaw 作用于机体向量，且
+       pitch>0 = 机头向下、roll>0 = 右滚、yaw>0 = 机头向左。
+       用 node 真实执行 HTML 里的 rotXYZ 源码核对 4 组基准点：
+       - pitch=+30°: [0,0,-1] 的 y<0
+       - roll=+30°:  [1,0,0] 的 y<0
+       - yaw=+30°:   [0,0,-1] 的 x<0
+       - yaw=+90°, pitch=+30°: [0,0,-1] 的 y<0（俯仰不被偏航吞掉）
+    3. 状态栏数据源优先取后端 source_name，不写死「串口」。
+    """
+
+    @classmethod
+    def rot_xyz_src(cls):
+        with open(pav.PAGE_PATH, "r", encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r"function rotXYZ\(v, roll, pitch, yaw\)\{.*?\n\}",
+                      text, re.S)
+        if not m:
+            raise AssertionError("HTML 里找不到 rotXYZ 函数定义")
+        return m.group(0)
+
+    def _node_eval(self, js_lines):
+        src = self.rot_xyz_src() + """
+var deg2rad_ = function(d){ return d*Math.PI/180; };
+function deg2rad(d){ return d*Math.PI/180; }
+var out = [];
+""" + "\n".join(js_lines) + """
+console.log(JSON.stringify(out));
+"""
+        p = subprocess.run(["node", "-e", src], capture_output=True,
+                           text=True, timeout=15)
+        self.assertEqual(p.returncode, 0,
+                         f"node 执行 rotXYZ 失败: {p.stderr}")
+        return json.loads(p.stdout.strip())
+
+    def test_motor_disk_rotates_with_attitude(self):
+        """电机圆盘项目点必须先过 R(...) 再投影（初审阻塞项 1）。"""
+        with open(pav.PAGE_PATH, "r", encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn(
+            "var pr = project(R([MOTOR_POS_X[m][0], 0.05, MOTOR_POS_X[m][2]]));",
+            text,
+            "电机圆盘未随姿态旋转（缺 R(...)）")
+
+    def test_rotxyz_baseline_points(self):
+        d30 = "deg2rad(30)"
+        out = self._node_eval([
+            "out.push(rotXYZ([0,0,-1], 0, %s, 0));   // pitch +30 机头向下" % d30,
+            "out.push(rotXYZ([1,0,0], %s, 0, 0));    // roll +30 右滚" % d30,
+            "out.push(rotXYZ([0,0,-1], 0, 0, %s));   // yaw +30 机头向左" % d30,
+            "out.push(rotXYZ([0,0,-1], 0, %s, deg2rad(90))); // yaw90+pitch30" % d30,
+        ])
+        p30, r30, y30, y90p30 = out
+        self.assertLess(p30[1], 0, "pitch=+30° 时机头 [0,0,-1] 应向下（y<0）")
+        self.assertLess(r30[1], 0, "roll=+30° 时右翼 [1,0,0] 应向下（y<0）")
+        self.assertLess(y30[0], 0, "yaw=+30° 时机头 [0,0,-1] 应向左（x<0）")
+        self.assertLess(y90p30[1], 0,
+                        "yaw=90°+pitch=30° 时机头应向下（y<0，俯仰不被偏航吞掉）")
+        # 数值核对：pitch30 → y=-0.5；roll30 → y=-0.5；yaw30 → x=-0.5
+        self.assertAlmostEqual(p30[1], -0.5, places=6)
+        self.assertAlmostEqual(r30[1], -0.5, places=6)
+        self.assertAlmostEqual(y30[0], -0.5, places=6)
+        self.assertAlmostEqual(y90p30[0], -0.8660254, places=6)
+        self.assertAlmostEqual(y90p30[1], -0.5, places=6)
+
+    def test_source_name_prefers_backend(self):
+        """applyEvent 优先取 ev.stats.source_name（初审阻塞项 3）。"""
+        with open(pav.PAGE_PATH, "r", encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn(
+            "st.sourceName = (ev.stats && ev.stats.source_name) || sourceName;",
+            text,
+            "applyEvent 应优先取后端 source_name（演示/回放/串口）")
+        # SSE 回调传入的只是兜底：stats 里缺 source_name 时才用
+        m = re.search(r"function connectSSE\(\)\{.*?\n\}", text, re.S)
+        self.assertIsNotNone(m, "找不到 connectSSE")
+        self.assertIn("applyEvent(ev,", m.group(0))
 
 
 if __name__ == "__main__":
