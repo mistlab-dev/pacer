@@ -309,9 +309,186 @@ class TestSerialPortOpen(unittest.TestCase):
         call = src.split("serial.Serial(", 1)[1].split(")", 1)[0]
         self.assertNotIn("dtr=", call)
         self.assertNotIn("rts=", call)
-        # 但仍必须显式把两个信号设低，只是改成打开后设属性
+        # 但仍必须显式把两个信号设低
         self.assertIn("dtr", src)
         self.assertIn("rts", src)
+
+
+class _StubSerial:
+    """记录"open() 发生那一刻" dtr/rts 状态的 Serial 替身。
+
+    c-wind 审核指出：pyserial 3.5 的 Serial(port=...) 会立刻打开端口，
+    打开过程中 dtr/rts 按默认值 _dtr_state=True/_rts_state=True 拉高，
+    打开完成后再 setattr False 就来不及了——板子在打开瞬间已经被复位。
+    本替身在 open() 被调用的瞬间快照 dtr/rts 值，测试据此断言
+    "打开时就已经是 False"，而不是只看打开之后的最终值。
+    """
+
+    DEFAULT_DTR_AT_OPEN = object()  # 占位：打开时 dtr 从未被设过低
+    DEFAULT_RTS_AT_OPEN = object()
+
+    def __init__(self, snapshot):
+        self._snapshot = snapshot
+        self.is_open = False
+        self.port = None
+        self.baudrate = None
+        self.bytesize = None
+        self.parity = None
+        self.stopbits = None
+        self.timeout = None
+        self._dtr = None
+        self._rts = None
+
+    @property
+    def dtr(self):
+        return self._dtr
+
+    @dtr.setter
+    def dtr(self, value):
+        self._dtr = value
+
+    @property
+    def rts(self):
+        return self._rts
+
+    @rts.setter
+    def rts(self, value):
+        self._rts = value
+
+    def open(self):
+        # 快照打开那一刻的信号状态（未设过 = None，保持 None）
+        self._snapshot.append((self._dtr, self._rts))
+        self.is_open = True
+
+    def read(self, _n):
+        # 前几次返回空（模拟超时无数据），随后抛 OSError 终止上层循环，
+        # 让 stream_serial 的 finally close() 走到、测试可以结束。
+        self._reads = getattr(self, "_reads", 0) + 1
+        if self._reads >= 3:
+            raise OSError("stub: read end")
+        return b""
+
+    def close(self):
+        self.is_open = False
+
+
+class TestDtrRtsStateAtOpen(unittest.TestCase):
+    """锁死顺序：open() 发生时 dtr/rts 必须已经是 False。
+
+    背景（c-wind 审核意见 2026-12-22）：上一版在 Serial(port=...) 立即
+    打开之后再设 dtr/rts=False，打开过程仍按 pyserial 默认值把两个信号
+    拉高，USB 转串口接到复位脚的板子依然会被复位。本用例用替身模块
+    替换 sys.modules["serial"]，在 open() 瞬间快照 dtr/rts，断言两者
+    都已经是 False。
+    """
+
+    def test_dtr_and_rts_are_false_at_open_time(self):
+        import types
+
+        stub_mod = types.ModuleType("serial")
+        stub_mod.PARITY_NONE = "N"
+        snapshot = []
+
+        class StubWithRecord(_StubSerial):
+            def __init__(self, *args, **kwargs):
+                # 构造时不允许传 port（如果传了会立即打开，顺序就错了）
+                assert not args and not kwargs, (
+                    "stream_serial 不得在构造时传 port/参数导致立即打开"
+                )
+                super().__init__(snapshot)
+
+        stub_mod.Serial = StubWithRecord
+        saved = sys.modules.get("serial")
+        sys.modules["serial"] = stub_mod
+        try:
+            gen = pm.stream_serial("/dev/null-does-not-exist", 115200)
+            next(gen)  # 触发 open() + 首次 read
+            gen.close()
+        except OSError:
+            pass  # stub read 主动终止上层循环
+        finally:
+            if saved is None:
+                sys.modules.pop("serial", None)
+            else:
+                sys.modules["serial"] = saved
+
+        self.assertEqual(len(snapshot), 1, f"open() 应恰好发生一次: {snapshot}")
+        dtr_at_open, rts_at_open = snapshot[0]
+        self.assertIs(dtr_at_open, False,
+                      "open() 那一刻 dtr 不是 False（pyserial 默认会拉高）")
+        self.assertIs(rts_at_open, False,
+                      "open() 那一刻 rts 不是 False（pyserial 默认会拉高）")
+
+    def test_revert_to_open_first_fails(self):
+        """反向验证：判据必须能区分"先打开后设低"与"先设低后打开"。
+
+        用同一个替身（属性可正常 setattr、open() 瞬间快照）分别按两种
+        顺序驱动，验证快照判据的区分能力：
+
+        - 旧写法（上一版实现，c-wind 审核打回的那版）：
+          Serial(port=...) 构造时立即打开，pyserial 默认
+          _dtr_state/_rts_state=True 已在打开瞬间生效，之后 setattr
+          False 只改变后续状态 —— 快照应为 (True, True)。
+        - 新写法（当前实现）：先 setattr False 再 open() —— 快照为
+          (False, False)。
+
+        test_dtr_and_rts_are_false_at_open_time 断言的是 (False, False)，
+        若实现退回旧顺序，替身同样的快照机制就会得到 (True, True)，
+        该测试必然失败 —— 判据确实锁得住顺序。
+        """
+        snapshot_old, snapshot_new = [], []
+
+        # 与 pyserial 一致的替身：默认状态 True，属性可设，open 快照
+        def make_stub(snapshot):
+            class _S:
+                def __init__(self, *args, **kwargs):
+                    # kwargs 里传了 port 就模拟 pyserial 的立即打开
+                    self._dtr = True   # pyserial 默认 _dtr_state=True
+                    self._rts = True   # pyserial 默认 _rts_state=True
+                    self._snapshot = snapshot
+                    if args or kwargs:
+                        self._snapshot.append((self._dtr, self._rts))
+                        self.is_open = True
+
+                @property
+                def dtr(self):
+                    return self._dtr
+
+                @dtr.setter
+                def dtr(self, v):
+                    self._dtr = v
+
+                @property
+                def rts(self):
+                    return self._rts
+
+                @rts.setter
+                def rts(self, v):
+                    self._rts = v
+
+                def open(self):
+                    self._snapshot.append((self._dtr, self._rts))
+                    self.is_open = True
+
+            return _S
+
+        # 旧写法：构造即打开（默认 True 生效），之后才 setattr False
+        S_old = make_stub(snapshot_old)
+        ser = S_old(port="/dev/x", baudrate=115200)
+        ser.dtr = False
+        ser.rts = False
+        # 新写法：构造不打开，先设低，再 open()
+        S_new = make_stub(snapshot_new)
+        ser2 = S_new()
+        ser2.dtr = False
+        ser2.rts = False
+        ser2.open()
+
+        self.assertEqual(snapshot_old, [(True, True)],
+                         "旧写法（构造即打开）打开瞬间应为默认 True")
+        self.assertEqual(snapshot_new, [(False, False)])
+        # 判据区分度：同样断言拿到两种顺序会得到不同结果
+        self.assertNotEqual(snapshot_old, snapshot_new)
 
 
 if __name__ == "__main__":

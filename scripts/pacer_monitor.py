@@ -20,7 +20,8 @@ r"""pacer_monitor.py — PACER 串口调试帧 $PDBG 上位机监视器（issue 
     python3 scripts/pacer_monitor.py --demo --csv out.csv
     python3 scripts/pacer_monitor.py --demo --plain
 
-安全说明：本工具只读串口。打开串口后把 dtr/rts 属性设低，
+安全说明：本工具只读串口。构造未打开的 Serial 并在 open() 之前把
+dtr/rts 属性设为 False（打开过程应用的就是已设低的状态），
 避免某些 USB 转串口把 DTR/RTS 接到板子复位脚导致一打开就复位。
 """
 from __future__ import annotations
@@ -287,20 +288,27 @@ def stream_serial(port: str, baud: int) -> Iterator[bytes]:
         import serial  # type: ignore
     except ImportError:
         raise SystemExit("需要 pyserial：pip install pyserial（或改用 --replay/--demo）")
-    ser = serial.Serial(
-        port=port, baudrate=baud, bytesize=8, parity=serial.PARITY_NONE,
-        stopbits=1, timeout=0.2,
-    )
     # 关键：不要拉 DTR/RTS，避免某些 USB 转串口把这两个信号接到板子复位脚，
-    # 一打开串口就把板子复位。注意 pyserial 的 Serial() 构造器没有 dtr/rts
-    # 关键字参数（那是别的库的 API，传进去会 ValueError），只能在打开之后
-    # 通过属性设低；部分平台/驱动不支持这两个属性，失败时忽略即可（只读
-    # 前提下宁可保留驱动默认，也不要因此开不了串口）。
+    # 一打开串口就把板子复位。pyserial 的 Serial() 构造器没有 dtr/rts 关键字
+    # 参数（那是别的库的 API，传进去会 ValueError），而且 Serial(port=...) 会
+    # 立即打开端口——打开过程中 dtr/rts 按默认值拉高，之后再设低就来不及了。
+    # 所以必须：先构造一个未打开的 Serial()，配好端口参数，在 open() 之前把
+    # dtr/rts 设为 False，再真正打开，让打开过程应用的就是已设低的状态。
+    # 部分平台/驱动不支持这两个属性，失败时忽略即可（只读前提下宁可保留
+    # 驱动默认，也不要因此开不了串口）。
+    ser = serial.Serial()  # 不传 port，保持关闭
+    ser.port = port
+    ser.baudrate = baud
+    ser.bytesize = 8
+    ser.parity = serial.PARITY_NONE
+    ser.stopbits = 1
+    ser.timeout = 0.2
     for name in ("dtr", "rts"):
         try:
             setattr(ser, name, False)
         except (AttributeError, ValueError, OSError):
             pass
+    ser.open()
     try:
         while True:
             data = ser.read(256)
