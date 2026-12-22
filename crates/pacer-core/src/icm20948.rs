@@ -736,6 +736,7 @@ mod tests {
                 log: RefCell::new(Vec::new()),
                 read_log: RefCell::new(Vec::new()),
                 fail_next_read: Cell::new(false),
+                fail_bank0_select: Cell::new(0),
                 slv0_reg: Cell::new(0),
                 ext_by_slv_reg: RefCell::new(BTreeMap::new()),
                 // 默认模拟"AK09916 在 master 后面正常应答"——绝大多数
@@ -1215,9 +1216,6 @@ mod tests {
             "SLV0_CTRL 应读自 Bank3: {new_reads:?}");
         // 不修改 SLV 配置：mag_diag 期间没有 Bank3 的写操作（除 bank 切换）
         let log = icm.i2c.log.borrow().clone();
-        let b3_writes: Vec<_> = log.iter()
-            .filter(|(b, r, _)| *b == 3 && *r != R3_SLV0_REG)
-            .collect();
         // 允许 init 阶段已有的写入；mag_diag 期间不应新增（用计数不精确，
         // 改为验证最后一次写入值仍是 init 的配置）
         let last = |reg: u8| {

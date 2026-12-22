@@ -153,6 +153,9 @@ pub fn preview_mix(hover_throttle: f32, roll_rad: f32, pitch_rad: f32, yaw_corr:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::format;
+    use std::string::ToString;
+    use std::vec::Vec;
 
     fn frame() -> PdbgFrame {
         PdbgFrame {

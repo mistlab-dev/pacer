@@ -392,10 +392,17 @@ mod tests {
         let r = bootlog_decode(&rec).unwrap();
         assert_eq!(r.data[0], PERIPH_FLASH);
         assert_eq!(r.data[1], FAIL_FLASH_ERASE);
-        assert_eq!(
-            format!("BOOT FAIL: {} {}", periph_name(r.data[0]), fail_reason_name(r.data[1])),
-            "BOOT FAIL: FLASH flash erase failed"
+        // 组合出的串口首行（固件 boot_fail_wait 的格式；不用 std format!，
+        // 按字段逐一断言）
+        let mut line: heapless::String<64> = heapless::String::new();
+        use core::fmt::Write as _;
+        let _ = write!(
+            line,
+            "BOOT FAIL: {} {}",
+            periph_name(r.data[0]),
+            fail_reason_name(r.data[1])
         );
+        assert_eq!(line.as_str(), "BOOT FAIL: FLASH flash erase failed");
     }
 
     /// 阶段号映射文案（产品审查 2026-12-21：S1a~S1d 回放不能只打数字）
