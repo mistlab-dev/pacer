@@ -420,6 +420,29 @@ class TestPageRuntimeSmoke(unittest.TestCase):
         self.assertEqual(str(data["dom"]["nok"]), "7")
         self.assertEqual(data["dom"]["demosel"], "演示")
 
+    def test_page_script_runs_under_node24_globals(self):
+        """c-wind 三审：Node 24 的 navigator/EventSource 是只读 getter。
+
+        本机只装了 Node 20（那里可以直接赋值），所以用
+        scripts/run_smoke_node24sim.js 先把这些内建量装成只读 getter，再加载
+        冒烟脚本；冒烟脚本里如果还残留 `globalThis.navigator = {}` 这类直接
+        赋值，就会在页面脚本执行之前抛错。Node 24 真机上同样走这条路径。
+        """
+        sim = os.path.join(HERE, "run_smoke_node24sim.js")
+        self.assertTrue(os.path.exists(sim), f"缺少 {sim}")
+        p = subprocess.run(["node", sim, pav.PAGE_PATH],
+                           capture_output=True, text=True, timeout=60)
+        try:
+            data = json.loads(p.stdout.strip() or "{}")
+        except json.JSONDecodeError:
+            raise AssertionError(
+                f"Node24 语义模拟输出无法解析: {p.stdout!r} / {p.stderr!r}")
+        self.assertEqual(p.returncode, 0,
+                         f"Node 24 全局量语义下页面冒烟失败: "
+                         f"{data.get('errors')} {data.get('checks')}")
+        self.assertEqual(data.get("errors"), [])
+        self.assertTrue((data.get("checks") or {}).get("onmessageSet"))
+
     def test_smoke_detects_undefined_es_regression(self):
         """反向验证冒烟脚本本身有效：把 bug 注回去必须被抓到。"""
         with open(pav.PAGE_PATH, "r", encoding="utf-8") as f:

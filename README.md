@@ -199,6 +199,17 @@ python3 scripts/test_pacer_attitude_viewer.py                          # 单元�
 吞掉导致画面不刷新）注回去，反向验证这条回归确实抓得住。这两项需要本机有
 `node`（没装时自动 skip 并写明原因）；其余 Python 单测只用标准库。
 
+页面脚本的替身统一用 `Object.defineProperty(globalThis, ...)` 定义：较新的
+Node（21+）把 `navigator`、`EventSource` 等内建量定义为只读 getter，直接赋值
+会抛 `Cannot set property ... which has only a getter`；这样 Node 20 和
+Node 24 都能跑。
+
+SSE 推送是**事件驱动、随到随发**：`/events` 队列空时用条件变量等待并大约每秒
+发一条注释行保活，一有新帧立刻写出，不会攒成「一秒一批」（否则浏览器每批只
+画得出最后一帧，回放会长时间停在每轮末尾的 `R=2.1`）。`TestSseDeliveryLatency`
+按 50ms 发布节奏断言单帧「发布→到达」延迟与相邻间隔都在毫秒级，并把旧实现
+（`sleep(1.0)` 轮询）注回去验证这两条测试确实抓得住。
+
 参数：数据源 `--port` / `--replay` / `--demo` 三选一；`--baud`（默认 115200）、
 `--host`（默认 127.0.0.1）、`--http-port`（默认 8765，被占用时给出清楚提示）、
 `--no-open`（不自动开浏览器）、`--speed`（回放倍率，0=尽快）、`--no-loop`
