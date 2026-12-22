@@ -17,6 +17,7 @@ pub mod cmd_frame;
 pub mod cli;
 pub mod config;
 pub mod control;
+pub mod dbg_frame;
 pub mod filter;
 pub mod flight;
 pub mod gps;

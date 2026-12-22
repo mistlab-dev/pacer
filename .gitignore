@@ -2,3 +2,6 @@
 
 # 本地 CubeMX 工程文件，不入库
 /pacer/
+
+# Python 字节码缓存（本机跑 pacer_monitor 测试生成）
+__pycache__/
