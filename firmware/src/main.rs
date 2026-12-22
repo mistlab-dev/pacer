@@ -1897,14 +1897,15 @@ mod app {
     cli_tx.write_blocking("S6 done: I2C1+IMU OK\r\n");
     // #调试：磁力计 master 转发诊断——ext_st1 是 AK ST1，全 0/0xFF 说明
     // 转发没拿到 AK 数据；mst_status bit0=NACK 指从机不应答；slv*_ctrl
-    // 用于核对 master 从机通道配置是否写入成功。
+    // 用于核对 master 从机通道配置是否写入成功；slv1_do 应为 0x02
+    // （CNTL2 连续测量模式 2），为 0x00 说明 AK 从未被点亮（读数全零）。
     let dg = imu.mag_diag();
-    let mut mb: String<128> = String::new();
+    let mut mb: String<136> = String::new();
     let _ = write!(
         mb,
-        "S6 magdiag ST1=0x{:02X} extX=[{:02X},{:02X}] mst=0x{:02X} slv0=[0x{:02X},0x{:02X},0x{:02X}] slv1ctrl=0x{:02X} mstctrl=0x{:02X}\r\n",
+        "S6 magdiag ST1=0x{:02X} extX=[{:02X},{:02X}] mst=0x{:02X} slv0=[0x{:02X},0x{:02X},0x{:02X}] slv1ctrl=0x{:02X} slv1do=0x{:02X} mstctrl=0x{:02X}\r\n",
         dg.ext_st1, dg.ext_x[0], dg.ext_x[1], dg.mst_status,
-        dg.slv0_addr, dg.slv0_reg, dg.slv0_ctrl, dg.slv1_ctrl, dg.master_ctrl
+        dg.slv0_addr, dg.slv0_reg, dg.slv0_ctrl, dg.slv1_ctrl, dg.slv1_do, dg.master_ctrl
     );
     cli_tx.write_blocking(mb.as_str());
     // 到这里 IMU 已初始化成功（失败路径已在上面停机等待），imu_ok 恒 true；
