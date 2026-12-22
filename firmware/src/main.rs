@@ -3633,7 +3633,8 @@ mod app {
          *    bindings/cortex.rs 的 interrupt_entry/interrupt_exit 均
          *    返回空 vec，生成的 TIM2 handler 只做优先级管理；
          * 2) stm32h7xx-hal 0.16 的 timer()（原 tick_timer，0bb5084 起换
-         *    用 timer(400Hz)，行为等价）只在配置阶段调用过一次
+         *    用 timer(400Hz)；两者配置路径不完全等价——timer() 会做
+         *    额外的计数模式/预分频配置，以实际寄存器为准）只在配置阶段调用过一次
          *    clear_irq()，之后不再清。
          * 若不清 UIF：UIF&UIE 保持有效 → 中断返回后立即重入，400Hz
          * 节拍被打乱。因此每拍末尾必须写 SR.UIF=0（写 SR 的清 bit 需

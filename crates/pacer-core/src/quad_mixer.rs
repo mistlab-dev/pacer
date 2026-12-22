@@ -205,7 +205,7 @@ mod tests {
         assert!((out.motor[2] - 0.6).abs() < 1e-6); // RL
         assert!((out.motor[3] - 0.6).abs() < 1e-6); // RR
 
-        // roll=+0.1 (右滚): FL/RR 加, FR/RL 减
+        // roll=+0.1 (右滚): FL/RL 加, FR/RR 减
         let out = m.update(0.5, 0.1, 0.0, 0.0);
         assert!((out.motor[0] - 0.6).abs() < 1e-6); // FL
         assert!((out.motor[1] - 0.4).abs() < 1e-6); // FR
