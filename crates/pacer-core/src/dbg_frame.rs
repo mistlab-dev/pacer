@@ -124,13 +124,14 @@ pub fn parse_pdbg_line(line: &str) -> Option<(&str, bool)> {
 /// 桌面上倾斜机身即可看到四轴会怎么响应。
 ///
 /// roll/pitch 为 **弧度**（与 mixer 的 X 型公式输入同口径——混控输入是
-/// 归一化校正量，这里把角度按 `sin(angle)` 折算成 0~1 量级的小量）。
+/// 归一化校正量，这里把角度按 `math_util::sinf(angle)` 折算成 0~1 量
+/// 级的小量；no_std 下走 libm，不直接调 f32::sin）。
 /// 只用于打印：调用方严禁把它写入 PWM（未解锁时 out 必须保持 0）。
 pub fn preview_mix(hover_throttle: f32, roll_rad: f32, pitch_rad: f32, yaw_corr: f32) -> [f32; 4] {
     // 角度 → 归一化校正量：1.0 ≈ 90°，限制到 ±1（与 MixerConfig
     // max_*_rate=1.0 的限幅一致）
-    let roll = (roll_rad.sin()).clamp(-1.0, 1.0);
-    let pitch = (pitch_rad.sin()).clamp(-1.0, 1.0);
+    let roll = crate::math_util::sinf(roll_rad).clamp(-1.0, 1.0);
+    let pitch = crate::math_util::sinf(pitch_rad).clamp(-1.0, 1.0);
     let yaw = yaw_corr.clamp(-1.0, 1.0);
     let throttle = hover_throttle.clamp(0.0, 1.0);
     // X 型（与 quad_mixer.rs 一致）：
