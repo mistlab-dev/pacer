@@ -191,30 +191,57 @@ def process_line(line: str, sess: Session) -> List[Dict]:
 
 
 class Hub:
-    """SSE 订阅广播：每个订阅者一个有界队列，满则丢弃最旧事件。"""
+    """SSE 订阅广播：每个订阅者一个有界队列，满则丢弃最旧事件。
+
+    队列空时订阅端用同一个 Condition 等待，publish() 立刻唤醒——**不能靠
+    `sleep(1.0)` 轮询取数据**：睡眠期间新到的帧只能排队，醒来后一批帧在几
+    毫秒内连续写出，浏览器要到下一次绘制才刷新，一批里只画得出最后一帧
+    （c-wind 三审阻塞项：回放页 42 秒停在每轮末尾的 R=2.1）。
+    """
+
+    #: 队列空时的心跳间隔（秒）。只用来发 SSE 注释行保活，不影响数据时延。
+    KEEPALIVE_SEC = 1.0
 
     def __init__(self) -> None:
         self._subs: List["deque"] = []
-        self._lock = threading.Lock()
+        self._cond = threading.Condition(threading.Lock())
 
     def subscribe(self) -> "deque":
         q: "deque" = deque(maxlen=256)
-        with self._lock:
+        with self._cond:
             self._subs.append(q)
         return q
 
     def unsubscribe(self, q: "deque") -> None:
-        with self._lock:
+        with self._cond:
             if q in self._subs:
                 self._subs.remove(q)
 
     def publish(self, ev: Dict) -> None:
-        with self._lock:
-            subs = list(self._subs)
-        for q in subs:
-            if len(q) == q.maxlen:
-                q.popleft()
-            q.append(ev)
+        with self._cond:
+            for q in self._subs:
+                if len(q) == q.maxlen:
+                    q.popleft()
+                q.append(ev)
+            self._cond.notify_all()
+
+    def next_event(self, q: "deque",
+                   timeout: float = KEEPALIVE_SEC) -> Optional[Dict]:
+        """阻塞取下一个事件：有新事件立刻返回，最多等 timeout 秒。
+
+        返回 None 表示超时（队列仍空，调用方可以发一个心跳注释）。
+        用事件驱动而不是固定 sleep，保证数据进队列就立刻交出去，
+        不会被攒成一批（见类注释）。
+        """
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                if q:
+                    return q.popleft()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(remaining)
 
 
 # ---------------------------------------------------------------- sources
@@ -296,13 +323,13 @@ class ViewerHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"retry: 3000\n\n")
             self.wfile.flush()
             while True:
-                try:
-                    ev = q.popleft()
-                except IndexError:
-                    # 队列空：每秒发 SSE 注释行当心跳（连接保活）
+                # 事件驱动：有新帧立刻发出去；只有队列真的空着等满一个
+                # 心跳间隔才发注释行保活。绝不能先 sleep 再取数据，
+                # 否则新到的帧会被攒成一批，页面一批只画最后一帧。
+                ev = self.hub.next_event(q, timeout=self.hub.KEEPALIVE_SEC)
+                if ev is None:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
-                    time.sleep(1.0)
                     continue
                 data = json.dumps(ev, ensure_ascii=False)
                 self.wfile.write(f"data: {data}\n\n".encode("utf-8"))

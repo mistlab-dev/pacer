@@ -444,6 +444,160 @@ class TestPageRuntimeSmoke(unittest.TestCase):
             os.unlink(bad_path)
 
 
+class TestSseDeliveryLatency(unittest.TestCase):
+    """c-wind 三审（2026-12-22）阻塞项回归：SSE 必须「有新帧就立刻发」。
+
+    旧实现在队列空时先发心跳再 `time.sleep(1.0)`，睡眠期间新到的帧只能排队，
+    醒来后一批帧在几毫秒内连续写出，浏览器每批只画得出最后一帧——回放样例
+    每轮最后一帧是 R=2.1，页面会几十秒停在 R=2.1。
+
+    这里按 ~50ms 间隔发布姿态不同的帧，断言客户端收到相邻帧的间隔接近发布
+    间隔（时间戳在客户端读行时打），并且每一帧的值都到达了，没有被攒批。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(pav.PAGE_PATH, "rb") as f:
+            cls.page = f.read()
+        cls.hub = pav.Hub()
+        cls.server = pav.make_server("127.0.0.1", 0, cls.hub, cls.page)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_frames_are_not_batched_by_one_second_sleep(self):
+        publish_interval = 0.05  # ~20Hz，与 demo 流同频
+        n = 10
+        resp = urllib.request.urlopen(
+            f"http://127.0.0.1:{self.port}/events", timeout=10)
+        arrived = []  # [(arrival_monotonic, roll)]，由读线程填
+        stop = threading.Event()
+
+        def reader():
+            # 必须与发布并发读，否则量到的「到达时刻」其实是读取时刻
+            while not stop.is_set() and len(arrived) < n:
+                line = resp.readline()
+                if not line:
+                    break
+                if line.startswith(b"data: "):
+                    ev = json.loads(line[6:].decode("utf-8"))
+                    if ev.get("type") == "att":
+                        arrived.append((time.monotonic(), ev["roll"]))
+
+        rt = threading.Thread(target=reader, daemon=True)
+        try:
+            time.sleep(0.3)  # 等 handler 订阅 hub
+            rt.start()       # 先开始读，再逐帧发布并记录发布时刻
+            published = {}
+            rolls = [float(i + 1) for i in range(n)]
+            for roll in rolls:
+                published[roll] = time.monotonic()
+                self.hub.publish(pav.att_event(roll, -1.0, 272.5,
+                                               pav.Session("test")))
+                time.sleep(publish_interval)
+            deadline = time.time() + 8
+            while len(arrived) < n and time.time() < deadline:
+                time.sleep(0.02)
+        finally:
+            stop.set()
+            rt.join(timeout=5)
+            resp.close()
+
+        got = arrived
+        self.assertEqual(len(got), n,
+                         f"应收到 {n} 帧姿态，实际 {len(got)}：{got}")
+        # 每一帧的值都到了，没有只保留一批里的最后一帧
+        self.assertEqual({r for _, r in got}, set(rolls))
+
+        # 关键判据：每一帧「发布 → 客户端读到」的延迟都必须很小。
+        # 旧实现（队列空 sleep 1s）下，睡眠期发布的帧要等约 1 秒才出去，
+        # 单帧延迟最高接近 1 秒；攒批时这些帧还几乎同时到达、相邻间隔为 0，
+        # 所以只看相邻间隔抓不到，必须看发布→到达延迟。
+        latencies = sorted(at - published[roll] for at, roll in got)
+        worst = latencies[-1]
+        median = latencies[len(latencies) // 2]
+        self.assertLess(worst, 0.35,
+                        f"单帧最大投递延迟 {worst:.2f}s（中位 {median:.2f}s），"
+                        f"接近 1 秒说明又被 sleep(1.0) 攒成一批了"
+                        f"（延迟序列: {[round(x, 3) for x in latencies]}）")
+        self.assertLess(median, publish_interval * 3,
+                        f"中位投递延迟 {median:.3f}s 明显大于发布间隔 "
+                        f"{publish_interval}s，数据没有随到随发")
+
+        gaps = [b[0] - a[0] for a, b in zip(got, got[1:])]
+        avg = sum(gaps) / len(gaps)
+        self.assertLess(avg, publish_interval * 3,
+                        f"平均相邻间隔 {avg:.3f}s 明显大于发布间隔 "
+                        f"{publish_interval}s（间隔序列: "
+                        f"{[round(g, 3) for g in gaps]}）")
+
+
+    def test_replay_sample_roll_values_reach_client_in_order(self):
+        """回放样例按原节奏（speed=1.0，帧距 50ms）时中间值必须逐个到达。
+
+        旧实现下每批只交出末尾的 2.1，8.1/12.4 到不了画面上；而且相邻帧到达
+        间隔会被拉成约 1 秒（一批一次）。这里同时断言两件事：样例里的中间值
+        都到了、相邻帧到达间隔远小于 1 秒。
+        """
+        sample = SAMPLE
+        self.assertTrue(os.path.exists(sample), f"样例日志不存在: {sample}")
+        stop = threading.Event()
+
+        def feeder():
+            gen = pav.stream_replay_lines(sample, speed=1.0, loop=True)
+            sess = pav.Session("replay")
+            try:
+                for chunk in gen:
+                    if stop.is_set():
+                        break
+                    for ev in pav.process_line(
+                            chunk.decode("utf-8", "replace"), sess):
+                        self.hub.publish(ev)
+            finally:
+                gen.close()
+
+        t = threading.Thread(target=feeder, daemon=True)
+        t.start()
+        resp = urllib.request.urlopen(
+            f"http://127.0.0.1:{self.port}/events", timeout=10)
+        got = []  # [(arrival, roll)]
+        try:
+            time.sleep(0.3)
+            deadline = time.time() + 10
+            while len(got) < 9 and time.time() < deadline:
+                line = resp.readline()
+                if not line:
+                    break
+                if line.startswith(b"data: "):
+                    ev = json.loads(line[6:].decode("utf-8"))
+                    if ev.get("type") == "pdbg":
+                        got.append((time.monotonic(), ev["roll"]))
+        finally:
+            resp.close()
+            stop.set()
+
+        self.assertGreaterEqual(len(got), 6, f"应收到至少 6 帧，实际 {got}")
+        rolls = [r for _, r in got]
+        # 样例日志里 roll 依次是 3.2 / 5.0 / 8.1 / 12.4 / 2.1（前两帧坏校验被挡）
+        self.assertIn(8.1, rolls, f"中间的 8.1 没有到达客户端：{rolls}")
+        self.assertIn(12.4, rolls, f"中间的 12.4 没有到达客户端：{rolls}")
+        self.assertGreaterEqual(len(set(rolls)), 3, f"只画出了 {rolls}")
+
+        gaps = [b[0] - a[0] for a, b in zip(got, got[1:])]
+        worst = max(gaps)
+        # 帧距 50ms、轮间 0.3s；攒批的旧实现会出现约 1 秒的空白
+        self.assertLess(worst, 0.75,
+                        f"相邻帧最大到达间隔 {worst:.2f}s，接近 1 秒说明又被"
+                        f"攒成一批了（间隔序列: {[round(g, 3) for g in gaps]}）")
+
+
+
 class TestNoExternalResources(unittest.TestCase):
     """页面与脚本完全离线：无任何外网 http(s) 资源引用。"""
 

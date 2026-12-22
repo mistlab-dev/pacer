@@ -88,22 +88,36 @@ function getEl(id) {
   return __els[id];
 }
 
-globalThis.document = {
+// 这些名字在较新的 Node 里可能已经是内建全局量或只读 getter
+// （Node 21+ 的 navigator、Node 22+ 的 EventSource 等），直接赋值会抛
+// "Cannot set property ... which has only a getter"，所以统一走 defineProperty。
+function defineGlobal(name, value) {
+  Object.defineProperty(globalThis, name, {
+    value: value, writable: true, configurable: true, enumerable: true,
+  });
+}
+
+defineGlobal("document", {
   getElementById: getEl,
   createElement: function () { return makeEl(""); },
   addEventListener: function () {},
-};
-globalThis.window = {
+});
+defineGlobal("window", {
   addEventListener: function () {},
   devicePixelRatio: 1,
-};
-globalThis.navigator = {};   // 没有 serial：Web Serial 按钮走「不支持」分支
+});
+defineGlobal("navigator", {});   // 没有 serial：Web Serial 按钮走「不支持」分支
 const rafCbs = [];
-globalThis.requestAnimationFrame = function (cb) { rafCbs.push(cb); return rafCbs.length; };
-globalThis.performance = globalThis.performance || { now: function () { return 0; } };
+defineGlobal("requestAnimationFrame", function (cb) {
+  rafCbs.push(cb);
+  return rafCbs.length;
+});
+if (!globalThis.performance || typeof globalThis.performance.now !== "function") {
+  defineGlobal("performance", { now: function () { return 0; } });
+}
 
 let lastES = null;
-globalThis.EventSource = function EventSource(url) {
+defineGlobal("EventSource", function EventSource(url) {
   lastES = this;
   this.url = url;
   this.onopen = null;
@@ -111,7 +125,7 @@ globalThis.EventSource = function EventSource(url) {
   this.onmessage = null;
   this.closed = false;
   this.close = function () { this.closed = true; };
-};
+});
 
 /* ---------------- 执行页面脚本（严格模式，真实运行） ---------------- */
 
