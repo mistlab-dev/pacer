@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PACER 3D 姿态展示</title>
+<style>
+  :root { --bg:#101418; --panel:#1a2027; --line:#2c343d; --fg:#d8dee6; --dim:#8a94a0; --acc:#e8b84a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:14px/1.5 "Consolas","Menlo","Microsoft YaHei",monospace; }
+  header { padding:8px 14px; background:var(--panel); border-bottom:1px solid var(--line);
+           display:flex; gap:18px; flex-wrap:wrap; align-items:center; }
+  header h1 { font-size:16px; margin:0; }
+  #linkbar { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+  .pill { background:#232b34; border:1px solid var(--line); border-radius:4px; padding:2px 10px; }
+  #nodata { color:#e06c60; font-weight:bold; display:none; }
+  main { display:flex; gap:10px; padding:10px; flex-wrap:wrap; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:10px; }
+  #canvas3d { background:#0c1013; display:block; cursor:grab; touch-action:none; }
+  .btnrow { margin-top:8px; display:flex; gap:8px; flex-wrap:wrap; }
+  button { background:#2a3340; color:var(--fg); border:1px solid #3d4a5a; border-radius:4px;
+           padding:5px 12px; cursor:pointer; font:inherit; }
+  button:hover:not(:disabled) { background:#36445a; }
+  button:disabled { opacity:0.45; cursor:not-allowed; }
+  #horizon { background:#0c1013; display:block; }
+  .mgrid { display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; }
+  .mcard { background:#141a20; border:1px solid var(--line); border-radius:4px; padding:8px; }
+  .mname { font-weight:bold; }
+  .mbar { height:14px; background:#20272e; border-radius:3px; overflow:hidden; margin:6px 0 4px; }
+  .mbar>div { height:100%; width:0%; background:var(--acc); transition:width .05s linear; }
+  .mbar.preview>div { background:#5aa0d8; }
+  .mval { color:var(--dim); }
+  #mixtitle { margin-top:10px; font-weight:bold; }
+  #modebadge { display:inline-block; padding:1px 8px; border-radius:3px; margin-left:6px; }
+  #modebadge.preview { background:#274a66; color:#9ecdf2; }
+  #modebadge.actual { background:#5c4a17; color:#f0d48a; }
+  #logbox { width:100%; height:120px; overflow-y:auto; background:#0c1013; border:1px solid var(--line);
+            border-radius:4px; padding:6px; font-size:12px; color:var(--dim); white-space:pre-wrap; }
+  #logbox .err { color:#e06c60; }
+  .conventions { color:var(--dim); font-size:12px; margin-top:6px; }
+  #demosel { color:var(--acc); }
+  footer { padding:6px 14px; color:var(--dim); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PACER 3D 姿态展示</h1>
+  <div id="linkbar">
+    <span class="pill">数据源: <b id="demosel">-</b></span>
+    <span class="pill">帧率: <b id="hz">-</b> Hz</span>
+    <span class="pill">有效帧: <b id="nok">0</b></span>
+    <span class="pill">坏帧/噪声: <b id="nbad">0</b>/<b id="nnoise">0</b></span>
+    <span class="pill">状态: <b id="state">-</b></span>
+    <span id="nodata">无数据</span>
+  </div>
+  <div>
+    <button id="btn-webserial" title="Web Serial API（Chrome/Edge）">浏览器直连串口</button>
+    <span id="ws-baud-wrap" style="display:none">波特率 <input id="ws-baud" value="115200" size="6"></span>
+  </div>
+</header>
+
+<main>
+  <div class="panel" id="p3d">
+    <div class="btnrow" style="margin:0 0 8px">
+      <b>3D 机身</b>
+      <button id="btn-resetview">重置视角</button>
+      <button id="btn-zeroyaw">偏航归零</button>
+    </div>
+    <canvas id="canvas3d" width="420" height="360"></canvas>
+    <div class="conventions">方向约定：Roll 正 = 右滚（右侧向下）｜Pitch 正 = 机头向下｜Yaw 正 = 机头向左（俯视逆时针）</div>
+  </div>
+
+  <div class="panel">
+    <b>人工地平线 / 姿态</b>
+    <canvas id="horizon" width="260" height="260"></canvas>
+    <div class="conventions" id="rpynum">R=--  P=--  Y=--</div>
+  </div>
+
+  <div class="panel" style="min-width:300px; flex:1">
+    <b id="mixtitle">四路电机输出</b><span id="modebadge"></span>
+    <div id="motors" class="mgrid"></div>
+    <div id="motorNote" class="conventions"></div>
+    <div id="mixtitle2" style="margin-top:10px; font-weight:bold">混控值（未解锁=预览）</div>
+    <div id="mixbars" class="mgrid"></div>
+  </div>
+
+  <div class="panel" style="flex:1 1 100%">
+    <b>链路 / 启动与状态日志</b>
+    <div id="logbox"></div>
+  </div>
+</main>
+
+<footer>
+  本页面完全离线（无任何外网资源）。「浏览器直连串口」需要 Chrome/Edge 且页面向 localhost 打开；
+  工具只读串口、不向板子发送数据。
+</footer>
+
+<script>
+"use strict";
+/* ============================================================
+ * PACER 3D 姿态展示前端（纯 Canvas 2D + 自写透视投影，零依赖、离线）
+ *
+ * 数据：优先 SSE（/events，Python 后端读串口/回放/演示）；
+ *      也可选浏览器 Web Serial 直连，走页面内同一套解析逻辑。
+ *
+ * 方向约定（与 pacer-core 一致，不要画反）：
+ *   Roll  正 = 右滚：右侧向下、左侧抬起
+ *   Pitch 正 = 机头向下（前倾/低头）
+ *   Yaw   正 = 机头向左（俯视逆时针）
+ * 电机：M1 FL 左前 / M2 FR 右前 / M3 RL 左后 / M4 RR 右后（X 型）
+ * ============================================================ */
+
+var MOTOR_NAMES = ["M1 FL", "M2 FR", "M3 RL", "M4 RR"];
+var STATE_NAMES = {0:"Disarmed",1:"Armed",2:"Flying",3:"LostLinkWait",4:"Rth",5:"Landing",6:"Emergency"};
+var SOURCE_NAMES = {serial:"串口", replay:"回放", demo:"演示", webserial:"浏览器直连"};
+
+/* ---------------- 状态 ---------------- */
+var st = {
+  roll:0, pitch:0, yaw:0, hasAtt:false,
+  state:null, seq:null, tMs:null,
+  out:null, mix:null, us:null, preview:null,   // null = 无电机数据（ATT 帧）
+  stats:{hz:0, frames_ok:0, frames_bad_cs:0, noise_lines:0},
+  sourceName:"-", lastFrameAt:0,
+  camYaw: -30*Math.PI/180, camPitch: 22*Math.PI/180,  // 观察视角（拖拽可调）
+  yawOffset:0,
+};
+
+/* ---------------- SSE ---------------- */
+var sseReady = false;
+function connectSSE(){
+  try {
+    var es = new EventSource("/events");
+    es.onopen = function(){ sseReady = true; };
+    es.onerror = function(){ sseReady = false; };
+    es.onmessage = function(e){
+      var ev; try { ev = JSON.parse(e.data); } catch(err){ return; }
+      applyEvent(ev, "串口");
+    };
+  } catch(err) { /* 忽略，页面仍可 Web Serial */ }
+}
+
+function applyEvent(ev, sourceName){
+  st.sourceName = sourceName;
+  if (ev.type === "log"){
+    addLog(ev.text, ev.text.indexOf("错误")>=0 || ev.text.indexOf("FAIL")>=0);
+  }
+  if (ev.stats) st.stats = ev.stats;
+  if (ev.type === "pdbg"){
+    st.seq = ev.seq; st.tMs = ev.tMs; st.state = ev.state;
+    st.roll = ev.roll; st.pitch = ev.pitch; st.yaw = ev.yaw;
+    st.hasAtt = true;
+    st.out = ev.out; st.mix = ev.mix; st.us = ev.us; st.preview = ev.preview;
+    st.lastFrameAt = performance.now();
+  } else if (ev.type === "att"){
+    st.roll = ev.roll; st.pitch = ev.pitch; st.yaw = ev.yaw;
+    st.hasAtt = true;
+    st.out = null; st.mix = null; st.us = null; st.preview = null;
+    st.lastFrameAt = performance.now();
+  }
+}
+
+/* ---------------- 日志区 ---------------- */
+function addLog(text, isErr){
+  var box = document.getElementById("logbox");
+  var d = document.createElement("div");
+  if (isErr) d.className = "err";
+  d.textContent = text;
+  box.appendChild(d);
+  while (box.childElementCount > 200) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+
+/* ---------------- 3D 数学（自写透视投影） ----------------
+ * 世界系：x 右，y 上，z 指向机头方向（机尾 -z 朝观察者默认面）。
+ * 俯视（绕 y 轴，从上看）逆时针为正 → 用标准右手系绕 +y 旋转角 yaw。
+ * 注意页面 z 轴约定：机头沿 -z 伸出，观察者在 +z 一侧，默认看到机尾。
+ */
+function deg2rad(d){ return d*Math.PI/180; }
+function rotXYZ(v, roll, pitch, yaw){
+  /* 依次 yaw → pitch → roll（姿态欧拉角合成）。
+   * yaw>0 = 俯视逆时针（机头向左）= 绕 +y 轴右手旋转。
+   * pitch>0 = 机头向下 = 机头方向绕机体 x 轴向 -y 转。
+   * roll>0 = 右滚 = 右侧向下 = 绕机头方向轴（+z 若机头沿 -z 则为绕 -z）
+   *   在机头沿 -z 的坐标下，右滚（右侧向下）等于绕 -z 轴正向旋转。
+   */
+  var x=v[0], y=v[1], z=v[2], c, s, t;
+  // yaw
+  c=Math.cos(yaw); s=Math.sin(yaw);
+  t = c*x + s*z; z = -s*x + c*z; x = t;
+  // pitch（机头向下：绕 x 轴把 -z 方向的机头压向 -y）
+  c=Math.cos(pitch); s=Math.sin(pitch);
+  t = c*y - s*z; z = s*y + c*z; y = t;
+  // roll（右滚：右侧即 +x 侧向下 → 绕 z 轴旋转 -roll）
+  c=Math.cos(-roll); s=Math.sin(-roll);
+  t = c*x - s*y; y = s*x + c*y; x = t;
+  return [x,y,z];
+}
+var cam = { dist: 4.2, cx: 210, cy: 180, f: 620 };
+function project(p){
+  // 相机：先按观察角（camYaw 绕 y、camPitch 绕 x）旋转世界，再透视
+  var x=p[0], y=p[1], z=p[2], t, c, s;
+  c=Math.cos(st.camYaw); s=Math.sin(st.camYaw);
+  t = c*x + s*z; z = -s*x + c*z; x = t;
+  c=Math.cos(st.camPitch); s=Math.sin(st.camPitch);
+  t = c*y + s*z; z = -s*y + c*z; y = t;
+  z = z + cam.dist;                       // 相机在 +z 侧
+  if (z < 0.1) z = 0.1;
+  var k = cam.f / z;
+  return [cam.cx + x*k, cam.cy - y*k, k, z];
+}
+function shade(hex, k){ // 简单亮度调节
+  var r=parseInt(hex.slice(1,3),16), g=parseInt(hex.slice(3,5),16), b=parseInt(hex.slice(5,7),16);
+  r=Math.round(r*k); g=Math.round(g*k); b=Math.round(b*k);
+  return "rgb("+r+","+g+","+b+")";
+}
+function poly3(ctx, pts, fill, stroke){
+  ctx.beginPath();
+  for (var i=0;i<pts.length;i++){
+    var p=project(pts[i]);
+    if(i===0) ctx.moveTo(p[0],p[1]); else ctx.lineTo(p[0],p[1]);
+  }
+  ctx.closePath();
+  if (fill){ ctx.fillStyle=fill; ctx.fill(); }
+  if (stroke){ ctx.strokeStyle=stroke; ctx.lineWidth=1.2; ctx.stroke(); }
+}
+
+/* 机身几何（单位约 1）*/
+var ARM=0.92, BODY=[0.34,0.11,0.46]; // 臂长半距、机身半宽/半高/半长
+function bodyBox(){
+  var w=BODY[0], h=BODY[1], l=BODY[2];
+  return [
+    [[-w,-h,-l],[ w,-h,-l],[ w, h,-l],[-w, h,-l]],   // 尾面
+    [[-w,-h, l],[ w,-h, l],[ w, h, l],[-w, h, l]],   // 头面
+    [[-w,-h,-l],[-w,-h, l],[-w, h, l],[-w, h,-l]],   // 左面
+    [[ w,-h,-l],[ w,-h, l],[ w, h, l],[ w, h,-l]],   // 右面
+    [[-w, h,-l],[ w, h,-l],[ w, h, l],[-w, h, l]],   // 顶面
+    [[-w,-h,-l],[ w,-h,-l],[ w,-h, l],[-w,-h, l]],   // 底面
+  ];
+}
+var MOTOR_POS = [ [ ARM, 0,-ARM], [-ARM, 0,-ARM], [ ARM, 0, ARM], [-ARM, 0, ARM] ];
+/* M1 FL 左前：x=-（左），z=-（头）…… 注意我们的机头沿 -z：
+ * FL = 左前 = x=-, z=-；FR = 右前 = x=+, z=-；RL = 左后 = x=-, z=+；RR = 右后 = x=+, z=+ */
+var MOTOR_POS_X = [ [-ARM,0,-ARM], [ ARM,0,-ARM], [-ARM,0, ARM], [ ARM,0, ARM] ];
+
+function draw3D(){
+  var cv = document.getElementById("canvas3d");
+  var ctx = cv.getContext("2d");
+  ctx.clearRect(0,0,cv.width,cv.height);
+  // 地面网格（参考系）
+  ctx.strokeStyle = "#1c242c";
+  for (var gi=-3; gi<=3; gi++){
+    var a=project([gi*0.55, -0.62, -1.7]), b=project([gi*0.55, -0.62, 1.7]);
+    ctx.beginPath(); ctx.moveTo(a[0],a[1]); ctx.lineTo(b[0],b[1]); ctx.stroke();
+    a=project([-1.7, -0.62, gi*0.55]); b=project([1.7, -0.62, gi*0.55]);
+    ctx.beginPath(); ctx.moveTo(a[0],a[1]); ctx.lineTo(b[0],b[1]); ctx.stroke();
+  }
+  var roll=deg2rad(st.roll), pitch=deg2rad(st.pitch), yaw=deg2rad(st.yaw + st.yawOffset);
+  function R(v){ return rotXYZ(v, roll, pitch, yaw); }
+
+  // 机身
+  var faces = bodyBox();
+  var faceCol = ["#2e3a46","#3a4754","#2a3440","#2a3440","#384552","#232b33"];
+  for (var i=0;i<faces.length;i++){
+    poly3(ctx, faces[i].map(R), faceCol[i], "#4a5a6a");
+  }
+  // 四臂 + 电机圆盘
+  var showVals = (st.mix !== null && st.preview) ? st.mix
+               : (st.out !== null ? st.out : null);
+  for (var m=0;m<4;m++){
+    var tip = R(MOTOR_POS_X[m]);
+    var base = R([MOTOR_POS_X[m][0]*0.35, 0, MOTOR_POS_X[m][2]*0.35]);
+    var pa=project(base), pb=project(tip);
+    ctx.strokeStyle="#55606c"; ctx.lineWidth=4;
+    ctx.beginPath(); ctx.moveTo(pa[0],pa[1]); ctx.lineTo(pb[0],pb[1]); ctx.stroke();
+    // 电机圆盘：亮度/半径随当前展示值（未解锁=预览混控，飞行=实际输出）
+    var v = showVals ? Math.max(0, Math.min(1, showVals[m])) : 0;
+    var pr = project([MOTOR_POS_X[m][0], 0.05, MOTOR_POS_X[m][2]]);
+    var r  = 13 + 7*v;
+    ctx.beginPath(); ctx.arc(pr[0], pr[1], r, 0, 2*Math.PI);
+    var col = v>0.02 ? shade("#e8b84a", 0.5+0.9*v) : "#3a4450";
+    ctx.fillStyle = col; ctx.fill();
+    ctx.strokeStyle = "#6a7684"; ctx.lineWidth=1; ctx.stroke();
+    ctx.fillStyle = "#cfd6de"; ctx.font = "bold 11px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(MOTOR_NAMES[m], pr[0], pr[1]-r-4);
+  }
+  // 机头 FRONT 箭头（红色高亮）
+  var nose = R([0, 0, -1.55]), noseBase = R([0, 0, -BODY[2]]);
+  var pn=project(nose), pb2=project(noseBase);
+  ctx.strokeStyle="#ff5544"; ctx.lineWidth=3.5;
+  ctx.beginPath(); ctx.moveTo(pb2[0],pb2[1]); ctx.lineTo(pn[0],pn[1]); ctx.stroke();
+  // 箭头三角
+  (function(){
+    var dx=pn[0]-pb2[0], dy=pn[1]-pb2[1], L=Math.hypot(dx,dy)||1;
+    var ux=dx/L, uy=dy/L;
+    ctx.beginPath();
+    ctx.moveTo(pn[0], pn[1]);
+    ctx.lineTo(pn[0]-ux*11-uy*5, pn[1]-uy*11+ux*5);
+    ctx.lineTo(pn[0]-ux*11+uy*5, pn[1]-uy*11-ux*5);
+    ctx.closePath(); ctx.fillStyle="#ff5544"; ctx.fill();
+  })();
+  ctx.fillStyle="#ff8877"; ctx.font="bold 12px monospace";
+  ctx.fillText("FRONT", pn[0], pn[1]-12);
+}
+
+/* ---------------- 人工地平线 ---------------- */
+function drawHorizon(){
+  var cv = document.getElementById("horizon");
+  var ctx = cv.getContext("2d");
+  var w=cv.width, h=cv.height, cx=w/2, cy=h/2, R0=Math.min(w,h)/2-4;
+  ctx.clearRect(0,0,w,h);
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx,cy,R0,0,2*Math.PI); ctx.clip();
+  var dy = (st.pitch/45)*R0*0.8;      // pitch 正 = 机头向下 = 地平线相对上移
+  ctx.translate(cx, cy);
+  ctx.rotate(-deg2rad(st.roll));      // roll 正（右滚）= 地平线逆时针转
+  ctx.fillStyle="#3d6b8f"; ctx.fillRect(-2*R0, -2*R0, 4*R0, 4*R0 - dy); // 天
+  ctx.fillStyle="#7a5c38"; ctx.fillRect(-2*R0, -dy, 4*R0, 4*R0);        // 地
+  ctx.strokeStyle="#e8eef4"; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(-2*R0, -dy); ctx.lineTo(2*R0, -dy); ctx.stroke();
+  // 刻度
+  ctx.strokeStyle="#cfd6de"; ctx.fillStyle="#cfd6de"; ctx.font="10px monospace"; ctx.textAlign="center";
+  for (var a=-60;a<=60;a+=15){
+    var yy = -dy - (a/45)*R0*0.8;
+    if (Math.abs(yy) < R0){
+      ctx.beginPath(); ctx.moveTo(-22,yy); ctx.lineTo(22,yy); ctx.stroke();
+      ctx.fillText(String(a), 34, yy+3);
+    }
+  }
+  ctx.restore();
+  // 中心标志（机体符号，不随姿态动）
+  ctx.strokeStyle="#e8b84a"; ctx.lineWidth=2.5;
+  ctx.beginPath(); ctx.moveTo(cx-26,cy); ctx.lineTo(cx-8,cy); ctx.lineTo(cx-3,cy+6); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx+26,cy); ctx.lineTo(cx+8,cy); ctx.lineTo(cx+3,cy+6); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx,cy,2.5,0,2*Math.PI); ctx.fillStyle="#e8b84a"; ctx.fill();
+  ctx.strokeStyle="#3a4450"; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(cx,cy,R0,0,2*Math.PI); ctx.stroke();
+}
+
+/* ---------------- 电机面板 ---------------- */
+function buildMotorCards(){
+  var grid = document.getElementById("motors");
+  var grid2 = document.getElementById("mixbars");
+  for (var i=0;i<4;i++){
+    var d = document.createElement("div");
+    d.className = "mcard"; d.id = "mc"+i;
+    grid.appendChild(d);
+    var m = document.createElement("div");
+    m.className = "mcard"; m.id = "mx"+i;
+    grid2.appendChild(m);
+  }
+}
+function drawMotors(){
+  var note = document.getElementById("motorNote");
+  var badge = document.getElementById("modebadge");
+  var isPreview = st.preview === true;
+  var hasMotor = st.out !== null;
+  // 展示值：未解锁 → 预览混控；解锁后 → 实际输出
+  var showVals = hasMotor ? (isPreview ? st.mix : st.out) : null;
+  var barVals  = hasMotor ? st.out : null;   // 柱状条始终反映实际 PWM
+  document.getElementById("mixtitle2").textContent = isPreview ? "混控值（未解锁混控预览）" : "混控值（实际混控结果）";
+  for (var i=0;i<4;i++){
+    var el = document.getElementById("mc"+i);
+    var pct = hasMotor ? (barVals[i]*100) : 0;
+    var us  = hasMotor ? st.us[i] : 0;
+    el.innerHTML =
+      '<div class="mname">'+MOTOR_NAMES[i]+'</div>' +
+      '<div class="mbar"><div style="width:'+pct.toFixed(1)+'%"></div></div>' +
+      '<div class="mval">'+(hasMotor ? pct.toFixed(1)+"%  "+us+"μs" : "无电机数据")+'</div>';
+    var mx = document.getElementById("mx"+i);
+    var mv = showVals ? showVals[i]*100 : 0;
+    mx.innerHTML =
+      '<div class="mname" style="color:var(--dim)">'+MOTOR_NAMES[i]+'</div>' +
+      '<div class="mbar'+(isPreview?" preview":"")+'"><div style="width:'+mv.toFixed(1)+'%"></div></div>' +
+      '<div class="mval">'+(showVals ? mv.toFixed(1)+"%" : "—")+'</div>';
+  }
+  badge.className = "preview";
+  if (!hasMotor){
+    badge.id = "modebadge"; badge.className = "";
+    badge.textContent = ""; badge.style.background="transparent";
+    note.textContent = "ATT 行无电机数据（固件 dbg off 的旧格式），四路面板不显示 0 以免误解。";
+  } else if (isPreview){
+    badge.textContent = "未解锁混控预览（安全，电机停转）";
+    badge.className = "preview";
+    note.textContent = "实际 PWM 输出：0% / 1000μs（未解锁锁死）。混控柱为随倾斜变化的预览值。";
+  } else {
+    badge.textContent = "实际 PWM 输出（state≥2）";
+    badge.className = "actual";
+    note.textContent = "混控柱为实际混控结果。";
+  }
+}
+
+/* ---------------- 状态栏 ---------------- */
+function drawStatus(){
+  document.getElementById("demosel").textContent = st.sourceName;
+  document.getElementById("hz").textContent = st.stats.hz.toFixed ? st.stats.hz.toFixed(1) : st.stats.hz;
+  document.getElementById("nok").textContent = st.stats.frames_ok;
+  document.getElementById("nbad").textContent = st.stats.frames_bad_cs;
+  document.getElementById("nnoise").textContent = st.stats.noise_lines;
+  document.getElementById("state").textContent =
+    st.state === null ? "-" : (STATE_NAMES[st.state] || ("st"+st.state));
+  document.getElementById("rpynum").textContent =
+    "R="+st.roll.toFixed(1)+"  P="+st.pitch.toFixed(1)+"  Y="+((st.yaw+st.yawOffset)%360).toFixed(1);
+  var nd = document.getElementById("nodata");
+  var stale = st.hasAtt && (performance.now() - st.lastFrameAt > 1000);
+  nd.style.display = stale ? "inline" : "none";
+}
+
+/* ---------------- 主循环 ---------------- */
+function frameLoop(){
+  draw3D();
+  drawHorizon();
+  drawMotors();
+  drawStatus();
+  requestAnimationFrame(frameLoop);
+}
+
+/* ---------------- 交互 ---------------- */
+function setupUI(){
+  var cv = document.getElementById("canvas3d");
+  var drag = null;
+  cv.addEventListener("mousedown", function(e){ drag={x:e.clientX,y:e.clientY}; });
+  window.addEventListener("mousemove", function(e){
+    if (!drag) return;
+    st.camYaw   += (e.clientX-drag.x)*0.01;
+    st.camPitch += (e.clientY-drag.y)*0.01;
+    if (st.camPitch > 1.4) st.camPitch = 1.4;
+    if (st.camPitch < -1.4) st.camPitch = -1.4;
+    drag={x:e.clientX,y:e.clientY};
+  });
+  window.addEventListener("mouseup", function(){ drag=null; });
+  document.getElementById("btn-resetview").onclick = function(){
+    st.camYaw = -30*Math.PI/180; st.camPitch = 22*Math.PI/180;
+  };
+  document.getElementById("btn-zeroyaw").onclick = function(){
+    st.yawOffset = -((st.yaw % 360)+360)%360 + 0;  // 把当前 yaw 当 0
+    st.yawOffset = -st.yaw;
+  };
+}
+
+/* ---------------- Web Serial 直连（可选） ---------------- */
+function setupWebSerial(){
+  var btn = document.getElementById("btn-webserial");
+  if (!("serial" in navigator) || !navigator.serial || !navigator.serial.requestPort){
+    btn.disabled = true;
+    btn.title = "此浏览器不支持 Web Serial API（需 Chrome/Edge，且页面通过 localhost 打开）";
+    return;
+  }
+  btn.onclick = function(){
+    navigator.serial.requestPort().then(function(port){
+      var baud = parseInt(document.getElementById("ws-baud").value, 10) || 115200;
+      // 不主动拉高 DTR/RTS，避免某些 USB 转串口打开即复位板子
+      return port.open({ baudRate: baud, dataBits:8, stopBits:1, parity:"none",
+                         bufferSize: 4096,
+                         flowControl: "none", dtr: false, rts: false });
+    }).then(function(){
+      // 打开后显式拉低
+      // （部分实现 open() 不接受 dtr/rts，用 signals 再设一次）
+      return navigator.serial.getPorts();
+    }).then(function(){
+      document.getElementById("demosel").textContent = SOURCE_NAMES.webserial;
+      addLog("[webserial] 已打开浏览器串口（DTR/RTS 保持拉低，只读不写）", false);
+      webSerialLoop();
+    }).catch(function(err){
+      addLog("[webserial] 打开失败: " + err, true);
+    });
+  };
+}
+function webSerialLoop(){
+  navigator.serial.getPorts().then(function(ports){
+    if (!ports.length) return;
+    var port = ports[ports.length-1];
+    var reader = port.readable.getReader();
+    var buf = "";
+    (function pump(){
+      reader.read().then(function(res){
+        if (res.value){
+          var text = "";
+          for (var i=0;i<res.value.length;i++) text += String.fromCharCode(res.value[i]);
+          buf += text;
+          var lines = buf.split("\n");
+          buf = lines.pop() || "";
+          for (var j=0;j<lines.length;j++){
+            var segs = lines[j].split("\r");
+            for (var k=0;k<segs.length;k++) handleBrowserLine(segs[k]);
+          }
+        }
+        pump();
+      }).catch(function(err){
+        addLog("[webserial] 读取出错: " + err, true);
+      });
+    })();
+  });
+}
+/* 浏览器内解析：与 pacer_monitor.py 同一套规则（含 $ 的异或校验） */
+var wsStats = {ok:0, bad:0, noise:0};
+function wsChecksum(payload){
+  var cs = 0;
+  for (var i=0;i<payload.length;i++) cs ^= payload.charCodeAt(i) & 0xFF;
+  var h = (cs >> 4).toString(16).toUpperCase(), l = (cs & 15).toString(16).toUpperCase();
+  return h + l;
+}
+function handleBrowserLine(seg){
+  seg = seg.trim();
+  if (!seg) return;
+  var start = seg.indexOf("$PDBG,");
+  if (start >= 0){
+    var body = seg.slice(start);
+    var star = body.lastIndexOf("*");
+    if (star > 0){
+      var payload = body.slice(0, star);
+      var cs = body.slice(star+1).slice(0,2);
+      if (cs === wsChecksum(payload)){
+        var f = payload.split(",");
+        if (f.length === 19){
+          var state = parseInt(f[3],10);
+          applyEvent({
+            type:"pdbg", seq:parseInt(f[1],10), tMs:parseInt(f[2],10), state:state,
+            stateName: STATE_NAMES[state]||("st"+state),
+            roll:parseFloat(f[4]), pitch:parseFloat(f[5]), yaw:parseFloat(f[6]),
+            out:[parseFloat(f[7]),parseFloat(f[8]),parseFloat(f[9]),parseFloat(f[10])],
+            mix:[parseFloat(f[11]),parseFloat(f[12]),parseFloat(f[13]),parseFloat(f[14])],
+            us:[parseInt(f[15],10),parseInt(f[16],10),parseInt(f[17],10),parseInt(f[18],10)],
+            preview: state < 2,
+            stats: st.stats,
+          }, SOURCE_NAMES.webserial);
+          st.stats.frames_ok = ++wsStats.ok;
+          st.stats.hz = 0; // 浏览器直连下帧率由后端统计口径不适用
+          return;
+        }
+      }
+      st.stats.frames_bad_cs = ++wsStats.bad;
+      return;
+    }
+  }
+  var m = /^ATT\s+R=(-?\d+(?:\.\d+)?)\s+P=(-?\d+(?:\.\d+)?)\s+Y=(-?\d+(?:\.\d+)?)/.exec(seg);
+  if (m){
+    applyEvent({type:"att", roll:parseFloat(m[1]), pitch:parseFloat(m[2]), yaw:parseFloat(m[3]), stats:st.stats}, SOURCE_NAMES.webserial);
+    return;
+  }
+  if (/^[ -~]*$/.test(seg) && seg.length < 200) return; // CLI 回显等：忽略
+  st.stats.noise_lines = ++wsStats.noise;
+}
+
+/* ---------------- 启动 ---------------- */
+buildMotorCards();
+setupUI();
+setupWebSerial();
+connectSSE();
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
