@@ -34,9 +34,9 @@ parse_pdbg / checksum / classify_line），校验和与 $PDBG 字段语义与上
 透视投影，无任何外网资源）。另提供「浏览器直连串口」按钮（Web Serial API，
 Chrome/Edge 在 localhost 下可用）；不支持的浏览器按钮置灰。
 
-安全说明：本工具只读串口，不向板子发送任何数据。Python 后端打开串口时
-显式 dtr=False, rts=False（与 pacer_monitor.py 一致，防误复位）；页面内
-Web Serial 打开后也把 DTR/RTS 拉低。
+安全说明：本工具只读串口，不向板子发送任何数据。Python 后端在打开串口之前
+把 DTR/RTS 设为低（与 pacer_monitor.py 一致，防误复位）；页面内 Web Serial
+打开后也把 DTR/RTS 拉低。
 
 依赖：真实串口需要 pyserial（pip install pyserial）；--demo / --replay /
 测试只用标准库。
