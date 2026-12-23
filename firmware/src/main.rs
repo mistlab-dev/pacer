@@ -1893,20 +1893,32 @@ mod app {
             _ => boot_fail_wait(PERIPH_IMU, 6, FAIL_I2C, ""),
         }
     }
-    // 自检：磁力计必须读芯片 ID 核对（原来只配置没读，产品审查点名）
-    if !i2c_bus_free_timeout() {
-        cli_tx.write_blocking("S6 done: I2C1 BUS BUSY TIMEOUT (mag)\r\n");
-        boot_fail_wait(PERIPH_MAG, 6, FAIL_I2C_BUSY_TIMEOUT, "");
-    }
-    if let Err(e) = imu.verify_mag_id(&mut delay) {
-        cli_tx.write_blocking("S6 done: MAGNETOMETER ID FAIL\r\n");
-        match e {
-            IcmError::BadMagId(id) => {
-                let mut rsn = heapless::String::<16>::new();
-                let _ = write!(rsn, "id=0x{:02x}", id);
-                boot_fail_wait(PERIPH_MAG, 6, FAIL_BAD_MAG_ID, rsn.as_str());
+    if !imu.mag_present() {
+        // 磁力计缺席：不阻断启动（六轴照常），但把最后一次性 SLV4 事务的
+        // MST_STATUS 打出来定位：bit4 NACK=AK 不应答；0=master 事务没完成。
+        let mut w: String<80> = String::new();
+        let _ = write!(
+            w,
+            "S6 WARN: MAG not responding, continue without mag (mst_status=0x{:02X})\r\n",
+            imu.last_mst_status()
+        );
+        cli_tx.write_blocking(w.as_str());
+    } else {
+        // 自检：磁力计必须读芯片 ID 核对（原来只配置没读，产品审查点名）
+        if !i2c_bus_free_timeout() {
+            cli_tx.write_blocking("S6 done: I2C1 BUS BUSY TIMEOUT (mag)\r\n");
+            boot_fail_wait(PERIPH_MAG, 6, FAIL_I2C_BUSY_TIMEOUT, "");
+        }
+        if let Err(e) = imu.verify_mag_id(&mut delay) {
+            cli_tx.write_blocking("S6 done: MAGNETOMETER ID FAIL\r\n");
+            match e {
+                IcmError::BadMagId(id) => {
+                    let mut rsn = heapless::String::<16>::new();
+                    let _ = write!(rsn, "id=0x{:02x}", id);
+                    boot_fail_wait(PERIPH_MAG, 6, FAIL_BAD_MAG_ID, rsn.as_str());
+                }
+                _ => boot_fail_wait(PERIPH_MAG, 6, FAIL_I2C_NACK, ""),
             }
-            _ => boot_fail_wait(PERIPH_MAG, 6, FAIL_I2C_NACK, ""),
         }
     }
     cli_tx.write_blocking("S6 done: I2C1+IMU OK\r\n");
@@ -2450,7 +2462,7 @@ mod app {
                     let line: &str = line.as_str();
                     match cli::parse(line) {
                         Some(CliCmd::Help) => cli_tx.push_str(
-                            "\r\nCommands: help status sysinfo imu gps pos mag dbg dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
+                            "\r\nCommands: help status sysinfo imu gps pos mag magtest dbg dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
                         ),
                         Some(CliCmd::Status) => {
                             let a = ctrl.filter.attitude();
@@ -2573,9 +2585,23 @@ mod app {
                                 pacer_core::mag_quality::MagStatus::Stale => "stale",
                                 pacer_core::mag_quality::MagStatus::NoData => "nodata",
                             };
+                            // 同时读一拍原始磁力计三轴（LSB，AK09916 0.15µT/LSB），
+                            // 排查 norm/stale 拒绝时需要看原始值
+                            let mut sample = pacer_core::imu_types::ImuSample::default();
+                            let (mx, my, mz, read_err) = match imu.read(&mut sample) {
+                                Ok(()) => (sample.mag.x as i32, sample.mag.y as i32, sample.mag.z as i32, false),
+                                Err(_) => (0, 0, 0, true),
+                            };
+                            let (st1, st2) = imu.mag_st1_st2();
                             let _ = write!(
                                 s,
-                                "mag status={} fused={} rejects={} Y={:.1}\r\n> ",
+                                "{}={} {} {} st1=0x{:02X} st2=0x{:02X} status={} fused={} rejects={} Y={:.1}\r\n> ",
+                                if read_err { "mag ERR" } else { "mag" },
+                                mx,
+                                my,
+                                mz,
+                                st1,
+                                st2,
                                 st,
                                 ctrl.filter.mag_fused() as u8,
                                 ctrl.filter.mag_reject_count(),
@@ -2921,6 +2947,51 @@ mod app {
                                 cli_tx.flush_blocking();
                                 // SCI reset: 写 AIRCR (同 C NVIC_SystemReset)
                                 cortex_m::peripheral::SCB::sys_reset();
+                            }
+                        }
+                        Some(CliCmd::MagTest) => {
+                            // 磁力计 master 链路现场诊断（只读配置 + 触发一次
+                            // SLV4 读），仅 Disarmed；输出每个 MST_CTRL 变体的
+                            // USER_CTRL / 逐毫秒 MST_STATUS / EXT_SENS_DATA[0]
+                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                                cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
+                            } else {
+                                match imu.magtest(&mut *delay) {
+                                    Ok(res) => {
+                                        for r in res.iter() {
+                                            let mut s = String::<384>::new();
+                                            let _ = write!(
+                                                s,
+                                                "{} mstctrl=0x{:02X} uc=0x{:02X} pm=0x{:02X}/0x{:02X} ipc=0x{:02X} int=0x{:02X} st=[",
+                                                if r.slv0_variant { "SLV0" } else { "SLV4" },
+                                                r.mst_ctrl,
+                                                r.user_ctrl,
+                                                r.pwr[0],
+                                                r.pwr[1],
+                                                r.int_pin_before,
+                                                r.int_status
+                                            );
+                                            for b in r.status.iter() {
+                                                let _ = write!(s, "{:02X} ", b);
+                                            }
+                                            let _ = write!(
+                                                s,
+                                                "] ext0=0x{:02X} slv4ctl=0x{:02X} slv4di=0x{:02X} slv0ctl=0x{:02X} b3=",
+                                                r.ext0,
+                                                r.slv4_ctrl_after,
+                                                r.slv4_di,
+                                                r.slv0_ctrl_after
+                                            );
+                                            for b in r.b3_slv4.iter() {
+                                                let _ = write!(s, "{:02X}", b);
+                                            }
+                                            cli_tx.push_str(s.as_str());
+                                            cli_tx.push_str("\r\n");
+                                        }
+                                        cli_tx.push_str("> ");
+                                    }
+                                    Err(_) => cli_tx.push_str("\r\n[ERR] magtest i2c\r\n> "),
+                                }
                             }
                         }
                         Some(CliCmd::Scan) => {

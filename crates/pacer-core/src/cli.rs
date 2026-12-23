@@ -87,6 +87,8 @@ pub enum CliCmd {
     },
     /// #33：磁力计质量状态查询，命令字 "mag"（上板复核真机读数用）
     Mag,
+    /// 磁力计 master 链路诊断，命令字 "magtest"（见 icm20948::magtest）
+    MagTest,
     /// #53：串口 $PDBG 调试帧开关（None=查询, Some=on/off, hz=帧率 1~50）
     Dbg {
         on: Option<bool>,
@@ -305,6 +307,7 @@ pub fn parse(line: &str) -> Option<CliCmd> {
             }
         }
         "gps" => Some(CliCmd::Gps),
+        "magtest" => Some(CliCmd::MagTest),
         "mag" => Some(CliCmd::Mag),
         "sysinfo" => Some(CliCmd::Sysinfo),
         "mem" => Some(CliCmd::Mem),

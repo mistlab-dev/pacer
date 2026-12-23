@@ -30,6 +30,10 @@ pub const R0_PWR_MGMT_2: u8 = 0x07;
 pub const R0_ACCEL_XOUT_H: u8 = 0x2D;
 pub const R3_EXT_SENS_DATA: u8 = 0x3B; // Bank 0 视图, 复用编号 0x3B
 pub const R0_BANK_SEL: u8 = 0x7F;
+/// Bank0 0x0F = INT_PIN_CFG（bit1 BYPASS_EN：1 时 AUX 总线直通主控）
+pub const R0_INT_PIN_CFG: u8 = 0x0F;
+/// Bank0 0x2C = INT_STATUS
+pub const R0_INT_STATUS: u8 = 0x2C;
 pub const ICM20948_ID: u8 = 0xEA;
 
 /* Bank 2 — 传感器配置 */
@@ -62,6 +66,8 @@ pub const R3_SLV4_ADDR: u8 = 0x13;
 pub const R3_SLV4_REG: u8 = 0x14;
 pub const R3_SLV4_DO: u8 = 0x15;
 pub const R3_SLV4_CTRL: u8 = 0x16;
+/// Bank3 0x17 = I2C_SLV4_DI（SLV4 读回数据）
+pub const R3_SLV4_DI: u8 = 0x17;
 /// SLV4_CTRL bit7 = SLV4_EN：写 1 触发一次事务，传输完成硬件自动清零
 pub const R3_SLV4_CTRL_EN: u8 = 0x80;
 /// MST_STATUS bit5 = SLV4_DONE（事务完成标志，读后自动清除）
@@ -159,6 +165,14 @@ pub struct Icm20948<I2C> {
     gyro_bias: Vec3,
     accel_bias: Vec3,
     ready: bool,
+    /// AK09916 是否在 init 时应答过 master（false = 磁力计缺席，
+    /// 磁数据不可信，但六轴照常工作）
+    mag_present: bool,
+    /// 最后一次 SLV4 事务读到的 MST_STATUS 原始值（诊断用）
+    last_mst_status: u8,
+    /// 最近一拍 AK09916 ST1（bit0 DRDY）/ ST2（bit3 HOFL 溢出）原始值
+    mag_st1: u8,
+    mag_st2: u8,
 }
 
 impl<I2C> Icm20948<I2C>
@@ -174,7 +188,105 @@ where
             gyro_bias: Vec3::ZERO,
             accel_bias: Vec3::ZERO,
             ready: false,
+            mag_present: false,
+            last_mst_status: 0,
+            mag_st1: 0,
+            mag_st2: 0,
         }
+    }
+
+    /// 最近一拍 AK09916 ST1（bit0 DRDY）/ ST2（bit3 HOFL）原始值
+    pub fn mag_st1_st2(&self) -> (u8, u8) {
+        (self.mag_st1, self.mag_st2)
+    }
+
+    /// AK09916 是否在 init 时应答过 master
+    pub fn mag_present(&self) -> bool {
+        self.mag_present
+    }
+
+    /// 最后一次 SLV4 事务的 MST_STATUS 原始值（bit5 DONE / bit4 NACK /
+    /// bit3 LOST_ARB；0 = 事务始终没完成）
+    pub fn last_mst_status(&self) -> u8 {
+        self.last_mst_status
+    }
+
+    /// 磁力计 master 链路现场诊断（CLI `magtest`）：对 I2C_MST_CTRL 的两种
+    /// 取值（0x87 官方 eMD / 0x07 SparkFun）各做一次「复位 master → 使能 →
+    /// SLV4 读 AK WIA1」，逐毫秒记录 MST_STATUS。返回每个变体的
+    /// USER_CTRL 读回值、状态序列和 EXT_SENS_DATA[0]（读到 0x48 = AK 活着）。
+    /// 结束后关 SLV4 并复位 master，不留后台事务。
+    /// 磁力计 master 链路现场诊断（CLI `magtest`）：I2C_MST_CTRL 取 SparkFun
+    /// 实测值 0x17（CLK=7 | NSR bit4），强制 INT_PIN_CFG.BYPASS_EN=0，对两条
+    /// 通路各测一次：① SLV4 手工单事务读 AK WIA1；② SLV0 采样驱动自动读 WIA1
+    /// （每个 sample 发一次）。逐毫秒记录 MST_STATUS。同时回读 PWR_MGMT_1/2、
+    /// INT_PIN_CFG、INT_STATUS 与 Bank3 SLV4 寄存器组，核对写入是否真正落地。
+    /// 返回每个变体的 USER_CTRL 读回值、状态序列和 EXT_SENS_DATA[0]
+    /// （0x48 = AK 应答）。结束后关 SLV0/SLV4 并复位 master。
+    pub fn magtest(&mut self, delay: &mut impl DelayUs) -> Result<[MagTestResult; 2], IcmError> {
+        let mut out = [MagTestResult::default(); 2];
+        for (i, use_slv0) in [false, true].iter().enumerate() {
+            let r = &mut out[i];
+            r.mst_ctrl = 0x17;
+            r.slv0_variant = *use_slv0;
+            self.select_bank(3)?;
+            self.write_reg(R3_I2C_MST_CTRL, 0x17)?;
+            // 关掉所有自动事务与 SLV4，保证从干净状态开始
+            for reg in [R3_SLV0_CTRL, R3_SLV1_CTRL, 0x0D, 0x11, R3_SLV4_CTRL] {
+                self.write_reg(reg, 0x00)?;
+            }
+            self.select_bank(0)?;
+            // 读回电源/中断配置，并强制清 BYPASS_EN（bit1；为 1 时 AUX 总线
+            // 直通主控，master 被旁路）
+            r.pwr[0] = self.read_reg(R0_PWR_MGMT_1)?;
+            r.pwr[1] = self.read_reg(R0_PWR_MGMT_2)?;
+            let ipc = self.read_reg(R0_INT_PIN_CFG)?;
+            r.int_pin_before = ipc;
+            self.write_reg(R0_INT_PIN_CFG, ipc & !0x02)?;
+            // 复位 master 后重新使能（有些批次 MST_RST 会连带清 MST_EN）
+            let mut uc = self.read_reg(R0_USER_CTRL)?;
+            self.write_reg(R0_USER_CTRL, uc | R0_USER_CTRL_I2C_MST_RST)?;
+            delay.delay_us(10_000);
+            uc = self.read_reg(R0_USER_CTRL)?;
+            self.write_reg(R0_USER_CTRL, uc | R0_USER_CTRL_I2C_MST_EN)?;
+            delay.delay_us(10_000);
+            r.user_ctrl = self.read_reg(R0_USER_CTRL)?;
+            // 触发事务
+            self.select_bank(3)?;
+            if *use_slv0 {
+                self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?; // read
+                self.write_reg(R3_SLV0_REG, AK_WIA1)?;
+                self.write_reg(R3_SLV0_CTRL, 0x80 | 1)?; // EN, 1 byte
+            } else {
+                self.write_reg(R3_SLV4_ADDR, AK_ADDR | 0x80)?;
+                self.write_reg(R3_SLV4_REG, AK_WIA1)?;
+                self.write_reg(R3_SLV4_CTRL, R3_SLV4_CTRL_EN)?;
+            }
+            self.select_bank(0)?;
+            for s in r.status.iter_mut() {
+                delay.delay_us(1_000);
+                *s = self.read_reg(R0_I2C_MST_STATUS)?;
+            }
+            r.ext0 = self.read_reg(R3_EXT_SENS_DATA)?;
+            r.int_status = self.read_reg(R0_INT_STATUS)?;
+            // 回读 Bank3：核对 SLV4 寄存器写入是否落地 + SLV0/SLV4_EN 是否被取走
+            self.select_bank(3)?;
+            let mut b3 = [0xFFu8; 5];
+            if self.read_regs(R3_SLV4_ADDR, &mut b3).is_ok() {
+                r.b3_slv4 = b3;
+            }
+            r.slv4_ctrl_after = r.b3_slv4[3];
+            r.slv4_di = r.b3_slv4[4];
+            r.slv0_ctrl_after = self.read_reg(R3_SLV0_CTRL)?;
+            // 收尾：关 SLV0/SLV4、复位 master，避免后台事务
+            self.write_reg(R3_SLV0_CTRL, 0x00)?;
+            self.write_reg(R3_SLV4_CTRL, 0x00)?;
+            self.select_bank(0)?;
+            let uc = self.read_reg(R0_USER_CTRL)?;
+            self.write_reg(R0_USER_CTRL, uc | R0_USER_CTRL_I2C_MST_RST)?;
+        }
+        self.select_bank(0)?;
+        Ok(out)
     }
 
     fn write_reg(&mut self, reg: u8, val: u8) -> Result<(), IcmError> {
@@ -196,70 +308,27 @@ where
         self.write_reg(R0_BANK_SEL, (bank << 4) & 0xF0)
     }
 
-    /* ---- SLV4 单事务通道（官方 eMD 访问 AK09916 的方式）----
-     * SLV4 每次 SLV4_EN 写 1 触发一次真实传输，完成硬件自动清 EN 并
-     * 置 MST_STATUS.SLV4_DONE（读后自清）。与 SLV0/SLV1 自动事务不同，
-     * SLV4 是同步可核对的，所以上电/复位/单寄存器访问都走它。 */
+    /* ---- SLV1 单次写（复位 AK09916）----
+     * 【2026-12-23 实测】本板 SLV4 手工单事务从不被 master 取走，所有对
+     * AK09916 的访问一律走采样驱动的 SLV0（读）/SLV1（写）：配置后等
+     * ≥1 个 sample 周期，由硬件在每个 sample 自动完成一次事务。 */
 
-    /// 等待 SLV4 事务完成（MST_STATUS bit5 SLV4_DONE，读后自动清除）。
-    /// `delay` 用于 1ms 间隔轮询；`tries` 次仍未完成按总线错误处理。
-    fn slv4_wait_done(&mut self, delay: &mut impl DelayUs, tries: u32) -> Result<(), IcmError> {
-        self.select_bank(0)?;
-        for _ in 0..tries {
-            delay.delay_us(1_000);
-            let st = self.read_reg(R0_I2C_MST_STATUS)?;
-            if st & R3_MST_STATUS_SLV4_DONE != 0 {
-                if st & R3_MST_STATUS_SLV4_NACK != 0 {
-                    return Err(IcmError::I2c); // AK09916 没应答
-                }
-                return Ok(());
-            }
+    /// SLV1 单次写 AK09916 一个寄存器（CNTL3=1 软复位）。写完关 SLV1。
+    fn ak09916_reset_via_slv1(&mut self, delay: &mut impl DelayUs) {
+        let cfg = self
+            .select_bank(3)
+            .and_then(|()| self.write_reg(R3_SLV1_ADDR, AK_ADDR)) // write
+            .and_then(|()| self.write_reg(R3_SLV1_REG, AK_CNTL3))
+            .and_then(|()| self.write_reg(R3_SLV1_DO, 0x01))
+            .and_then(|()| self.write_reg(R3_SLV1_CTRL, 0x81)); // 1 byte, enable
+        if cfg.is_ok() {
+            // 等 ≥1 个 sample 让事务真正发出（400Hz 采样 → 2.5ms，留裕量）
+            delay.delay_us(10_000);
+            let _ = self.write_reg(R3_SLV1_CTRL, 0x00);
         }
-        Err(IcmError::I2c) // 事务始终没完成
     }
 
-    /// SLV4 写 AK09916 一个寄存器（addr 已在构造时绑定）
-    fn ak09916_write_reg_via_slv4(
-        &mut self,
-        reg: u8,
-        val: u8,
-        delay: &mut impl DelayUs,
-    ) -> Result<(), IcmError> {
-        self.select_bank(3)?;
-        self.write_reg(R3_SLV4_ADDR, AK_ADDR)?; // write
-        self.write_reg(R3_SLV4_REG, reg)?;
-        self.write_reg(R3_SLV4_DO, val)?;
-        self.write_reg(R3_SLV4_CTRL, R3_SLV4_CTRL_EN)?;
-        self.slv4_wait_done(delay, 10)
-    }
-
-    /// SLV4 复位 AK09916（CNTL3=1；官方 resetMag）
-    fn ak09916_reset_via_slv4(&mut self, delay: &mut impl DelayUs) -> Result<(), IcmError> {
-        // 复位写可能因 AK 不应答而 NACK——这不算致命，后面 WIA
-        // 探测才是判据，所以错误在这里吞掉。
-        let _ = self.ak09916_write_reg_via_slv4(AK_CNTL3, 0x01, delay);
-        Ok(())
-    }
-
-    /// SLV4 单事务读 AK09916 WIA1/WIA2 并核对（init 用，可重试）。
-    /// 返回 Ok 表示 AK09916 在 master 后面活着（无论 ID 值是多少，
-    /// ID 值核对由调用方/verify_mag_id 负责——这里只判应答性）。
-    fn probe_mag_id_slv4(&mut self, delay: &mut impl DelayUs) -> Result<(), IcmError> {
-        // WIA1: SLV4 读 1 字节 → EXT_SENS_DATA[0]
-        self.select_bank(3)?;
-        self.write_reg(R3_SLV4_ADDR, AK_ADDR | 0x80)?; // read
-        self.write_reg(R3_SLV4_REG, AK_WIA1)?;
-        self.write_reg(R3_SLV4_CTRL, R3_SLV4_CTRL_EN)?;
-        self.slv4_wait_done(delay, 10)?;
-        self.select_bank(0)?;
-        let _ = self.read_reg(R3_EXT_SENS_DATA)?; // 数据读不读不影响判据
-        // WIA2 同理（两次事务都通才认为 master→AK 链路活）
-        self.select_bank(3)?;
-        self.write_reg(R3_SLV4_REG, AK_WIA2)?;
-        self.write_reg(R3_SLV4_CTRL, R3_SLV4_CTRL_EN)?;
-        self.slv4_wait_done(delay, 10)?;
-        Ok(())
-    }
+    /// SLV0 读 AK09916 WIA1/WIA2 并核对（init 用，可重试）。
 
     /// 对应 C `icm_init` — 软复位 → ID 校验 → Bank2 配置 → Bank3 磁力计 → 启用
     pub fn init(
@@ -322,20 +391,18 @@ where
 
         /* 4. 磁力计 (AK09916 经 ICM 的 I2C master)
          *
-         * 官方 eMD / SparkFun 流程（2026-12-22 按官方逐条对齐重写）：
-         *   a. 配 master 时钟 → b. USER_CTRL 置 I2C_MST_EN →
-         *   c. SLV4 软复位 AK09916（CNTL3=1，官方 resetMag）→
-         *   d. SLV4 单事务读 WIA 确认 AK 已应答，失败则 I2C_MST_RST
-         *      复位 master 后重试（官方注释：ICM 软复位后 AK 可能停止
-         *      应答 master，必须 MST_RST + 重试）→
-         *   e. SLV4 单事务写 CNTL2=连续测量模式（此刻才真正点亮 AK）→
-         *   f. 配 SLV0/SLV1 自动事务（DO 必须写各自的 DO 寄存器）。
-         * 旧实现直接配 SLV0/SLV1 盲等自动事务，AK 处于 power-down 时
-         * 首次 NACK 就永远停在死模式。 */
+         * 【2026-12-23 上板实测修正】GY-ICM20948V2 模块上 SLV4 手工单事务
+         * 从不被 master 取走（两块模块一致：SLV4_EN 永不清零、MST_STATUS
+         * 恒 0），而 SLV0 采样驱动事务能稳定读回 WIA1=0x48。因此全部改走
+         * 采样驱动通道：
+         *   a. MST_CTRL=0x17（SparkFun 实测值，CLK=7 | NSR）→
+         *   b. USER_CTRL 置 I2C_MST_EN →
+         *   c. SLV1 单次写 CNTL3=1 软复位 AK09916 →
+         *   d. SLV0 读 WIA1/WIA2 核对 0x48/0x09，失败则 I2C_MST_RST
+         *      复位 master 后重试 →
+         *   e. 恢复 SLV0 读 ST1 起 9 字节 + SLV1 每 sample 写 CNTL2。 */
         self.select_bank(3)?;
-        // I2C_MST_CTRL：官方值 CLK=7(400kHz)|P_NSR=1（多主机读下
-        // 再启动）。旧值 0x17 丢了 P_NSR 位，这里按官方 0x87。
-        self.write_reg(R3_I2C_MST_CTRL, 0x87)?;
+        self.write_reg(R3_I2C_MST_CTRL, 0x17)?;
         // 先停掉自动通道，配置期间不应有后台事务
         self.write_reg(R3_SLV0_CTRL, 0x00)?;
         self.write_reg(R3_SLV1_CTRL, 0x00)?;
@@ -345,17 +412,19 @@ where
         self.select_bank(0)?;
         let uc = self.read_reg(R0_USER_CTRL)?;
         self.write_reg(R0_USER_CTRL, uc | R0_USER_CTRL_I2C_MST_EN)?;
-
-        // c+d. SLV4 复位 AK09916 → WIA 确认（带 MST_RST 重试）
         delay.delay_us(50_000);
+
+        // c+d. SLV1 复位 AK09916 → SLV0 读 WIA 核对（带 MST_RST 重试）
         let mut mag_up = false;
         for _attempt in 0..3 {
-            self.ak09916_reset_via_slv4(delay)?;
-            // 复位后等 AK09916 自己起来（数据手册 ~100µs 级，留裕量）
+            self.ak09916_reset_via_slv1(delay);
+            // 复位后等 AK09916 自己起来
             delay.delay_us(10_000);
-            if self.probe_mag_id_slv4(delay).is_ok() {
-                mag_up = true;
-                break;
+            if let Ok(ids) = self.probe_mag_id(delay) {
+                if ids == [AK09916_ID, AK09916_ID2] {
+                    mag_up = true;
+                    break;
+                }
             }
             // 官方恢复路径：ICM 软复位后 AK 可能停止应答 master →
             // I2C_MST_RST 复位 master 子模块后重试
@@ -369,26 +438,19 @@ where
             delay.delay_us(10_000);
         }
         if !mag_up {
+            // 磁力计缺席不阻断启动：六轴照常工作，磁数据标记为不可用。
+            // 失败原因看 last_mst_status（bit0 NACK=AK 不应答 / 0=没读到 ID）。
+            // 自动通道保持关闭，避免 SLV0 在后台持续对 AK 发 NACK 事务
+            self.select_bank(3)?;
+            self.write_reg(R3_SLV0_CTRL, 0x00)?;
+            self.write_reg(R3_SLV1_CTRL, 0x00)?;
             self.select_bank(0)?;
-            return Err(IcmError::I2c);
+            self.mag_present = false;
+        } else {
+            self.mag_present = true;
+            // e. 常规自动事务配置（SLV0 读 ST1..ST2；SLV1 单次写 CNTL2）
+            self.restore_mag_config(delay)?;
         }
-
-        // e. SLV4 写 CNTL2 = 0x02（连续测量模式 2，100Hz）
-        self.ak09916_write_reg_via_slv4(AK_CNTL2, 0x02, delay)?;
-        delay.delay_us(1_000);
-
-        // f. Bank 3: 自动事务配置
-        self.select_bank(3)?;
-        self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?; // read
-        self.write_reg(R3_SLV0_REG, AK_ST1)?;
-        self.write_reg(R3_SLV0_CTRL, 0x89)?; // 9 bytes, enable
-        self.write_reg(R3_SLV1_ADDR, AK_ADDR)?; // write
-        self.write_reg(R3_SLV1_REG, AK_CNTL2)?;
-        // 关键修复：CNTL2 的模式字节必须进 SLV1 自己的 DO(0x0A)。
-        // 旧代码写 SLV0_DO(0x06)——SLV1 发出去的是 0x0A 默认值 0x00
-        // （power-down），AK09916 从未进入连续测量，磁数据恒零。
-        self.write_reg(R3_SLV1_DO, 0x02)?; // CNTL2=0x02: 连续测量模式 2
-        self.write_reg(R3_SLV1_CTRL, 0x81)?; // 1 byte, enable
 
         /* 5. Bank 0: 启用 */
         self.select_bank(0)?;
@@ -419,12 +481,18 @@ where
 
         out.temperature = to_i16(raw[12], raw[13]) as f32 / 333.87 + 21.0;
 
-        /* 磁力计 */
+        /* 磁力计：SLV0 从 AK09916 ST1(0x10) 起读 9 字节，
+         * EXT_SENS_DATA[0..9] = [ST1, HXL, HXH, HYL, HYH, HZL, HZH, TMPS, ST2]
+         * 【2026-12-23 上板实测修正】旧实现把 [0] 当 HXL，整体错位一字节
+         * （读出来是 (HXL<<8|ST1) 这种垃圾值，模长恒超范围被融合层拒绝）。
+         * AK09916 数据寄存器为小端：高字节在 +1。 */
         let mut mag = [0u8; 9];
         if self.read_regs(R3_EXT_SENS_DATA, &mut mag).is_ok() {
-            out.mag.x = to_i16(mag[1], mag[0]) as f32; // AK09916 小端 (HXL, HXH)
-            out.mag.y = to_i16(mag[3], mag[2]) as f32;
-            out.mag.z = to_i16(mag[5], mag[4]) as f32;
+            self.mag_st1 = mag[0];
+            self.mag_st2 = mag[8];
+            out.mag.x = to_i16(mag[2], mag[1]) as f32; // HXH,HXL
+            out.mag.y = to_i16(mag[4], mag[3]) as f32; // HYH,HYL
+            out.mag.z = to_i16(mag[6], mag[5]) as f32; // HZH,HZL
         }
 
         Ok(())
@@ -526,7 +594,7 @@ where
     pub fn read_mag_id(&mut self, delay: &mut impl DelayUs) -> Result<[u8; 2], IcmError> {
         let probe = self.probe_mag_id(delay);
         // 无条件恢复常规磁力计配置（成功失败都做）。
-        let restored = self.restore_mag_config();
+        let restored = self.restore_mag_config(delay);
         match probe {
             // 探测错误优先返回（比恢复错误信息量更大）
             Err(e) => Err(e),
@@ -547,12 +615,14 @@ where
             self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?;
             self.write_reg(R3_SLV0_REG, *reg)?;
             self.write_reg(R3_SLV0_CTRL, 0x81)?; // 1 byte, enable
-            delay.delay_us(1_000);
+            // 等 ≥1 个 sample 让 SLV0 事务真正发出（实测 1ms 偶尔还没更新）
+            delay.delay_us(10_000);
             self.select_bank(0)?;
             ids[i] = self.read_reg(R3_EXT_SENS_DATA)?;
             // NACK 检查：Bank0 0x17 bit0 = SLV0（AK09916）NACK
             // （读后自动清除，不需要写）
             let st = self.read_reg(R0_I2C_MST_STATUS)?;
+            self.last_mst_status = st;
             if st & I2C_MST_STATUS_SLV0_NACK != 0 {
                 return Err(IcmError::I2c);
             }
@@ -562,17 +632,25 @@ where
 
     /// 恢复 init 里的常规磁力计配置（Bank3 的 SLV0 读 ST1 起 9 字节），
     /// 结束时切回 Bank 0（`read()` 依赖 bank 0 已选定）。
-    fn restore_mag_config(&mut self) -> Result<(), IcmError> {
+    ///
+    /// 【2026-12-23 上板实测修正】AK09916 的连续测量模式由 SLV1 **只写一次**
+    /// CNTL2，然后关掉 SLV1。旧实现让 SLV1 每个采样周期（400Hz）都重写
+    /// CNTL2，测量每 2.5ms 被重启一次、永远完不成（100Hz 模式一轮 ~10ms），
+    /// 表现为 ST1.DRDY 恒 0、读数冻结被融合层判 stale。
+    fn restore_mag_config(&mut self, delay: &mut impl DelayUs) -> Result<(), IcmError> {
         self.select_bank(3)?;
         self.write_reg(R3_SLV0_CTRL, 0x00)?;
         self.write_reg(R3_SLV0_ADDR, AK_ADDR | 0x80)?;
         self.write_reg(R3_SLV0_REG, AK_ST1)?;
         self.write_reg(R3_SLV0_CTRL, 0x89)?; // 9 bytes, enable
+        // SLV1 单次写 CNTL2=连续测量模式 2（100Hz）：等 ≥1 个采样周期
+        // 让事务发出，再关 SLV1。模式字节必须进 SLV1 自己的 DO(0x0A)。
         self.write_reg(R3_SLV1_ADDR, AK_ADDR)?;
         self.write_reg(R3_SLV1_REG, AK_CNTL2)?;
-        // SLV1（写 CNTL2）的模式字节必须进 SLV1 自己的 DO(0x0A)
-        self.write_reg(R3_SLV1_DO, 0x02)?; // CNTL2=0x02: 连续测量模式 2
+        self.write_reg(R3_SLV1_DO, 0x02)?;
         self.write_reg(R3_SLV1_CTRL, 0x81)?; // 1 byte, enable
+        delay.delay_us(10_000);
+        self.write_reg(R3_SLV1_CTRL, 0x00)?;
         self.select_bank(0)?;
         Ok(())
     }
@@ -664,6 +742,37 @@ where
     }
 }
 
+/// `magtest` 单个变体的读回（见 `Icm20948::magtest`）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MagTestResult {
+    /// 本次用的 I2C_MST_CTRL 值
+    pub mst_ctrl: u8,
+    /// false = SLV4 单事务变体；true = SLV0 采样驱动变体
+    pub slv0_variant: bool,
+    /// 触发前 USER_CTRL 读回值（bit5 必须为 1 = I2C_MST_EN）
+    pub user_ctrl: u8,
+    /// 触发后逐毫秒 MST_STATUS（bit5 SLV4_DONE / bit4 SLV4_NACK /
+    /// bit0 SLV0 NACK）
+    pub status: [u8; 10],
+    /// EXT_SENS_DATA[0]：读回的 AK WIA1，0x48 = AK 应答
+    pub ext0: u8,
+    /// 触发后 SLV4_CTRL 读回：0x00 = master 已接走事务；0x80 = 没接走
+    pub slv4_ctrl_after: u8,
+    /// 触发后 SLV4_DI 读回
+    pub slv4_di: u8,
+    /// 触发后 SLV0_CTRL 读回（SLV0 变体应保持 0x81）
+    pub slv0_ctrl_after: u8,
+    /// [PWR_MGMT_1, PWR_MGMT_2] 读回
+    pub pwr: [u8; 2],
+    /// 触发前 INT_PIN_CFG 读回（bit1 = BYPASS_EN）
+    pub int_pin_before: u8,
+    /// 触发后 INT_STATUS 读回（bit0 .. bit3 = 各轴数据就绪）
+    pub int_status: u8,
+    /// Bank3 0x13..0x17 读回：[SLV4_ADDR, SLV4_REG, SLV4_DO, SLV4_CTRL, SLV4_DI]
+    /// （0xFF = 读失败）
+    pub b3_slv4: [u8; 5],
+}
+
 /// `mag_diag` 读回的寄存器快照（0xFF = 该寄存器读失败）
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MagDiag {
@@ -721,11 +830,13 @@ mod tests {
         /// 三审阻断项 3：原 mock 单值寄存器让 WIA1/WIA2 两次读同值，
     /// 成功路径断言不了）
         ext_by_slv_reg: RefCell<BTreeMap<u8, u8>>,
-        /// SLV4 事务应答模拟：>0 = 接下来这么多事务 NACK（模拟 AK
-        /// 停止应答），每用掉一次减一；归零后恢复应答（DONE 置位）
-        slv4_nack_left: Cell<u32>,
-        /// SLV4 事务是否曾成功过（init 重试环退出判据用）
-        slv4_ever_ok: Cell<bool>,
+        /// SLV0 事务应答模拟：>0 = 接下来这么多事务 NACK（模拟 AK
+        /// 停止应答），每用掉一次减一；归零后恢复应答
+        slv0_nack_left: Cell<u32>,
+        /// 最近一次 SLV0 事务是否 NACK（NACK 时 EXT_SENS_DATA 不更新）
+        slv0_last_nack: Cell<bool>,
+        /// SLV0 事务是否曾成功过（init 重试环退出判据用）
+        slv0_ever_ok: Cell<bool>,
     }
 
     impl Default for MockI2c {
@@ -741,8 +852,9 @@ mod tests {
                 ext_by_slv_reg: RefCell::new(BTreeMap::new()),
                 // 默认模拟"AK09916 在 master 后面正常应答"——绝大多数
                 // 用例走 init 成功路径；NACK 用例显式 set 次数。
-                slv4_nack_left: Cell::new(0),
-                slv4_ever_ok: Cell::new(false),
+                slv0_nack_left: Cell::new(0),
+                slv0_last_nack: Cell::new(false),
+                slv0_ever_ok: Cell::new(false),
             }
         }
     }
@@ -764,21 +876,21 @@ mod tests {
             if self.bank.get() == 3 && reg == R3_SLV0_REG {
                 self.slv0_reg.set(val);
             }
-            if self.bank.get() == 3 && reg == R3_SLV4_CTRL && val & R3_SLV4_CTRL_EN != 0 {
-                // 模拟硬件：EN 写入 → 事务完成置 DONE；前 slv4_nack_left
-                // 次事务 NACK（模拟 AK 停止应答），之后恢复应答
-                let nack = self.slv4_nack_left.get() > 0;
+            if self.bank.get() == 3 && reg == R3_SLV0_CTRL && val & 0x80 != 0 {
+                // 模拟硬件（采样驱动事务）：SLV0 使能后每个 sample 读一次；
+                // 前 slv0_nack_left 次事务 NACK（模拟 AK 停止应答），
+                // 之后恢复应答并把 AK 寄存器值放到 EXT_SENS_DATA[0]
+                let nack = self.slv0_nack_left.get() > 0;
+                self.slv0_last_nack.set(nack);
                 if nack {
-                    self.slv4_nack_left.set(self.slv4_nack_left.get() - 1);
+                    self.slv0_nack_left.set(self.slv0_nack_left.get().saturating_sub(1));
                 } else {
-                    self.slv4_ever_ok.set(true);
+                    self.slv0_ever_ok.set(true);
                 }
-                let st = if nack {
-                    R3_MST_STATUS_SLV4_DONE | R3_MST_STATUS_SLV4_NACK
-                } else {
-                    R3_MST_STATUS_SLV4_DONE
-                };
-                self.regs.borrow_mut().insert((0, R0_I2C_MST_STATUS), st);
+                self.regs.borrow_mut().insert(
+                    (0, R0_I2C_MST_STATUS),
+                    if nack { I2C_MST_STATUS_SLV0_NACK } else { 0 },
+                );
             }
             self.log.borrow_mut().push((self.bank.get(), reg, val));
             self.regs.borrow_mut().insert((self.bank.get(), reg), val);
@@ -792,7 +904,7 @@ mod tests {
             self.read_log.borrow_mut().push((bank, reg));
             let regs = self.regs.borrow();
             for (i, b) in buf.iter_mut().enumerate() {
-                if i == 0 && bank == 0 && reg == R3_EXT_SENS_DATA {
+                if i == 0 && bank == 0 && reg == R3_EXT_SENS_DATA && !self.slv0_last_nack.get() {
                     // EXT_SENS_DATA 首字节 = SLV0 当前指向的 AK09916 寄存器值
                     if let Some(v) = self.ext_by_slv_reg.borrow().get(&self.slv0_reg.get()) {
                         *b = *v;
@@ -810,9 +922,12 @@ mod tests {
         fn delay_us(&mut self, _us: u32) {}
     }
 
+    /// 默认 mock：ICM 应答 + AK09916 经 SLV0 正常应答（WIA1/WIA2 正确）
     fn mock_with_id() -> MockI2c {
         let m = MockI2c::default();
         m.regs.borrow_mut().insert((0, R0_WHO_AM_I), ICM20948_ID);
+        m.ext_by_slv_reg.borrow_mut().insert(AK_WIA1, AK09916_ID);
+        m.ext_by_slv_reg.borrow_mut().insert(AK_WIA2, AK09916_ID2);
         m
     }
 
@@ -839,8 +954,9 @@ mod tests {
         assert_eq!(find(0, R0_PWR_MGMT_2), Some(0x00));
         // USER_CTRL：读改写只置 I2C_MST_EN 位（官方写法，不整字节盲写）
         assert_eq!(find(0, R0_USER_CTRL), Some(R0_USER_CTRL_I2C_MST_EN));
-        // 官方值 CLK=7|P_NSR=1
-        assert_eq!(find(3, R3_I2C_MST_CTRL), Some(0x87));
+        // 2026-12-23 实测：SLV4 单事务在本模块上不工作，全部走 SLV0/SLV1；
+        // MST_CTRL 取 SparkFun 实测值 0x17
+        assert_eq!(find(3, R3_I2C_MST_CTRL), Some(0x17));
         assert_eq!(find(3, R3_SLV0_ADDR), Some(AK_ADDR | 0x80));
         assert_eq!(find(3, R3_SLV0_REG), Some(AK_ST1));
         assert_eq!(find(3, R3_SLV0_CTRL), Some(0x89));
@@ -854,22 +970,24 @@ mod tests {
             None,
             "SLV0 是读事务，不该被写 DO（旧 bug：写错寄存器）"
         );
-        assert_eq!(find(3, R3_SLV1_CTRL), Some(0x81));
-        // 磁力计上电流程：SLV4 复位 AK09916（CNTL3=1）+ SLV4 写 CNTL2
+        // SLV1 单次写 CNTL2 后必须关闭（每 sample 重写会重启测量）
         assert!(
-            log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV4_REG && *v == AK_CNTL3),
-            "init 必须经 SLV4 复位 AK09916"
+            log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV1_CTRL && *v == 0x81),
+            "SLV1 应曾使能写 CNTL2"
         );
+        assert_eq!(find(3, R3_SLV1_CTRL), Some(0x00), "SLV1 单次写完应关闭");
+        // 磁力计上电流程：经 SLV1 写 CNTL3=1 复位 AK09916
         assert!(
-            log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV4_DO && *v == 0x01),
-            "CNTL3 复位值 0x01"
+            log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV1_REG && *v == AK_CNTL3)
+                && log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV1_DO && *v == 0x01),
+            "init 必须经 SLV1 复位 AK09916（CNTL3=1）"
         );
+        // 不再使用 SLV4（本模块上 SLV4_EN 从不被取走）
         assert!(
-            log.iter()
-                .any(|(b, r, v)| *b == 3 && *r == R3_SLV4_REG && *v == AK_CNTL2)
-                && log.iter().any(|(b, r, v)| *b == 3 && *r == R3_SLV4_DO && *v == 0x02),
-            "init 必须经 SLV4 写 CNTL2 连续测量模式"
+            !log.iter().any(|(b, r, _)| *b == 3 && *r == R3_SLV4_CTRL),
+            "init 不应再写 SLV4_CTRL"
         );
+        assert!(icm.mag_present(), "mock AK 应答时 mag_present 必须为 true");
         // accel 400Hz: a_div = 1125/400 - 1 = 1 → SMPLRT_2 = 0x01
         assert_eq!(find(2, R2_ACCEL_SMPLRT_2), Some(0x01));
         // ±8g → a_fs=2 → (2<<1)|0x01 = 0x05
@@ -991,7 +1109,7 @@ mod tests {
         assert_eq!(last(3, R3_SLV0_CTRL), Some(0x89), "SLV0 应回到 9 字节");
         assert_eq!(last(3, R3_SLV1_REG), Some(AK_CNTL2), "SLV1 应回到写 CNTL2");
         assert_eq!(last(3, R3_SLV1_DO), Some(0x02), "CNTL2 模式字节应进 SLV1_DO(0x0A)");
-        assert_eq!(last(3, R3_SLV1_CTRL), Some(0x81), "SLV1 应回到 1 字节使能");
+        assert_eq!(last(3, R3_SLV1_CTRL), Some(0x00), "SLV1 单次写 CNTL2 后应关闭");
         // 恢复流程最后一步是 select_bank(0)
         let bank_last = log.iter().rev().find(|(_, r, _)| *r == R0_BANK_SEL);
         if let Some((_, _, v)) = bank_last {
@@ -1035,8 +1153,8 @@ mod tests {
         let mock = mock_with_id();
         let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        icm.i2c.ext_by_slv_reg.borrow_mut().remove(&AK_WIA1); // WIA1 未映射
         set_ext(&icm, AK_WIA2, AK09916_ID2);
-        // WIA1 未映射 → 0x00；WIA2 → 0x09（证明两次读走的是不同寄存器）
         assert_eq!(icm.read_mag_id(&mut NoDelay), Ok([0x00, AK09916_ID2]));
     }
 
@@ -1075,6 +1193,7 @@ mod tests {
         let mock = mock_with_id();
         let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        icm.i2c.ext_by_slv_reg.borrow_mut().clear();
         assert_eq!(icm.verify_mag_id(&mut NoDelay), Err(IcmError::BadMagId(0x00)));
     }
 
@@ -1087,7 +1206,7 @@ mod tests {
         let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
         set_ext(&icm, AK_WIA1, 0xFF); // AK09916 没应答时 EXT_SENS_DATA 是垃圾
-        icm.i2c.regs.borrow_mut().insert((0, R0_I2C_MST_STATUS), I2C_MST_STATUS_SLV0_NACK);
+        icm.i2c.slv0_nack_left.set(1); // 第一次 SLV0 事务（WIA1）NACK
         assert_eq!(icm.read_mag_id(&mut NoDelay), Err(IcmError::I2c));
         // 三审非阻塞建议（2026-12-21）：出错也必须恢复常规 9 字节配置并切回 Bank0
         assert_restored_to_regular(&icm);
@@ -1117,11 +1236,11 @@ mod tests {
     /// AK09916 偶发不应答（官方注释：ICM 软复位后 AK 可能停止应答
     /// master）→ init 的 SLV4 探测先失败，走 I2C_MST_RST 复位 master
     /// 后重试，之后应答成功 → init 整体 Ok，且确实发过 MST_RST。
-    /// mock：SLV4 前 2 次事务（复位 CNTL3 + WIA1 探测）NACK，之后恢复。
+    /// mock：SLV0 第 1 次事务（WIA1 探测）NACK，之后恢复。
     #[test]
     fn init_mag_recovers_after_mst_rst() {
         let mock = mock_with_id();
-        mock.slv4_nack_left.set(2);
+        mock.slv0_nack_left.set(1);
         let mut icm = Icm20948::new(mock);
         assert!(icm.init(&mut NoDelay, 400, 8, 1000).is_ok(), "重试后应成功");
         // 重试环确实触发过 I2C_MST_RST
@@ -1131,17 +1250,25 @@ mod tests {
                 .any(|(b, r, v)| *b == 0 && *r == R0_USER_CTRL && v & R0_USER_CTRL_I2C_MST_RST != 0),
             "首次探测 NACK 后必须走 MST_RST 恢复"
         );
-        assert!(icm.i2c.slv4_ever_ok.get());
+        assert!(icm.i2c.slv0_ever_ok.get());
+        assert!(icm.mag_present());
     }
 
-    /// AK09916 始终不应答 → init 必须报错（I2c），而不是假装成功。
-    /// 这是"磁力计没接/地址错"的正确失败形态。
+    /// AK09916 始终不应答 → init 不再阻断（六轴照常），但 mag_present=false、
+    /// last_mst_status 记下 NACK 位；磁力计自动事务通道不得被配置
+    /// （否则 SLV0/SLV1 会在后台持续 NACK）。
     #[test]
-    fn init_mag_dead_fails() {
+    fn init_mag_dead_degrades() {
         let mock = mock_with_id();
-        mock.slv4_nack_left.set(u32::MAX);
+        mock.slv0_nack_left.set(u32::MAX);
         let mut icm = Icm20948::new(mock);
-        assert_eq!(icm.init(&mut NoDelay, 400, 8, 1000), Err(IcmError::I2c));
+        assert!(icm.init(&mut NoDelay, 400, 8, 1000).is_ok(), "磁力计缺席不应阻断六轴");
+        assert!(!icm.mag_present(), "AK 不应答时 mag_present 必须为 false");
+        assert!(
+            icm.last_mst_status() & I2C_MST_STATUS_SLV0_NACK != 0,
+            "last_mst_status 应保留 NACK 位，实际 0x{:02x}",
+            icm.last_mst_status()
+        );
         // 重试环确实跑满（每次带 MST_RST 恢复动作）
         let log = icm.i2c.log.borrow().clone();
         let rst_writes = log
@@ -1149,7 +1276,16 @@ mod tests {
             .filter(|(b, r, v)| *b == 0 && *r == R0_USER_CTRL && v & R0_USER_CTRL_I2C_MST_RST != 0)
             .count();
         assert!(rst_writes >= 2, "重试环应触发 I2C_MST_RST，实际 {}", rst_writes);
-        assert!(!icm.is_ready());
+        assert!(icm.is_ready(), "六轴应正常可用");
+        // 磁力计自动通道保持关闭
+        let find = |bank: u8, reg: u8| -> Option<u8> {
+            log.iter()
+                .filter(|(b, r, _)| *b == bank && *r == reg)
+                .last()
+                .map(|(_, _, v)| *v)
+        };
+        assert_eq!(find(3, R3_SLV0_CTRL), Some(0x00), "SLV0 应保持关闭");
+        assert_eq!(find(3, R3_SLV1_CTRL), Some(0x00), "SLV1 应保持关闭");
     }
 
     #[test]
@@ -1158,15 +1294,24 @@ mod tests {
         let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
 
-        // EXT_SENS_DATA (0x3B) AK09916 HXL/HXH 小端: x = 0x01FF = 511
+        // EXT_SENS_DATA (0x3B) 起 9 字节 = [ST1, HXL, HXH, HYL, HYH, HZL, HZH, TMPS, ST2]
+        // AK09916 小端: x = 0x01FF = 511
         {
             let mut regs = icm.i2c.regs.borrow_mut();
-            regs.insert((0, R3_EXT_SENS_DATA), 0xFF);
-            regs.insert((0, R3_EXT_SENS_DATA + 1), 0x01);
+            regs.insert((0, R3_EXT_SENS_DATA), 0x01); // ST1: DRDY
+            regs.insert((0, R3_EXT_SENS_DATA + 1), 0xFF); // HXL
+            regs.insert((0, R3_EXT_SENS_DATA + 2), 0x01); // HXH
+            regs.insert((0, R3_EXT_SENS_DATA + 3), 0x00); // HYL
+            regs.insert((0, R3_EXT_SENS_DATA + 4), 0x80); // HYH → y = -32768
+            regs.insert((0, R3_EXT_SENS_DATA + 5), 0x34); // HZL
+            regs.insert((0, R3_EXT_SENS_DATA + 6), 0x12); // HZH → z = 0x1234
         }
         let mut s = ImuSample::default();
         icm.read(&mut s).unwrap();
         assert_eq!(s.mag.x, 511.0);
+        assert_eq!(s.mag.y, -32768.0);
+        assert_eq!(s.mag.z, 0x1234 as f32);
+        assert_eq!(icm.mag_st1_st2(), (0x01, 0));
     }
 
     /* ---------- #53：mag_diag bank/寄存器正确性 ---------- */
@@ -1190,7 +1335,7 @@ mod tests {
         icm.i2c.regs.borrow_mut().insert((3, R3_SLV0_ADDR), 0x8C);
         icm.i2c.regs.borrow_mut().insert((3, R3_SLV0_CTRL), 0x89);
         icm.i2c.regs.borrow_mut().insert((3, R3_SLV1_CTRL), 0x81);
-        icm.i2c.regs.borrow_mut().insert((3, R3_I2C_MST_CTRL), 0x87);
+        icm.i2c.regs.borrow_mut().insert((3, R3_I2C_MST_CTRL), 0x17);
 
         let read_log_before = icm.i2c.read_log.borrow().len();
         let d = icm.mag_diag();
@@ -1201,7 +1346,7 @@ mod tests {
         assert_eq!(d.slv0_addr, 0x8C);
         assert_eq!(d.slv0_ctrl, 0x89);
         assert_eq!(d.slv1_ctrl, 0x81);
-        assert_eq!(d.master_ctrl, 0x87); // I2C_MST_CTRL 官方值 0x87（CLK=7|P_NSR=1），0952949 起生效
+        assert_eq!(d.master_ctrl, 0x17); // I2C_MST_CTRL：2026-12-23 实测改用 SparkFun 值 0x17
         // EXT_SENS_DATA = SLV0 指向的 AK ST1 值
         assert_eq!(d.ext_st1, 0x11);
         // 结束后停在 Bank 0（read() 依赖）
@@ -1225,7 +1370,7 @@ mod tests {
         };
         assert_eq!(last(R3_SLV0_ADDR), Some(0x8C));
         assert_eq!(last(R3_SLV0_CTRL), Some(0x89));
-        assert_eq!(last(R3_SLV1_CTRL), Some(0x81));
+        assert_eq!(last(R3_SLV1_CTRL), Some(0x00));
         // bank_restore_failed = false
         assert!(!d.bank_restore_failed);
     }
@@ -1268,7 +1413,7 @@ mod tests {
         assert_eq!(d.mst_status, 0xFF);
         // Bank3 侧字段不受影响（fail_bank0_select 只挡切 Bank0）
         assert_eq!(d.slv0_ctrl, 0x89);
-        assert_eq!(d.master_ctrl, 0x87); // I2C_MST_CTRL 官方值 0x87（CLK=7|P_NSR=1），0952949 起生效
+        assert_eq!(d.master_ctrl, 0x17); // I2C_MST_CTRL：2026-12-23 实测改用 SparkFun 值 0x17
     }
 
     /// 切回 Bank 0 第一次失败、重试成功 → 不置位
