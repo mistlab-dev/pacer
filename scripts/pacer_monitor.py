@@ -85,7 +85,7 @@ class LineStats:
 
 
 def checksum(payload: str) -> str:
-    """$ 与 * 之间（不含）全字节异或，2 位大写 hex。"""
+    """$PDBG 的 $ 起、* 前（含 $，不含 *）全字节异或，2 位大写 hex。"""
     cs = 0
     for b in payload.encode("ascii", "replace"):
         cs ^= b
@@ -218,11 +218,12 @@ def human_bar(v: float, width: int = 20) -> str:
 def render_frame(fr: PdbgFrame, stats: LineStats, plain: bool) -> str:
     """把一帧渲染成显示块（--plain 单行 / 交互式多行）。"""
     if plain:
+        mix_label = "preview" if fr.state in (0, 1) else "actual"
         return (f"seq={fr.seq} t={fr.t_ms}ms st={fr.state_name} "
                 f"R={fr.roll:7.1f} P={fr.pitch:7.1f} Y={fr.yaw:7.1f} | "
                 + " ".join(f"{MOTOR_NAMES[i].split()[0]}={fr.out[i]*100:5.1f}%/{fr.us[i]}us"
                            for i in range(4))
-                + " | mix " + " ".join(f"{fr.mix[i]:.3f}" for i in range(4)))
+                + f" | mix[{mix_label}] " + " ".join(f"{fr.mix[i]:.3f}" for i in range(4)))
     lines = []
     lines.append(f"seq={fr.seq}  t={fr.t_ms}ms  state={fr.state_name}  "
                  f"frames_ok={stats.frames_ok} bad={stats.frames_bad_cs} "
