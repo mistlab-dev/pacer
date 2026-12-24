@@ -2571,6 +2571,7 @@ mod tests {
         let mut latched_target = None;
         let mut anchor_yaw = None;
         let mut was_fused = false;
+        let mut was_aligned = false;
         let mut target_unchanged = true;
         for i in 0..4000 * 3u64 {
             let t = i as f32 * dt;
@@ -2598,13 +2599,16 @@ mod tests {
                     target_unchanged = false;
                 }
             }
-            // 对齐约 90°/2° = 45 拍 = 0.1125s，t=1.5s 时已锚定冻结
-            if anchor_yaw.is_none() && latched_target.is_some() && t > 1.5 {
+            // 对齐约 90°/2° = 45 拍 = 0.1125s；用 kf_mag_aligning 的
+            // true→false 翻转沿抓锚定完成拍（当拍 Yaw 即锚定结果）
+            let aligning = f.kf_mag_aligning;
+            if was_aligned && !aligning && anchor_yaw.is_none() {
                 anchor_yaw = Some(att.yaw);
             }
+            was_aligned = aligning;
         }
         let target = latched_target.expect("1.0s 后质量门应放行并进入对齐");
-        let anchor = anchor_yaw.expect("对齐应在 1.5s 前完成并锚定");
+        let anchor = anchor_yaw.expect("对齐应在 3s 内完成并锚定（aligning 翻转沿）");
         assert!(
             target_unchanged,
             "对齐期间锁存目标不得随当前磁航向漂移刷新"
