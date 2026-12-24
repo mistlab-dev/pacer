@@ -185,7 +185,14 @@ impl ControlLoop<QuadMixer> {
 impl<M: Mixer> ControlLoop<M> {
     pub fn with_mixer(mixer: M) -> Self {
         ControlLoop {
-            filter: Filter::new(FilterConfig::default()),
+            // 姿态滤波器：ESKF（误差状态 Kalman）。硬件 H7 带 FPU 算力充足，
+            // 用户拍板弃 Madgwick 省资源的方案——KF 的 bias 在飞行中持续
+            // 估计（Madgwick 路线的 bias EMA 只在静止窗口收敛），长飞行
+            // 温漂场景精度更高。CLI config 可查 kind。
+            filter: Filter::new(FilterConfig {
+                kind: crate::filter::FilterType::Kalman,
+                ..FilterConfig::default()
+            }),
             att_ctrl: AttitudeCtrl::new(),
             mixer,
             flight: FlightManager::new(),

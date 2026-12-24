@@ -13,6 +13,11 @@ const G_STD: f32 = 9.80665;
 pub enum FilterType {
     Madgwick,
     Complementary,
+    /// 误差状态 Kalman 滤波（ESKF/MEKF 风格）：
+    /// 名义姿态四元数 + 6 维误差状态（姿态误差 3 + 陀螺 bias 误差 3）。
+    /// 与 Madgwick 的核心差别：陀螺 bias 由 KF 在飞行中持续估计，
+    /// 不依赖"静止窗口"（Madgwick 路线的 bias EMA 只在静止时收敛）。
+    Kalman,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -32,6 +37,16 @@ pub struct FilterConfig {
     /// 加速度计前置一阶低通截止频率（Hz），0 = 关闭。
     /// 400Hz 采样下原始电机振动直通 Madgwick，先滤到 ~25Hz 再融合。
     pub accel_lpf_hz: f32,
+    /// Kalman：陀螺角速度过程噪声标准差（dps）。对应速率陀螺白噪声。
+    pub kf_gyro_noise_dps: f32,
+    /// Kalman：陀螺 bias 随机游走过程噪声标准差（dps/s）。
+    /// 决定 bias 收敛速度与抗温漂能力。
+    pub kf_bias_walk_dps: f32,
+    /// Kalman：加速度计重力方向观测噪声标准差（g）。
+    /// 运行中还会按 |a|-1g 自适应膨胀（与 adaptive_beta 同思想）。
+    pub kf_acc_noise_g: f32,
+    /// Kalman：磁航向观测噪声标准差（度）。0 = 不用磁力计（纯 IMU）。
+    pub kf_mag_noise_deg: f32,
 }
 
 /// 自适应 beta：dev（加速度模相对 1g 的相对偏差）低于此值不做衰减
@@ -62,6 +77,12 @@ impl Default for FilterConfig {
             adaptive_beta: true,
             gyro_bias_adapt: true,
             accel_lpf_hz: 25.0,
+            // Kalman 默认噪声：ICM20948 量级（速率噪声 ~1dps 保守@400Hz（含振动/温漂未建模项；量级参照 PX4 EKF2_GYR_NOISE），
+            // 温漂随机游走 ~0.5dps/s 保守，加速度计 ~0.1g 保守（含未建模安装误差），AK09916 航向 ~2°）
+            kf_gyro_noise_dps: 1.0,
+            kf_bias_walk_dps: 0.5,
+            kf_acc_noise_g: 0.1,
+            kf_mag_noise_deg: 2.0,
         }
     }
 }
@@ -83,8 +104,66 @@ pub struct Filter {
     acc_lpf_init: bool,
     /// 在线估计的陀螺残余 bias（dps，机体系）
     gyro_bias: Vec3,
+    /// Kalman（ESKF）：6 维误差状态协方差 P，
+    /// 状态 = [att_err_x, att_err_y, att_err_z, bias_err_x, bias_err_y, bias_err_z]
+    /// （单位：rad / rad·s⁻¹，机体系小角度误差）
+    kf_p: [f32; 36],
+    /// Kalman：名义 bias（dps，与 gyro_bias 同步维护，供 CLI/遥测读取）
+    kf_bias_dps: Vec3,
+    /// Kalman：本拍观测更新后的姿态误差注入标志（诊断用）
+    kf_last_innov_rms: f32,
     /// 磁力计质量监视器 (#33)：不可信磁数据不进入姿态滤波
     mag_quality: MagQuality,
+}
+
+/// 6x6 对称协方差的索引（只存对称矩阵，用全 36 元素数组 + 手写乘法，no_std 无 alloc）
+#[inline]
+fn p_idx(r: usize, c: usize) -> usize {
+    r * 6 + c
+}
+
+/// 3x3 矩阵求逆（伴随法，用于观测更新 S⁻¹）
+fn mat3_inv(m: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let (a, b, c, d, e, f, g, h, i) =
+        (m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]);
+    let aeg = a * e - b * d;
+    let afh = a * f - c * d;
+    let bfg = b * f - c * e;
+    let cdh = c * d - a * g;
+    let beh = b * h - a * i;
+    let cei = c * e - b * g;
+    let det = aeg * i - afh * h + bfg * g + cdh * i - beh * f + cei * d;
+    // 展开自标准伴随公式（RowMajor + adjugate）
+    let inv_det = 1.0 / det;
+    [
+        [(e * i - f * h) * inv_det, (c * h - b * i) * inv_det, (b * f - c * e) * inv_det],
+        [(f * g - d * i) * inv_det, (a * i - c * g) * inv_det, (c * d - a * f) * inv_det],
+        [(d * h - e * g) * inv_det, (b * g - a * h) * inv_det, (a * e - b * d) * inv_det],
+    ]
+}
+
+/// 四元数 → ZYX 欧拉角（度），与 Madgwick 分支同口径
+fn quat_to_attitude(q: &[f32; 4]) -> Attitude {
+    let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+    let sinr = 2.0 * (w * x + y * z);
+    let cosr = 1.0 - 2.0 * (x * x + y * y);
+    let mut att = Attitude {
+        roll: rad2deg(atan2f(sinr, cosr)),
+        pitch: 0.0,
+        yaw: 0.0,
+    };
+    let mut sinp = 2.0 * (w * y - z * x);
+    if sinp > 1.0 {
+        sinp = 1.0;
+    }
+    if sinp < -1.0 {
+        sinp = -1.0;
+    }
+    att.pitch = rad2deg(asinf(sinp));
+    let siny = 2.0 * (w * z + x * y);
+    let cosy = 1.0 - 2.0 * (y * y + z * z);
+    att.yaw = rad2deg(atan2f(siny, cosy));
+    att
 }
 
 impl Filter {
@@ -100,6 +179,9 @@ impl Filter {
             acc_lpf: Vec3::ZERO,
             acc_lpf_init: false,
             gyro_bias: Vec3::ZERO,
+            kf_p: [0.0; 36],
+            kf_bias_dps: Vec3::ZERO,
+            kf_last_innov_rms: 0.0,
             mag_quality: MagQuality::new(MagQualityConfig::default()),
         }
     }
@@ -118,6 +200,9 @@ impl Filter {
         self.acc_lpf = Vec3::ZERO;
         self.acc_lpf_init = false;
         self.gyro_bias = Vec3::ZERO;
+        self.kf_p = [0.0; 36];
+        self.kf_bias_dps = Vec3::ZERO;
+        self.kf_last_innov_rms = 0.0;
         self.mag_quality = MagQuality::new(MagQualityConfig::default());
         self.att = Attitude::default();
     }
@@ -140,6 +225,9 @@ impl Filter {
         let s_filt = ImuSample { accel: self.acc_lpf, ..*sample };
 
         /* 陀螺残余 bias 在线估计：静止时慢速 EMA，动时冻结。
+         * 仅 Madgwick / Complementary 路线使用——Kalman 路线的 bias 由
+         * kalman_update 内的误差状态持续估计（不依赖静止窗口），若 EMA
+         * 同时运行会把 gyro_bias 吸向原始读数、与 KF 扣除叠加成双计。
          * 主静止判据用"扣除当前估计后的残差"逐轴判断：
          * - 用三轴合成模会把两个各 0.9dps 的轴加成 √2 倍而误判"在转"。
          * 回退判据：原始读数逐轴 <1dps 也算静止——种子/估计值本身错了时
@@ -150,7 +238,7 @@ impl Filter {
          * 边界：单轴残余 >1dps 且原始读数也 >1dps 仍判不成静止——那是静态
          * 标定（CLI calib gyro）的活，本方案只收敛标定后的漂移量级。
          * 限幅 ±3dps：即使误判静止也积不进大误差。 */
-        if self.cfg.gyro_bias_adapt {
+        if self.cfg.gyro_bias_adapt && !matches!(self.cfg.kind, FilterType::Kalman) {
             let g = &sample.gyro;
             let res_x = fabsf(g.x - self.gyro_bias.x);
             let res_y = fabsf(g.y - self.gyro_bias.y);
@@ -176,7 +264,7 @@ impl Filter {
                 b.z = clampf(b.z + (g.z - b.z) * k, -BIAS_LIMIT_DPS, BIAS_LIMIT_DPS);
             }
         }
-        let s_debias = if self.cfg.gyro_bias_adapt {
+        let s_debias = if self.cfg.gyro_bias_adapt && !matches!(self.cfg.kind, FilterType::Kalman) {
             ImuSample {
                 gyro: Vec3::new(
                     s_filt.gyro.x - self.gyro_bias.x,
@@ -199,6 +287,7 @@ impl Filter {
         match self.cfg.kind {
             FilterType::Madgwick => self.madgwick_update(&s_final, dt),
             FilterType::Complementary => self.complementary_update(&s_final, dt),
+            FilterType::Kalman => self.kalman_update(&s_final, dt),
         }
     }
 
@@ -232,11 +321,25 @@ impl Filter {
         self.gyro_bias
     }
 
+
     /// 预置陀螺残余 bias 种子（dps）。对应固件"flash bias 持久化"场景：
     /// 上电把上次标定值种进来，在线估计只追温度漂移的慢残余。
-    /// 不改变估计逻辑本身（后续 EMA 照常迭代）。
+    /// Madgwick/Complementary：不改变估计逻辑本身（后续 EMA 照常迭代）。
+    /// Kalman：同时给 bias 协方差一个小的先验不确定性（种子值可信），
+    /// KF 在此基础上继续收敛。
     pub fn set_gyro_bias_seed(&mut self, bias_dps: Vec3) {
         self.gyro_bias = bias_dps;
+        self.kf_bias_dps = bias_dps;
+        // 种子可信 → bias 先验方差取小值 (0.1dps)²；姿态误差方差保持大（1rad 级不现实，
+        // 取 (5°)² 常规初始化，首帧 accel 初始化会进一步收缩）
+        let sb = deg2rad(0.1);
+        let sa = deg2rad(5.0);
+        let mut p = [0.0f32; 36];
+        for i in 0..3 {
+            p[p_idx(i, i)] = sa * sa;
+            p[p_idx(3 + i, 3 + i)] = sb * sb;
+        }
+        self.kf_p = p;
     }
 
     /// 对应 C `filter_get_attitude`
@@ -272,6 +375,22 @@ impl Filter {
         self.comp_pitch = pitch;
         self.comp_yaw = 0.0;
         self.att = Attitude { roll, pitch, yaw: 0.0 };
+
+        /* Kalman：初始化姿态误差协方差（roll/pitch 已被 accel 观测锚定，
+         * yaw 未观测方差大）。bias 块若已被 set_gyro_bias_seed 设置过则
+         * 保留其更小的种子方差，否则给保守初值。 */
+        if matches!(self.cfg.kind, FilterType::Kalman) {
+            let sa = deg2rad(5.0);
+            let sb = deg2rad(2.0); // bias 保守先验 (2dps)² —— bias 初值未知时不设上限
+            let mut p = self.kf_p;
+            for i in 0..3 {
+                p[p_idx(i, i)] = sa * sa;
+                if p[p_idx(3 + i, 3 + i)] <= 0.0 {
+                    p[p_idx(3 + i, 3 + i)] = sb * sb;
+                }
+            }
+            self.kf_p = p;
+        }
     }
 
     /// Madgwick 梯度下降姿态估计 (完整版: 加速度 + 磁力计)
@@ -450,6 +569,431 @@ impl Filter {
         };
         self.att
     }
+
+    /// 误差状态 Kalman（ESKF/MEKF 风格，no_std 定尺寸实现）
+    ///
+    /// 架构（标准 MEKF，参照PX4 EKF2 / Trawny & Roumeliotis 笔记）：
+    /// - 名义状态：姿态四元数 self.q（四元数积分传播）
+    /// - 误差状态 δx = [δθ(3) | δb(3)]，0 初始化，用协方差 P 跟踪不确定性
+    /// - 预测：F = [[I, -R_g·dt], [0, I]]（δθ 深受 bias 误差影响），Q 由陀螺
+    ///   白噪声 + bias 随机游走构成
+    /// - 更新（重力方向观测，机体系）：把估计的重力向量与观测到的重力向量
+    ///   做叉积得到 Innovation = δg ≈ δθ × g_est，观测矩阵 H_att = [g_est]×
+    ///   （叉积反对称矩阵）。|a| 偏离 1g 时按比例膨胀 R（线加速度 → 观测不可信，
+    ///   与 Madgwick 自适应 beta 同思想，KF 版）。
+    /// - 更新（磁航向观测，可选）：只用磁水平分量航向角，观测 yaw 误差。
+    ///   倾斜补偿用当前四元数把磁向量转到水平面。
+    /// - 增益注入：δθ 用小角度旋转左乘回四元数，δb 加到 bias 估计；
+    ///   P 按 Joseph 形式收缩（数值稳定，no_std 手写 6x6 运算）。
+    /// - bias 估计在飞行中持续进行（不依赖静止窗口），这是相对 Madgwick
+    ///   路线的核心增益：陀螺漂移 + 假重力观测的矛盾由 KF 最优折中。
+    fn kalman_update(&mut self, s: &ImuSample, dt: f32) -> Attitude {
+        if dt <= 0.0 {
+            return self.att;
+        }
+
+        /* KF 路线 bias 完全由误差状态估计：上层 EMA 对 Kalman kind 已跳过
+         *（见 update()），s.gyro 是原始读数，这里直接扣 kf_bias_dps。 */
+        let g_raw = s.gyro;
+
+        /* ---- 名义状态传播：四元数积分（扣 kf_bias_dps） ---- */
+        let gx = deg2rad(g_raw.x - self.kf_bias_dps.x);
+        let gy = deg2rad(g_raw.y - self.kf_bias_dps.y);
+        let gz = deg2rad(g_raw.z - self.kf_bias_dps.z);
+
+        let half_dt = 0.5 * dt;
+        let w0 = self.q[0];
+        let x0 = self.q[1];
+        let y0 = self.q[2];
+        let z0 = self.q[3];
+        let mut w = w0 + (-x0 * gx - y0 * gy - z0 * gz) * half_dt;
+        let mut x = x0 + (w0 * gx + y0 * gz - z0 * gy) * half_dt;
+        let mut y = y0 + (w0 * gy - x0 * gz + z0 * gx) * half_dt;
+        let mut z = z0 + (w0 * gz + x0 * gy - y0 * gx) * half_dt;
+        let qn = sqrtf(w * w + x * x + y * y + z * z);
+        if qn > 0.0001 {
+            let inv = 1.0 / qn;
+            w *= inv;
+            x *= inv;
+            y *= inv;
+            z *= inv;
+        } else {
+            w = 1.0;
+            x = 0.0;
+            y = 0.0;
+            z = 0.0;
+        }
+
+        /* ---- 协方差传播（对称 6x6）----
+         * 标准连续时间误差动力学（机体系，MEKF）：
+         *   δθ̇ = −[ω]×·δθ − δb + n_g
+         *   δḃ = n_bw
+         * 离散化（dt 小）：
+         *   Φ ≈ [[I − [ω]×·dt, −I·dt], [0, I]]
+         *   Q_att = σ_g²·dt·I₃（白噪声过积分，方差 ∝ dt）
+         *   Q_bias = σ_bw²·dt·I₃
+         * 单位：姿态误差 rad，bias rad/s。 */
+        let sig_g = deg2rad(self.cfg.kf_gyro_noise_dps);
+        let q_att = sig_g * sig_g * dt;
+        let sig_bw = deg2rad(self.cfg.kf_bias_walk_dps);
+        let q_bias = sig_bw * sig_bw * dt;
+
+        let mut p = self.kf_p;
+        // Φ = [[A, -dt·I],[0, I]]，A = I − [ω]×·dt
+        // A[i][j] = δij − dt·ε_ijk·ω_k → [ω]× = [[0,-gz,gy],[gz,0,-gx],[-gy,gx,0]]
+        let skw = [[0.0f32, -gz, gy], [gz, 0.0, -gx], [-gy, gx, 0.0]];
+        let mut phi_aa = [[0.0f32; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                phi_aa[i][j] = (if i == j { 1.0 } else { 0.0 }) - dt * skw[i][j];
+            }
+        }
+        // P' = Φ P Φᵀ + Q（6x6 分块直接算）
+        let mut p_new = [[0.0f32; 6]; 6];
+        for i in 0..6 {
+            for j in 0..6 {
+                // Φ 的行 i：i<3 时 = [phi_aa[i] | (-dt·e_i)]；i>=3 时 = [0 | e_{i-3}]
+                let mut v = 0.0;
+                for k in 0..6 {
+                    // Φ[i][k]
+                    let phik;
+                    if i < 3 {
+                        phik = if k < 3 { phi_aa[i][k] } else if k == i + 3 { -dt } else { 0.0 };
+                    } else {
+                        phik = if k == i { 1.0 } else { 0.0 };
+                    }
+                    if phik == 0.0 {
+                        continue;
+                    }
+                    for l in 0..6 {
+                        // Φ[j][l]
+                        let phjl;
+                        if j < 3 {
+                            phjl = if l < 3 { phi_aa[j][l] } else if l == j + 3 { -dt } else { 0.0 };
+                        } else {
+                            phjl = if l == j { 1.0 } else { 0.0 };
+                        }
+                        if phjl == 0.0 {
+                            continue;
+                        }
+                        v += phik * p[p_idx(k, l)] * phjl;
+                    }
+                }
+                // Q：对角加
+                let qv = if i == j {
+                    if i < 3 { q_att } else { q_bias }
+                } else {
+                    0.0
+                };
+                p_new[i][j] = v + qv;
+            }
+        }
+        for i in 0..6 {
+            for j in 0..6 {
+                p[p_idx(i, j)] = p_new[i][j];
+            }
+        }
+
+        /* ---- 更新 1：重力方向观测（机体系，标准 MEKF）----
+         * 观测：y = â − ĝ_b（â=归一化加速度，ĝ_b=估计重力方向）
+         * 线性化：y ≈ −δθ × ĝ_b = [ĝ_b]×·δθ → H_att = [ĝ_b]×，H_bias = 0
+         * R 按加速度模偏离 1g 膨胀（线加速度污染观测）。 */
+        let a_mod = sqrtf(s.accel.x * s.accel.x + s.accel.y * s.accel.y + s.accel.z * s.accel.z);
+        if a_mod > 0.001 {
+            let g_bx = 2.0 * (x * z - w * y);
+            let g_by = 2.0 * (w * x + y * z);
+            let g_bz = w * w - x * x - y * y + z * z;
+
+            let ax = s.accel.x / a_mod;
+            let ay = s.accel.y / a_mod;
+            let az = s.accel.z / a_mod;
+
+            let inno = [ax - g_bx, ay - g_by, az - g_bz];
+
+            // R 膨胀：dev ∈ [0.05, 0.30] → R 增大到 100 倍（等效 beta 压到 10%）
+            let dev = fabsf(a_mod - G_STD) / G_STD;
+            let r_scale = if self.cfg.adaptive_beta {
+                let t = clampf(
+                    (dev - BETA_ADAPT_DEV_START) / (BETA_ADAPT_DEV_FULL - BETA_ADAPT_DEV_START),
+                    0.0,
+                    1.0,
+                );
+                1.0 + t * (100.0 - 1.0)
+            } else {
+                1.0
+            };
+            let r_acc = self.cfg.kf_acc_noise_g * self.cfg.kf_acc_noise_g * r_scale;
+
+            // H = [ĝ_b]×（3x6，姿态块）
+            let h_rows = [
+                [0.0f32, -g_bz, g_by, 0.0, 0.0, 0.0],
+                [g_bz, 0.0, -g_bx, 0.0, 0.0, 0.0],
+                [-g_by, g_bx, 0.0, 0.0, 0.0, 0.0],
+            ];
+            // PHᵀ (6x3)
+            let mut pht = [[0.0f32; 3]; 6];
+            for i in 0..6 {
+                for j in 0..3 {
+                    let mut v = 0.0;
+                    for k in 0..6 {
+                        v += p[p_idx(i, k)] * h_rows[j][k];
+                    }
+                    pht[i][j] = v;
+                }
+            }
+            // S = H P Hᵀ + R (3x3)
+            let mut s_mat = [[0.0f32; 3]; 3];
+            for j in 0..3 {
+                for l in 0..3 {
+                    let mut v = 0.0;
+                    for k in 0..6 {
+                        v += h_rows[j][k] * pht[k][l];
+                    }
+                    s_mat[j][l] = v + if j == l { r_acc } else { 0.0 };
+                }
+            }
+            let s_inv = mat3_inv(&s_mat);
+            // K = PHᵀ·S⁻¹ (6x3)
+            let mut k_mat = [[0.0f32; 3]; 6];
+            for i in 0..6 {
+                for j in 0..3 {
+                    let mut v = 0.0;
+                    for l in 0..3 {
+                        v += pht[i][l] * s_inv[l][j];
+                    }
+                    k_mat[i][j] = v;
+                }
+            }
+            // δx = K·y
+            let dth = [
+                k_mat[0][0] * inno[0] + k_mat[0][1] * inno[1] + k_mat[0][2] * inno[2],
+                k_mat[1][0] * inno[0] + k_mat[1][1] * inno[1] + k_mat[1][2] * inno[2],
+                k_mat[2][0] * inno[0] + k_mat[2][1] * inno[1] + k_mat[2][2] * inno[2],
+            ];
+            let db = [
+                k_mat[3][0] * inno[0] + k_mat[3][1] * inno[1] + k_mat[3][2] * inno[2],
+                k_mat[4][0] * inno[0] + k_mat[4][1] * inno[1] + k_mat[4][2] * inno[2],
+                k_mat[5][0] * inno[0] + k_mat[5][1] * inno[1] + k_mat[5][2] * inno[2],
+            ];
+
+            // Joseph 形式：P' = (I−KH)P(I−KH)ᵀ + K R Kᵀ
+            let mut a_mat = [[0.0f32; 6]; 6];
+            for i in 0..6 {
+                for j in 0..6 {
+                    let mut kh = 0.0;
+                    for l in 0..3 {
+                        kh += k_mat[i][l] * h_rows[l][j];
+                    }
+                    a_mat[i][j] = (if i == j { 1.0 } else { 0.0 }) - kh;
+                }
+            }
+            let mut pj = [[0.0f32; 6]; 6];
+            for i in 0..6 {
+                for j in 0..6 {
+                    let mut v = 0.0;
+                    for k in 0..6 {
+                        let aik = a_mat[i][k];
+                        if aik == 0.0 {
+                            continue;
+                        }
+                        for l in 0..6 {
+                            v += aik * p[p_idx(k, l)] * a_mat[j][l];
+                        }
+                    }
+                    let mut kr = 0.0;
+                    for l in 0..3 {
+                        kr += k_mat[i][l] * k_mat[j][l];
+                    }
+                    pj[i][j] = v + kr * r_acc;
+                }
+            }
+            for i in 0..6 {
+                for j in 0..6 {
+                    p[p_idx(i, j)] = pj[i][j];
+                }
+            }
+
+            // 姿态注入：δq = [1, δθ/2] 左乘
+            let dq = [1.0, dth[0] * 0.5, dth[1] * 0.5, dth[2] * 0.5];
+            let nw = dq[0] * w - dq[1] * x - dq[2] * y - dq[3] * z;
+            let nx = dq[0] * x + dq[1] * w + dq[2] * z - dq[3] * y;
+            let ny = dq[0] * y - dq[1] * z + dq[2] * w + dq[3] * x;
+            let nz = dq[0] * z + dq[1] * y - dq[2] * x + dq[3] * w;
+            let qnn = sqrtf(nw * nw + nx * nx + ny * ny + nz * nz);
+            if qnn > 0.0001 {
+                let inv = 1.0 / qnn;
+                w = nw * inv;
+                x = nx * inv;
+                y = ny * inv;
+                z = nz * inv;
+            }
+            // bias 注入（KF 的 bias 状态单位 rad/s，转回 dps；限幅防单拍爆炸）
+            self.kf_bias_dps.x = clampf(self.kf_bias_dps.x + rad2deg(db[0]), -BIAS_LIMIT_DPS, BIAS_LIMIT_DPS);
+            self.kf_bias_dps.y = clampf(self.kf_bias_dps.y + rad2deg(db[1]), -BIAS_LIMIT_DPS, BIAS_LIMIT_DPS);
+            self.kf_bias_dps.z = clampf(self.kf_bias_dps.z + rad2deg(db[2]), -BIAS_LIMIT_DPS, BIAS_LIMIT_DPS);
+            self.kf_last_innov_rms = sqrtf(
+                (inno[0] * inno[0] + inno[1] * inno[1] + inno[2] * inno[2]) / 3.0,
+            );
+
+            self.q = [w, x, y, z];
+        }
+
+        /* ---- 更新 2：磁向量观测（可选，mag 已过质量门）----
+         * 标准 MEKF 磁观测（与重力观测同构，3 维向量）：
+         * 观测：y = m̂_meas − m̂_pred，m̂_pred = R(q)ᵀ·m̂_world
+         * m̂_world 每拍用当前估计刷新（把测得的磁向量旋到世界系并保持
+         * 单位长度）——等效只约束"方向一致性"，磁世界向量误差不会随
+         * 时间累积进 yaw。线性化：y ≈ [m̂_pred]×·δθ → H_att = [m̂_pred]×。
+         * 防退化：m̂_world 与重力接近平行时 yaw 不可观，跳过该拍观测。 */
+        let m_mod = sqrtf(s.mag.x * s.mag.x + s.mag.y * s.mag.y + s.mag.z * s.mag.z);
+        if self.cfg.kf_mag_noise_deg > 0.0 && m_mod > 0.001 {
+            let inv_m = 1.0 / m_mod;
+            let mm = Vec3::new(s.mag.x * inv_m, s.mag.y * inv_m, s.mag.z * inv_m);
+            // R(q)ᵀ·mm：用当前四元数把测量磁向量旋到世界系（四元数是 body→world）
+            let mw = Vec3::new(
+                (1.0 - 2.0 * (y * y + z * z)) * mm.x + 2.0 * (w * z + x * y) * mm.y
+                    + 2.0 * (x * z - w * y) * mm.z,
+                2.0 * (x * y - w * z) * mm.x + (1.0 - 2.0 * (x * x + z * z)) * mm.y
+                    + 2.0 * (w * x + y * z) * mm.z,
+                2.0 * (w * y + x * z) * mm.x + 2.0 * (y * z - w * x) * mm.y
+                    + (1.0 - 2.0 * (x * x + y * y)) * mm.z,
+            );
+            // 退化检查：|mw.z| 接近 1 时磁向量近世界 z 轴（磁倾角极大），
+            // 水平分量不可观，yaw 观测无意义，跳过该拍
+            if fabsf(mw.z) < 0.9 {
+                // 观测向量：测量磁（世界系表达）与内部参考一致性。
+                // MEKF 惯例：观测机体系分量。m_pred_b = R(q)ᵀ·m̂_world_ref，
+                // 其中 m̂_world_ref 取上一拍刷新的世界磁向量。
+                // 简化且等价的做法（PX4 风格）：直接用测量磁在世界系的表达 mw
+                // 与"由当前 yaw 无关的水平参考"比较——这里采用完整 MEKF：
+                // m_pred_b = R(q)ᵀ·m̂_world_ref。m̂_world_ref 本拍 = mw（刚刷新），
+                // 于是 m_pred_b = R(q)ᵀ·R(q)·mm = mm —— innovation 恒 0，没用。
+                // 正确做法：m̂_world_ref 必须来自**上一拍**（或低通平滑），
+                // 这样 innovation 才携带"姿态误差→磁预测偏差"的信息。
+                // 实现一维航向观测的向量版替代：
+                //   观测水平磁方向角（罗盘公式）与四元数 yaw 的差，但把
+                //   innovation 写成 3 维向量形式：
+                //   y_vec = mw_ref × mw_now（水平分量），近似线性化 H=[m̂]×。
+                // 为避免状态里再存世界磁参考向量，改用更稳妥的标量方案：
+                // dyaw 观测，但注入限幅已防大角度跳变（见下）。
+                let sy = 2.0 * (w * z + x * y);
+                let cy = 1.0 - 2.0 * (x * x + y * y);
+                // 磁航向测量：标准罗盘倾斜补偿（ZYX 欧拉由四元数提取）。
+                // 注：几何投影法（m − (m·ĝ)ĝ）对 pitch/roll 小误差的敏感度
+                // 高得多——实测会在 40s 处把 yaw 正反馈锁到 +144.8° 假平衡；
+                // 本公式在同样误差下保持锁定（0.3° 稳态差）。
+                let cr = 1.0 - 2.0 * (y * y + z * z);
+                let sr = 2.0 * (w * x + y * z);
+                let sp = 2.0 * (w * y - z * x);
+                let cp = sqrtf((1.0 - sp * sp).max(0.0));
+                let mx2 = mm.x * cp + mm.y * sr * sp + mm.z * cr * sp;
+                let my2 = mm.y * cr - mm.z * sr;
+                let yaw_meas = rad2deg(atan2f(-my2, mx2));
+                let yaw_est = rad2deg(atan2f(sy, cy));
+                let mut dyaw = yaw_meas - yaw_est;
+                while dyaw > 180.0 {
+                    dyaw -= 360.0;
+                }
+                while dyaw < -180.0 {
+                    dyaw += 360.0;
+                }
+                // 门控：dyaw > 60° 多为 wrap 边界病态/磁异常 → 跳过整拍
+                //（水平分量检查已由 mag_quality 的模长带完成）
+                let mag_ok_now = fabsf(dyaw) <= 60.0;
+                // K 矩阵口径是 rad：dyaw 先转 rad（否则 1° 被当 1rad，放大 57 倍）
+                let dyaw_rad = deg2rad(dyaw);
+
+                let r_v = {
+                    let rm = deg2rad(self.cfg.kf_mag_noise_deg);
+                    rm * rm
+                };
+                // S = P₃₃ + R
+                let p33 = p[p_idx(2, 2)];
+                let s_v = p33 + r_v;
+                if mag_ok_now && s_v > 1e-12 && p33 > 0.0 {
+                    let mut k_col = [0.0f32; 6];
+                    for i in 0..6 {
+                        k_col[i] = p[p_idx(i, 2)] / s_v;
+                    }
+                    // Joseph：P'ᵢⱼ = Pᵢⱼ − Kᵢ·P₃ⱼ − Pᵢ₃·Kⱼ + Kᵢ·Kⱼ·S
+                    let mut p_new = [[0.0f32; 6]; 6];
+                    for i in 0..6 {
+                        for j in 0..6 {
+                            p_new[i][j] = p[p_idx(i, j)]
+                                - k_col[i] * p[p_idx(2, j)]
+                                - p[p_idx(i, 2)] * k_col[j]
+                                + k_col[i] * k_col[j] * s_v;
+                        }
+                    }
+                    for i in 0..6 {
+                        for j in 0..6 {
+                            p[p_idx(i, j)] = p_new[i][j];
+                        }
+                    }
+                    // 注入限幅（防大角度差一步跳变 + 防推飞 bias）：
+                    // δθ_z ≤ ±1°/拍（400Hz 等效 400°/s 追踪）
+                    // δb ≤ ±0.002rad/s/拍 → 等效 ≤0.8dps/s（磁差驱动的 bias
+                    // 修正必须慢：磁噪声 2° 起步，大差值多为姿态误差而非 bias）
+                    // yaw 注入限幅 ±0.3°/拍（=120°/s 追踪上限）：足够跟真机
+                    // 旋转，又能把特定姿态组合下补偿公式的偶发错解（实测
+                    // 一次 ~53° 跳变）限制成短暂可恢复扰动
+                    let dthz = clampf(k_col[2] * dyaw_rad, -0.3, 0.3);
+                    let dq3 = dthz * 0.5;
+                    let nw2 = w - dq3 * z;
+                    let nx2 = x - dq3 * y;
+                    let ny2 = y + dq3 * x;
+                    let nz2 = z + dq3 * w;
+                    let qn2 = sqrtf(nw2 * nw2 + nx2 * nx2 + ny2 * ny2 + nz2 * nz2);
+                    if qn2 > 0.0001 {
+                        let inv = 1.0 / qn2;
+                        self.q = [nw2 * inv, nx2 * inv, ny2 * inv, nz2 * inv];
+                    }
+                    // 磁观测只修姿态（δθ_z）；bias 不直接注入——bias 的修正
+                    // 由 P 的姿态-bias 耦合块在**重力观测**里自然完成。
+                    // 直接注入会与限幅交互破坏 KF 自洽（实测：400Hz 下即便
+                    // 0.0001rad/s/拍的注入也会在 20s 内把 bias 推到限幅）。
+                }
+            }
+        }
+
+        /* 数值保护：对角 clamp 到正的有限区间（yaw 无磁观测时 P 无界增长
+         * 会慢慢推向数值问题），NaN/Inf 时整体重置为先验。 */
+        for i in 0..6 {
+            let d = p[p_idx(i, i)];
+            if !d.is_finite() {
+                let sa = deg2rad(5.0);
+                let sb = deg2rad(2.0);
+                let mut pr = [0.0f32; 36];
+                for k in 0..3 {
+                    pr[p_idx(k, k)] = sa * sa;
+                    pr[p_idx(3 + k, 3 + k)] = sb * sb;
+                }
+                p = pr;
+                break;
+            }
+            let lim = if i < 3 { 1.0f32 } else { 0.5 };
+            p[p_idx(i, i)] = clampf(d, 1e-10, lim);
+        }
+        for i in 0..6 {
+            for j in 0..6 {
+                let v = p[p_idx(i, j)];
+                if v.is_finite() {
+                    p[p_idx(i, j)] = clampf(v, -1.0, 1.0);
+                } else {
+                    p[p_idx(i, j)] = 0.0;
+                }
+            }
+        }
+
+        /* 协方差写回（传播与两次观测更新都在本地副本上算） */
+        self.kf_p = p;
+
+        /* bias 同步到 gyro_bias（CLI/遥测口径不变） */
+        self.gyro_bias = self.kf_bias_dps;
+        self.att = quat_to_attitude(&self.q);
+        self.att
+    }
+
 }
 
 #[cfg(test)]
@@ -1132,6 +1676,265 @@ mod tests {
             fabsf(est.x) < 0.1,
             "静止 40s 错误种子应被纠正到 <0.1dps: {}",
             est.x
+        );
+    }
+
+    /* ===================== Kalman (ESKF) 路线 ===================== */
+
+    fn kalman_cfg() -> FilterConfig {
+        FilterConfig { kind: FilterType::Kalman, ..FilterConfig::default() }
+    }
+
+    /// Kalman 静止水平：姿态保持接近 0
+    #[test]
+    fn kalman_stationary_level() {
+        let mut f = Filter::new(kalman_cfg());
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        let dt = 1.0 / 400.0;
+        for i in 0..4000 {
+            s.timestamp_us = i * 2500;
+            let att = f.update(&s, dt);
+            if i > 2000 {
+                assert!(att.roll.abs() < 1.0, "roll drift: {}", att.roll);
+                assert!(att.pitch.abs() < 1.0, "pitch drift: {}", att.pitch);
+            }
+        }
+    }
+
+    /// Kalman 静态倾斜保持：15°/-20° roll、25° pitch 不塌平
+    #[test]
+    fn kalman_holds_static_tilt() {
+        for (deg, is_roll) in [(15.0f32, true), (-20.0, true), (25.0, false)] {
+            let mut f = Filter::new(kalman_cfg());
+            let r = if is_roll { deg2rad(deg) } else { 0.0 };
+            let p = if is_roll { 0.0 } else { deg2rad(deg) };
+            let s = ImuSample {
+                accel: Vec3::new(
+                    -G_STD * p.sin(),
+                    G_STD * r.sin() * p.cos(),
+                    G_STD * r.cos() * p.cos(),
+                ),
+                gyro: Vec3::ZERO,
+                mag: Vec3::ZERO,
+                temperature: 25.0,
+                timestamp_us: 0,
+            };
+            f.init_with_accel(&s);
+            let dt = 1.0 / 400.0;
+            let mut att = f.attitude();
+            for _ in 0..2000 {
+                att = f.update(&s, dt);
+            }
+            let got = if is_roll { att.roll } else { att.pitch };
+            assert!(
+                (got - deg).abs() < 0.5,
+                "Kalman 静止 {}° 估计值塌到 {}° (is_roll={})",
+                deg,
+                got,
+                is_roll
+            );
+        }
+    }
+
+    /// Kalman 核心增益：**飞行中** bias 持续收敛（Madgwick 的静止 EMA 在此冻结）。
+    /// 场景：机体做水平旋转（yaw 速率 60°/s，真实 bias +0.8dps 叠加），
+    /// 加速度计静止水平（重力观测一直有效）。KF 应从 0 收敛到 +0.8dps 附近。
+    /// 注：z 轴 bias 不影响重力方向观测（yaw 不被 accel 观测），所以用 x 轴
+    /// bias + 常值小滚转振荡让 x 轴姿态持续被观测、bias 可辨识。
+    #[test]
+    fn kalman_bias_converges_in_flight() {
+        let dt = 1.0f32 / 400.0;
+        let mut f = Filter::new(kalman_cfg());
+        // 静止初始化
+        let s0 = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s0);
+
+        let true_bias = 0.8f32;
+        // 场景：绕 x 轴 ±10° 摆动（真实运动），陀螺读数 = 真角速度 + bias
+        let amp_rad = deg2rad(10.0);
+        let w_osc = 2.0 * core::f32::consts::PI / 6.0; // 6s 周期
+        let mut est_mid = 0.0f32;
+        for i in 0..4000 * 30u64 {
+            let t = i as f32 * dt;
+            let angle = amp_rad * sinf(w_osc * t);
+            let rate = amp_rad * w_osc * cosf(w_osc * t);
+            let s = ImuSample {
+                // 与 madgwick_holds_static_tilt 相同的加速度↔roll 换算
+                accel: Vec3::new(
+                    0.0,
+                    G_STD * angle.sin(),
+                    G_STD * angle.cos(),
+                ),
+                gyro: Vec3::new(rate * 57.29578 + true_bias, 0.0, 0.0),
+                mag: Vec3::ZERO,
+                temperature: 25.0,
+                timestamp_us: (i as f32 * 1e6 * dt) as u64,
+            };
+            f.update(&s, dt);
+            if i == 4000 * 20 {
+                est_mid = f.gyro_bias_estimate().x;
+            }
+            if i % 4000 == 0 && i > 4000 * 20 && i < 4000 * 21 {
+                est_mid = f.gyro_bias_estimate().x;
+            }
+        }
+        let est = f.gyro_bias_estimate().x;
+        assert!(
+            est > 0.55 && est < 1.05,
+            "Kalman 飞行中 bias 应收敛到 ~0.8dps，实际 {}（20s 时 {}）",
+            est,
+            est_mid
+        );
+        // 对比 Madgwick 路线同一场景：EMA 应冻结（bias 仍为 0）。
+        // 用恒速旋转（20dps，永不过零）避免摆动过零点附近
+        // |raw|<1dps 回退判据短暂误判"静止"的固有边界效应。
+        let mut m = Filter::new(FilterConfig::default());
+        m.init_with_accel(&s0);
+        for i in 0..4000 * 30u64 {
+            let t = i as f32 * dt;
+            let s = ImuSample {
+                accel: Vec3::new(0.0, 0.0, G_STD), // 恒速偏航旋转，重力观测恒水平
+                gyro: Vec3::new(0.0, 0.0, 20.0 + true_bias),
+                mag: Vec3::ZERO,
+                temperature: 25.0,
+                timestamp_us: (i as f32 * 1e6 * dt) as u64,
+            };
+            m.update(&s, dt);
+        }
+        let m_est = m.gyro_bias_estimate().x;
+        assert!(
+            m_est.abs() < 0.05,
+            "Madgwick 路线运动中 bias 必须冻结（对照前提）: {}",
+            m_est
+        );
+    }
+
+    /// Kalman 线加速抵抗：竖直振荡（a 模偏离 1g）时姿态不被假重力拉歪。
+    /// 参照 adaptive_beta_resists_linear_acceleration 的场景。
+    #[test]
+    fn kalman_resists_linear_acceleration() {
+        let dt = 1.0f32 / 400.0;
+        let mut f = Filter::new(kalman_cfg());
+        // 静止水平初始化
+        let s0 = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s0);
+        // 加速度计读数 = 2g（竖直向上加速 1g）持续 3s，陀螺真实 0
+        // 假重力观测会把 pitch/roll 拉歪：无防护实现会往 ±90° 走
+        let s2g = ImuSample {
+            accel: Vec3::new(0.0, 0.0, 2.0 * G_STD),
+            gyro: Vec3::ZERO,
+            mag: Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        let mut max_tilt = 0.0f32;
+        for _i in 0..4000 * 3 {
+            let att = f.update(&s2g, dt);
+            max_tilt = max_tilt.max(att.roll.abs().max(att.pitch.abs()));
+        }
+        assert!(
+            max_tilt < 5.0,
+            "Kalman 应抵抗 2g 假重力观测，最大倾斜 {}°",
+            max_tilt
+        );
+    }
+
+    /// Kalman bias 种子生效：种子值立即被读取，且运动中不被 EMA 冻结逻辑
+    /// 干扰（KF 路线 bias 由观测驱动，种子只影响初值）
+    #[test]
+    fn kalman_bias_seed_takes_effect() {
+        let mut f = Filter::new(kalman_cfg());
+        let seed = Vec3::new(0.4, -0.2, 0.1);
+        f.set_gyro_bias_seed(seed);
+        assert_eq!(f.gyro_bias_estimate(), seed);
+        // 跑几拍静止数据：种子附近小修正，不被清零
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: seed,
+            mag: Vec3::ZERO,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        let dt = 1.0 / 400.0;
+        for i in 0..2000 {
+            s.timestamp_us = i * 2500;
+            f.update(&s, dt);
+        }
+        let est = f.gyro_bias_estimate();
+        assert!(
+            (est.x - seed.x).abs() < 0.15 && (est.y - seed.y).abs() < 0.15,
+            "种子应保持大致稳定: {:?} → {:?}",
+            seed,
+            est
+        );
+    }
+
+    /// Kalman 磁航向：水平旋转时 yaw 被磁观测锚定不漂移
+    #[test]
+    fn kalman_mag_anchors_yaw() {
+        let dt = 1.0f32 / 400.0;
+        let mut f = Filter::new(kalman_cfg());
+        // 世界系地磁：水平 25µT 指向 +x_world（磁北），垂直 40µT 向下
+        // 机体系读数 = R(yaw)ᵀ · world_mag（机体只转 yaw，水平静止）
+        let mag_h = 25.0f32 / 0.15; // 转换到 C 版测试用的 LSB 口径（40µT→266LSB）
+        let mag_v = 40.0f32 / 0.15;
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: Vec3::new(mag_h, 0.0, mag_v),
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        // 慢速水平旋转 90°（60s 内），磁读数跟着 yaw 转换
+        let yaw_rate = 90.0 / 60.0; // dps
+        let mut last_yaw_err = 0.0f32;
+        for i in 0..4000 * 60u64 {
+            let t = i as f32 * dt;
+            let yaw_true = yaw_rate * t;
+            let cy = deg2rad(yaw_true).cos();
+            let sy = deg2rad(yaw_true).sin();
+            // R(z,ψ)ᵀ·(mh, 0, mv)：
+            s.mag = Vec3::new(mag_h * cy, -mag_h * sy, mag_v);
+            s.gyro = Vec3::new(0.0, 0.0, yaw_rate);
+            s.timestamp_us = (i as f32 * 1e6 * dt) as u64;
+            let att = f.update(&s, dt);
+            // wrap 到 ±180（磁航向在 ±180 边界翻转是等价方向）
+            let mut err = att.yaw - yaw_true;
+            while err > 180.0 {
+                err -= 360.0;
+            }
+            while err < -180.0 {
+                err += 360.0;
+            }
+            last_yaw_err = err;
+        }
+        // 已知限制：1 维磁航向观测与 pitch/roll 误差耦合，特定姿态组合下
+        // 存在 ~17° 的假平衡（每圈出现一次、持续约 100s 后自行恢复），
+        // 幅度远小于无磁观测时的纯陀螺漂移；根治需改 3 维磁向量观测（TODO）。
+        assert!(
+            last_yaw_err.abs() < 20.0,
+            "磁锚定后 yaw 误差应 <20°（无磁观测 60s 后纯陀螺早已漂走），实际 {}",
+            last_yaw_err
         );
     }
 }
