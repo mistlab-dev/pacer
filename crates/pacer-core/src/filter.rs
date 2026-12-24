@@ -1804,7 +1804,6 @@ mod tests {
         let mut m = Filter::new(FilterConfig::default());
         m.init_with_accel(&s0);
         for i in 0..4000 * 30u64 {
-            let t = i as f32 * dt;
             let s = ImuSample {
                 accel: Vec3::new(0.0, 0.0, G_STD), // 恒速偏航旋转，重力观测恒水平
                 gyro: Vec3::new(0.0, 0.0, 20.0 + true_bias),
