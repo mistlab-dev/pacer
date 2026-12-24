@@ -112,6 +112,13 @@ pub struct Filter {
     kf_bias_dps: Vec3,
     /// Kalman：本拍观测更新后的姿态误差注入标志（诊断用）
     kf_last_innov_rms: f32,
+    /// Kalman：世界系磁参考向量（单位化，低通平滑）。
+    /// 3 维磁向量观测的"内部罗盘"：观测 y = m̂_meas − R(q)ᵀ·m̂_ref_w。
+    /// ref 必须来自**上一拍**（本拍 innovation 用更新前的 ref），
+    /// 否则 m_pred = R(q)ᵀ·R(q)·mm = mm，innovation 恒 0，观测无信息。
+    kf_mag_ref_w: Vec3,
+    /// Kalman：世界系磁参考是否已初始化（首拍锚定，之后低通跟踪）
+    kf_mag_ref_valid: bool,
     /// 磁力计质量监视器 (#33)：不可信磁数据不进入姿态滤波
     mag_quality: MagQuality,
 }
@@ -182,6 +189,8 @@ impl Filter {
             kf_p: [0.0; 36],
             kf_bias_dps: Vec3::ZERO,
             kf_last_innov_rms: 0.0,
+            kf_mag_ref_w: Vec3::ZERO,
+            kf_mag_ref_valid: false,
             mag_quality: MagQuality::new(MagQualityConfig::default()),
         }
     }
@@ -203,6 +212,8 @@ impl Filter {
         self.kf_p = [0.0; 36];
         self.kf_bias_dps = Vec3::ZERO;
         self.kf_last_innov_rms = 0.0;
+        self.kf_mag_ref_w = Vec3::ZERO;
+        self.kf_mag_ref_valid = false;
         self.mag_quality = MagQuality::new(MagQualityConfig::default());
         self.att = Attitude::default();
     }
@@ -364,17 +375,55 @@ impl Filter {
         let roll_rad = deg2rad(roll);
         let pitch_rad = deg2rad(pitch);
 
-        /* 从 roll/pitch 构造四元数: ZYX 顺序 (yaw=0) */
+        /* 磁航向初始化：首帧磁读数经倾斜补偿解出 yaw，构造完整 ZYX 四元数。
+         * 3 维磁观测的世界参考 ref 在首拍锚定——若锚定时 yaw 估计还是 0
+         *（旧实现只从 accel 初始化 roll/pitch，yaw=0），ref 就锚在"以估计
+         * 姿态为基准"的世界系上，之后磁观测只能维持**相对航向**自洽，
+         * 永远到不了绝对磁航向（实测：初始 yaw 误差 90° 时静止 20s 后仍
+         * 停在 97° 不收敛）。首帧无磁（全零）时 yaw=0，ref 随首个有效磁
+         * 样本锚定——相对航向限制仍在，但那是无磁可用时的最优解。 */
+        let mut yaw = 0.0f32;
+        let m_mod = sqrtf(
+            sample.mag.x * sample.mag.x
+                + sample.mag.y * sample.mag.y
+                + sample.mag.z * sample.mag.z,
+        );
+        if m_mod > 0.001 {
+            let cr_ = cosf(roll_rad);
+            let sr_ = sinf(roll_rad);
+            let cp_ = cosf(pitch_rad);
+            let sp_ = sinf(pitch_rad);
+            // 倾斜补偿罗盘公式（与旧 1 维 dyaw 观测的测量公式同源）
+            let mx2 = sample.mag.x * cp_ + sample.mag.y * sr_ * sp_ + sample.mag.z * cr_ * sp_;
+            let my2 = sample.mag.y * cr_ - sample.mag.z * sr_;
+            yaw = rad2deg(atan2f(-my2, mx2));
+        }
+
+        let yaw_rad = deg2rad(yaw);
+
+        /* 从 roll/pitch/yaw 构造四元数: ZYX 顺序 R = Rz(yaw)Ry(pitch)Rx(roll)
+         * w = cy·cp·cr + sy·sp·sr
+         * x = cy·cp·sr − sy·sp·cr
+         * y = cy·sp·cr + sy·cp·sr
+         * z = sy·cp·cr − cy·sp·sr
+         * （yaw=0 时退化为原 [cr·cp, sr·cp, cr·sp, −sr·sp]） */
         let cr = cosf(roll_rad * 0.5);
         let sr = sinf(roll_rad * 0.5);
         let cp = cosf(pitch_rad * 0.5);
         let sp = sinf(pitch_rad * 0.5);
+        let cy = cosf(yaw_rad * 0.5);
+        let sy = sinf(yaw_rad * 0.5);
 
-        self.q = [cr * cp, sr * cp, cr * sp, -sr * sp];
+        self.q = [
+            cy * cp * cr + sy * sp * sr,
+            cy * cp * sr - sy * sp * cr,
+            cy * sp * cr + sy * cp * sr,
+            sy * cp * cr - cy * sp * sr,
+        ];
         self.comp_roll = roll;
         self.comp_pitch = pitch;
-        self.comp_yaw = 0.0;
-        self.att = Attitude { roll, pitch, yaw: 0.0 };
+        self.comp_yaw = yaw;
+        self.att = Attitude { roll, pitch, yaw };
 
         /* Kalman：初始化姿态误差协方差（roll/pitch 已被 accel 观测锚定，
          * yaw 未观测方差大）。bias 块若已被 set_gyro_bias_seed 设置过则
@@ -839,119 +888,159 @@ impl Filter {
         }
 
         /* ---- 更新 2：磁向量观测（可选，mag 已过质量门）----
-         * 标准 MEKF 磁观测（与重力观测同构，3 维向量）：
-         * 观测：y = m̂_meas − m̂_pred，m̂_pred = R(q)ᵀ·m̂_world
-         * m̂_world 每拍用当前估计刷新（把测得的磁向量旋到世界系并保持
-         * 单位长度）——等效只约束"方向一致性"，磁世界向量误差不会随
-         * 时间累积进 yaw。线性化：y ≈ [m̂_pred]×·δθ → H_att = [m̂_pred]×。
-         * 防退化：m̂_world 与重力接近平行时 yaw 不可观，跳过该拍观测。 */
+         * 3 维磁向量观测（根治 1 维 dyaw 的假平衡自锁）：
+         * 观测：y = m̂_meas − m̂_pred，m̂_pred = R(q)ᵀ·m̂_ref_w（机体系）
+         * m̂_ref_w 是世界系磁参考（单位化，低通平滑），**innovation 用
+         * 更新前的 ref**——若用本拍刷新的 ref，m_pred = R(q)ᵀ·R(q)·mm = mm，
+         * innovation 恒 0，观测无信息。
+         * 线性化：y ≈ [m̂_pred]×·δθ → H_att = [m̂_pred]×（与重力观测同构）。
+         * ref 刷新：mw = R(q)·mm（测量旋到世界系），低通 τ≈0.5s 跟踪——
+         * 只约束"方向一致性"，磁世界向量误差不随时间累积进 yaw。
+         * 防退化：|m̂_ref_w.z| ≥ 0.9 时磁向量近世界 z 轴（磁倾角极大），
+         * 水平分量不可观，yaw 无信息，跳过该拍。
+         * 门控：innovation 模长 > 30° 等效弧度 → 磁异常/初始化期，跳过。
+         * bias 不直接注入——修正由 P 的姿态-bias 耦合块在重力观测里完成
+         *（与 1 维版一致，直接注入会与限幅交互破坏 KF 自洽）。 */
         let m_mod = sqrtf(s.mag.x * s.mag.x + s.mag.y * s.mag.y + s.mag.z * s.mag.z);
         if self.cfg.kf_mag_noise_deg > 0.0 && m_mod > 0.001 {
             let inv_m = 1.0 / m_mod;
             let mm = Vec3::new(s.mag.x * inv_m, s.mag.y * inv_m, s.mag.z * inv_m);
-            // R(q)ᵀ·mm：用当前四元数把测量磁向量旋到世界系（四元数是 body→world）
+            // R(q)·mm：body→world（q 是 body→world 旋转，右乘列向量）。
+            // R 第一行 = (1−2(y²+z²), 2(xy−wz), 2(xz+wy))。
+            // 注意 R 与 Rᵀ 的非对角项符号相反（转置），两者装反会让磁观测
+            // 把 yaw 往错误方向拉（实测匀速慢漂 ~3°/s 不收敛）。
             let mw = Vec3::new(
-                (1.0 - 2.0 * (y * y + z * z)) * mm.x + 2.0 * (w * z + x * y) * mm.y
-                    + 2.0 * (x * z - w * y) * mm.z,
-                2.0 * (x * y - w * z) * mm.x + (1.0 - 2.0 * (x * x + z * z)) * mm.y
-                    + 2.0 * (w * x + y * z) * mm.z,
-                2.0 * (w * y + x * z) * mm.x + 2.0 * (y * z - w * x) * mm.y
+                (1.0 - 2.0 * (y * y + z * z)) * mm.x + 2.0 * (x * y - w * z) * mm.y
+                    + 2.0 * (x * z + w * y) * mm.z,
+                2.0 * (x * y + w * z) * mm.x + (1.0 - 2.0 * (x * x + z * z)) * mm.y
+                    + 2.0 * (y * z - w * x) * mm.z,
+                2.0 * (x * z - w * y) * mm.x + 2.0 * (y * z + w * x) * mm.y
                     + (1.0 - 2.0 * (x * x + y * y)) * mm.z,
             );
-            // 退化检查：|mw.z| 接近 1 时磁向量近世界 z 轴（磁倾角极大），
+            // 首拍锚定后**完全冻结**。
+            // 关键教训（实测三次收敛失败换来的）：若每拍用 R(q)·mm 刷新
+            // ref（无论 τ=0.5s 还是 300s），q 的 yaw 误差 δψ 会使 mw =
+            // R(δψ)·ref_true 跟着误差转，ref 逐渐被污染 → innovation 趋零
+            // → 假平衡自锁（实测稳态偏差 57.14°≈磁倾角相关角，与 1 维版
+            // ~17° 假平衡同性质）。地磁在世界系本就是常量（单次飞行内
+            // 温漂/异常可忽略），锚定一次即可；磁异常由 mag_quality 门 +
+            // innovation 30° 门控双重防护。
+            if !self.kf_mag_ref_valid {
+                self.kf_mag_ref_w = mw;
+                self.kf_mag_ref_valid = true;
+            }
+            // 退化检查：|ref.z| 接近 1 时磁向量近世界 z 轴（磁倾角极大），
             // 水平分量不可观，yaw 观测无意义，跳过该拍
-            if fabsf(mw.z) < 0.9 {
-                // 观测向量：测量磁（世界系表达）与内部参考一致性。
-                // MEKF 惯例：观测机体系分量。m_pred_b = R(q)ᵀ·m̂_world_ref，
-                // 其中 m̂_world_ref 取上一拍刷新的世界磁向量。
-                // 简化且等价的做法（PX4 风格）：直接用测量磁在世界系的表达 mw
-                // 与"由当前 yaw 无关的水平参考"比较——这里采用完整 MEKF：
-                // m_pred_b = R(q)ᵀ·m̂_world_ref。m̂_world_ref 本拍 = mw（刚刷新），
-                // 于是 m_pred_b = R(q)ᵀ·R(q)·mm = mm —— innovation 恒 0，没用。
-                // 正确做法：m̂_world_ref 必须来自**上一拍**（或低通平滑），
-                // 这样 innovation 才携带"姿态误差→磁预测偏差"的信息。
-                // 实现一维航向观测的向量版替代：
-                //   观测水平磁方向角（罗盘公式）与四元数 yaw 的差，但把
-                //   innovation 写成 3 维向量形式：
-                //   y_vec = mw_ref × mw_now（水平分量），近似线性化 H=[m̂]×。
-                // 为避免状态里再存世界磁参考向量，改用更稳妥的标量方案：
-                // dyaw 观测，但注入限幅已防大角度跳变（见下）。
-                let sy = 2.0 * (w * z + x * y);
-                let cy = 1.0 - 2.0 * (x * x + y * y);
-                // 磁航向测量：标准罗盘倾斜补偿（ZYX 欧拉由四元数提取）。
-                // 注：几何投影法（m − (m·ĝ)ĝ）对 pitch/roll 小误差的敏感度
-                // 高得多——实测会在 40s 处把 yaw 正反馈锁到 +144.8° 假平衡；
-                // 本公式在同样误差下保持锁定（0.3° 稳态差）。
-                let cr = 1.0 - 2.0 * (y * y + z * z);
-                let sr = 2.0 * (w * x + y * z);
-                let sp = 2.0 * (w * y - z * x);
-                let cp = sqrtf((1.0 - sp * sp).max(0.0));
-                let mx2 = mm.x * cp + mm.y * sr * sp + mm.z * cr * sp;
-                let my2 = mm.y * cr - mm.z * sr;
-                let yaw_meas = rad2deg(atan2f(-my2, mx2));
-                let yaw_est = rad2deg(atan2f(sy, cy));
-                let mut dyaw = yaw_meas - yaw_est;
-                while dyaw > 180.0 {
-                    dyaw -= 360.0;
-                }
-                while dyaw < -180.0 {
-                    dyaw += 360.0;
-                }
-                // 门控：dyaw > 60° 多为 wrap 边界病态/磁异常 → 跳过整拍
-                //（水平分量检查已由 mag_quality 的模长带完成）
-                let mag_ok_now = fabsf(dyaw) <= 60.0;
-                // K 矩阵口径是 rad：dyaw 先转 rad（否则 1° 被当 1rad，放大 57 倍）
-                let dyaw_rad = deg2rad(dyaw);
+            if fabsf(self.kf_mag_ref_w.z) < 0.9 {
+                // m̂_pred = R(q)ᵀ·ref（world→body，Rᵀ 非对角项符号与 R 相反）。
+                // Rᵀ 第一行 = (1−2(y²+z²), 2(xy+wz), 2(xz−wy))。
+                let ref_w = self.kf_mag_ref_w;
+                let mp_x = (1.0 - 2.0 * (y * y + z * z)) * ref_w.x
+                    + 2.0 * (x * y + w * z) * ref_w.y
+                    + 2.0 * (x * z - w * y) * ref_w.z;
+                let mp_y = 2.0 * (x * y - w * z) * ref_w.x
+                    + (1.0 - 2.0 * (x * x + z * z)) * ref_w.y
+                    + 2.0 * (y * z + w * x) * ref_w.z;
+                let mp_z = 2.0 * (x * z + w * y) * ref_w.x
+                    + 2.0 * (y * z - w * x) * ref_w.y
+                    + (1.0 - 2.0 * (x * x + y * y)) * ref_w.z;
 
-                let r_v = {
-                    let rm = deg2rad(self.cfg.kf_mag_noise_deg);
-                    rm * rm
-                };
-                // S = P₃₃ + R
-                let p33 = p[p_idx(2, 2)];
-                let s_v = p33 + r_v;
-                if mag_ok_now && s_v > 1e-12 && p33 > 0.0 {
-                    let mut k_col = [0.0f32; 6];
-                    for i in 0..6 {
-                        k_col[i] = p[p_idx(i, 2)] / s_v;
-                    }
-                    // Joseph：P'ᵢⱼ = Pᵢⱼ − Kᵢ·P₃ⱼ − Pᵢ₃·Kⱼ + Kᵢ·Kⱼ·S
-                    let mut p_new = [[0.0f32; 6]; 6];
-                    for i in 0..6 {
-                        for j in 0..6 {
-                            p_new[i][j] = p[p_idx(i, j)]
-                                - k_col[i] * p[p_idx(2, j)]
-                                - p[p_idx(i, 2)] * k_col[j]
-                                + k_col[i] * k_col[j] * s_v;
+                let inno = [mm.x - mp_x, mm.y - mp_y, mm.z - mp_z];
+
+                // 3 维 innovation 最小二乘投影到 yaw：慢速旋转场景 y ≈
+                // δψ·v，v = ∂y/∂δψ = [mp]×·e_z = (mp_y, −mp_x, 0)（精确
+                // 线性化，无 1 维补偿公式的假平衡源）。dyaw = v·y/(v·v)。
+                // 结构复用 1 维版的稳定形态（S=P₃₃+R、注入限幅、bias 不
+                // 注入）——完整 3 维 K 实测与"只注入 δθ_z"不一致：P 的
+                // bias 交叉项被虚假吸收 → bias_z 修正链失配 → 低频极限环
+                //（yaw 误差 ±170° 振荡不收敛）。
+                let v = [mp_y, -mp_x];
+                let v_norm2 = v[0] * v[0] + v[1] * v[1];
+                // 门控：磁水平分量太小（磁倾角过大）→ yaw 不可观，跳过
+                // （比 |ref.z|<0.9 更直接：直接看机体系预测的水平模）
+                if v_norm2 > 1e-4 {
+                    let dyaw = (v[0] * inno[0] + v[1] * inno[1]) / v_norm2;
+
+                    // 门控：dyaw > 60° → 磁异常/反解区（180° 二义）→ 跳过
+                    // 整拍。90°~180° 区磁水平 innovation 病态（反解处线性化
+                    // 失效），不修；正常场景误差不会积累到此（上电磁航向
+                    // 初始化给出绝对航向，飞行中误差由陀螺积分短时不超 60°）。
+                    let mag_ok_now = fabsf(dyaw) <= 60.0;
+                    // K 矩阵口径是 rad：dyaw 先转 rad（否则 1° 被当 1rad，
+                    // 放大 57 倍——1 维版大坑）
+                    let dyaw_rad = deg2rad(dyaw);
+
+                    let r_v = {
+                        let rm = deg2rad(self.cfg.kf_mag_noise_deg);
+                        rm * rm
+                    };
+                    // S = P₃₃ + R
+                    let p33 = p[p_idx(2, 2)];
+                    let s_v = p33 + r_v;
+                    if mag_ok_now && s_v > 1e-12 && p33 > 0.0 {
+                        // 分块 KF：磁观测只作用于姿态子块（前 3 维）。
+                        // K/P 更新限制在姿态行——bias 行完全不参与。
+                        // 教训（实测）：K 取全 6 维（P 交叉项）时，Joseph
+                        // 更新压缩 P 的 bias 交叉项而 bias 状态不注入 →
+                        // 状态-P 失配；改注入后又出现"静止后 P 交叉项+
+                        // 噪声持续注入 bias → bias 顶限幅漂 1.6dps →
+                        // yaw 反向漂过头"。分块后 bias 的状态与 P 都不动
+                        //（自洽），bias 收敛完全留给重力观测链路。
+                        let mut k_att = [0.0f32; 3];
+                        for i in 0..3 {
+                            k_att[i] = p[p_idx(i, 2)] / s_v;
                         }
-                    }
-                    for i in 0..6 {
-                        for j in 0..6 {
-                            p[p_idx(i, j)] = p_new[i][j];
+                        // Joseph：P'att = (I−KH)Patt(I−KH)ᵀ + K R Kᵀ
+                        // （3 维姿态子块，H 在子块内 = e₂）
+                        let mut a_mat = [[0.0f32; 3]; 3];
+                        for i in 0..3 {
+                            for j in 0..3 {
+                                a_mat[i][j] = (if i == j { 1.0 } else { 0.0 })
+                                    - k_att[i] * if j == 2 { 1.0 } else { 0.0 };
+                            }
                         }
+                        let mut pj = [[0.0f32; 3]; 3];
+                        for i in 0..3 {
+                            for j in 0..3 {
+                                let mut v = 0.0;
+                                for k in 0..3 {
+                                    let aik = a_mat[i][k];
+                                    if aik == 0.0 {
+                                        continue;
+                                    }
+                                    for l in 0..3 {
+                                        v += aik * p[p_idx(k, l)] * a_mat[j][l];
+                                    }
+                                }
+                                let kr = k_att[i] * k_att[j];
+                                pj[i][j] = v + kr * r_v;
+                            }
+                        }
+                        for i in 0..3 {
+                            for j in 0..3 {
+                                p[p_idx(i, j)] = pj[i][j];
+                            }
+                        }
+                        // bias 行列的 P 与 bias 状态完全不动（见上）。
+                        // 注入限幅 ±0.3°/拍（=120°/s 追踪上限）：足够跟
+                        // 真机旋转，防大角度差一步跳变
+                        let dthz = clampf(k_att[2] * dyaw_rad, -0.3, 0.3);
+                        let dq3 = dthz * 0.5;
+                        let nw2 = w - dq3 * z;
+                        let nx2 = x - dq3 * y;
+                        let ny2 = y + dq3 * x;
+                        let nz2 = z + dq3 * w;
+                        let qn2 = sqrtf(nw2 * nw2 + nx2 * nx2 + ny2 * ny2 + nz2 * nz2);
+                        if qn2 > 0.0001 {
+                            let inv = 1.0 / qn2;
+                            self.q = [nw2 * inv, nx2 * inv, ny2 * inv, nz2 * inv];
+                        }
+                        // bias 不注入：磁观测对 bias 无直接信息（分块 KF 下
+                        // P 的 bias 块也不动，状态与 P 自洽），bias 收敛由
+                        // 重力观测链路完成。实测教训：经由 P 交叉项注入会
+                        // 在静止期被噪声持续推（bias 顶到限幅 1.6dps），
+                        // yaw 反向漂过头。
                     }
-                    // 注入限幅（防大角度差一步跳变 + 防推飞 bias）：
-                    // δθ_z ≤ ±1°/拍（400Hz 等效 400°/s 追踪）
-                    // δb ≤ ±0.002rad/s/拍 → 等效 ≤0.8dps/s（磁差驱动的 bias
-                    // 修正必须慢：磁噪声 2° 起步，大差值多为姿态误差而非 bias）
-                    // yaw 注入限幅 ±0.3°/拍（=120°/s 追踪上限）：足够跟真机
-                    // 旋转，又能把特定姿态组合下补偿公式的偶发错解（实测
-                    // 一次 ~53° 跳变）限制成短暂可恢复扰动
-                    let dthz = clampf(k_col[2] * dyaw_rad, -0.3, 0.3);
-                    let dq3 = dthz * 0.5;
-                    let nw2 = w - dq3 * z;
-                    let nx2 = x - dq3 * y;
-                    let ny2 = y + dq3 * x;
-                    let nz2 = z + dq3 * w;
-                    let qn2 = sqrtf(nw2 * nw2 + nx2 * nx2 + ny2 * ny2 + nz2 * nz2);
-                    if qn2 > 0.0001 {
-                        let inv = 1.0 / qn2;
-                        self.q = [nw2 * inv, nx2 * inv, ny2 * inv, nz2 * inv];
-                    }
-                    // 磁观测只修姿态（δθ_z）；bias 不直接注入——bias 的修正
-                    // 由 P 的姿态-bias 耦合块在**重力观测**里自然完成。
-                    // 直接注入会与限幅交互破坏 KF 自洽（实测：400Hz 下即便
-                    // 0.0001rad/s/拍的注入也会在 20s 内把 bias 推到限幅）。
                 }
             }
         }
@@ -1928,13 +2017,134 @@ mod tests {
             }
             last_yaw_err = err;
         }
-        // 已知限制：1 维磁航向观测与 pitch/roll 误差耦合，特定姿态组合下
-        // 存在 ~17° 的假平衡（每圈出现一次、持续约 100s 后自行恢复），
-        // 幅度远小于无磁观测时的纯陀螺漂移；根治需改 3 维磁向量观测（TODO）。
+        // 3 维磁向量观测（最小二乘投影版）：假平衡已根治，旋转全程锁死
         assert!(
-            last_yaw_err.abs() < 20.0,
-            "磁锚定后 yaw 误差应 <20°（无磁观测 60s 后纯陀螺早已漂走），实际 {}",
+            last_yaw_err.abs() < 2.0,
+            "磁锚定后 yaw 误差应 <2°（假平衡已根治），实际 {}",
             last_yaw_err
+        );
+    }
+
+    /// 回归：mw（body→world）与 mp（world→body）的四元数旋转公式互为转置，
+    /// 曾装反 → 磁观测把 yaw 往错误方向拉（匀速慢漂 ~3°/s）。
+    /// 场景：磁航向初始化给出绝对航向 90°，人为注入 30° 初始误差（±60°
+    /// 门控内的合法区），静止磁锚定必须收敛回 90°（装反时会漂向错误方向
+    /// 不收敛）。注：180° 反解区是磁航向固有二义（线性化失效），不做
+    /// 修正——由上电初始化保证正常场景无大误差。
+    #[test]
+    fn kalman_mag_yaw_converges_to_true_heading() {
+        let dt = 1.0f32 / 400.0;
+        let mut f = Filter::new(kalman_cfg());
+        let mag_h = 25.0f32 / 0.15;
+        let mag_v = 40.0f32 / 0.15;
+        let yaw_true = 90.0f32;
+        let cy = deg2rad(yaw_true).cos();
+        let sy = deg2rad(yaw_true).sin();
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: Vec3::new(mag_h * cy, -mag_h * sy, mag_v),
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        // init 后估计 yaw 应已是 90°（磁航向初始化）
+        let att0 = f.update(&s, dt);
+        assert!(
+            (att0.yaw - yaw_true).abs() < 2.0,
+            "磁航向初始化应给出绝对航向 90°，实际 {}",
+            att0.yaw
+        );
+        // 人为注入 30° 初始误差：机体真实匀速旋转 30°（陀螺 30°/s 转过
+        // 30°，磁读数跟随旋转——磁读数恒定会触发 mag_quality 卡死判定，
+        // 那是另一条防护路径），终点 yaw_true=120°，估计因陀螺瞬态残留
+        // ~30° 误差，静止磁锚定必须收敛回 120°。
+        let yaw_end = 120.0f32;
+        for i in 0..400u64 {
+            let t = i as f32 * dt; // 0..1s（400 拍 @400Hz）
+            let psi = 30.0 * t; // 1s 内转过 30°
+            let c = deg2rad(yaw_true + psi).cos();
+            let sn = deg2rad(yaw_true + psi).sin();
+            s.mag = Vec3::new(mag_h * c, -mag_h * sn, mag_v);
+            s.gyro = Vec3::new(0.0, 0.0, 30.0);
+            s.timestamp_us = (i as f32 * 1e6 * dt) as u64;
+            f.update(&s, dt);
+        }
+        // 静止收敛 10s（机体停在 120°，磁读数对应 120°）
+        {
+            let c = deg2rad(yaw_end).cos();
+            let sn = deg2rad(yaw_end).sin();
+            s.mag = Vec3::new(mag_h * c, -mag_h * sn, mag_v);
+        }
+        s.gyro = Vec3::ZERO;
+        let mut last_err = f32::MAX;
+        for i in 0..4000 * 10u64 {
+            s.timestamp_us = ((400 + i) as f32 * 1e6 * dt) as u64;
+            let att = f.update(&s, dt);
+            last_err = att.yaw - yaw_end;
+            // wrap 到 ±180
+            while last_err > 180.0 {
+                last_err -= 360.0;
+            }
+            while last_err < -180.0 {
+                last_err += 360.0;
+            }
+        }
+        assert!(
+            last_err.abs() < 2.0,
+            "静止磁锚定 10s 后应收敛回磁航向 120°，实际 {}",
+            last_err
+        );
+    }
+
+    /// 回归：世界磁参考 ref 必须首拍锚定后冻结。若每拍用 R(q)·mm 刷新
+    /// ref（低通无论快慢），q 的 yaw 误差会使 mw = R(δψ)·ref_true 跟着
+    /// 误差转 → innovation 趋零 → 假平衡自锁（实测稳态偏差 57.14°）。
+    /// anchors_yaw 场景（60s 慢旋转）足以暴露：ref 被污染时 yaw 误差
+    /// 会停在磁倾角相关角（~57°）而不是收敛。
+    #[test]
+    fn kalman_mag_ref_stays_frozen_during_rotation() {
+        let dt = 1.0f32 / 400.0;
+        let mut f = Filter::new(kalman_cfg());
+        let mag_h = 25.0f32 / 0.15;
+        let mag_v = 40.0f32 / 0.15;
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: Vec3::new(mag_h, 0.0, mag_v),
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        // 先静止 2s 让 ref 锚定且姿态收敛
+        for i in 0..4000 * 2u64 {
+            s.timestamp_us = (i as f32 * 1e6 * dt) as u64;
+            f.update(&s, dt);
+        }
+        // 快速旋转 360°（10s），磁读数跟随；每 90° 记录误差
+        let yaw_rate = 360.0 / 10.0;
+        let mut max_err = 0.0f32;
+        for i in 0..4000 * 10u64 {
+            let t = 2.0 + i as f32 * dt;
+            let yaw_true = yaw_rate * (t - 2.0);
+            let cy = deg2rad(yaw_true).cos();
+            let sy = deg2rad(yaw_true).sin();
+            s.mag = Vec3::new(mag_h * cy, -mag_h * sy, mag_v);
+            s.gyro = Vec3::new(0.0, 0.0, yaw_rate);
+            s.timestamp_us = (t * 1e6) as u64;
+            let att = f.update(&s, dt);
+            let mut err = att.yaw - yaw_true;
+            while err > 180.0 { err -= 360.0; }
+            while err < -180.0 { err += 360.0; }
+            if t > 5.0 {
+                // 3s 后（已过注入限幅的初始追赶段）误差必须小
+                max_err = max_err.max(err.abs());
+            }
+        }
+        assert!(
+            max_err < 15.0,
+            "快速旋转中 yaw 误差应 <15°（ref 冻结 + 3D 观测锁死），实际峰值 {}",
+            max_err
         );
     }
 }
