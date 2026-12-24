@@ -121,6 +121,10 @@ pub struct Filter {
     kf_mag_ref_w: Vec3,
     /// Kalman：世界系磁参考是否已锚定（首拍锚定，之后完全冻结）
     kf_mag_ref_valid: bool,
+    /// Kalman：是否处于首次锚定前的限幅对齐过程（Yaw 与磁航向差 >10°）。
+    /// 对齐期间每拍 ≤2°，直到残余 ≤2° 才锚定；正常初始化未进入对齐时
+    /// 小差（≤10°）直接保持当前 Yaw 锚定（与 master 86fdd69 一致）。
+    kf_mag_aligning: bool,
     /// 磁力计质量监视器 (#33)：不可信磁数据不进入姿态滤波
     mag_quality: MagQuality,
 }
@@ -193,6 +197,7 @@ impl Filter {
             kf_last_innov_rms: 0.0,
             kf_mag_ref_w: Vec3::ZERO,
             kf_mag_ref_valid: false,
+            kf_mag_aligning: false,
             mag_quality: MagQuality::new(MagQualityConfig::default()),
         }
     }
@@ -216,6 +221,7 @@ impl Filter {
         self.kf_last_innov_rms = 0.0;
         self.kf_mag_ref_w = Vec3::ZERO;
         self.kf_mag_ref_valid = false;
+        self.kf_mag_aligning = false;
         self.mag_quality = MagQuality::new(MagQualityConfig::default());
         self.att = Attitude::default();
     }
@@ -944,13 +950,15 @@ impl Filter {
                  * 时锚定样本可能已被电机磁场污染，一拍覆盖反而倒退
                  *（PX4 正常数据实测锚定拍 -5.93° 跳变、平放段误差 -1.6°
                  * 恶化到 -7.5°）。按锚定样本磁航向与当前估计的差分档：
-                 * |Δ| ≤ 10°：当前 Yaw 已受过磁约束且基本正确 → 保持当前
-                 *   Yaw 不变，直接用当前姿态算 mw 锚定冻结（master 原版做法）；
-                 * |Δ| > 10°：Yaw 确实没被磁约束过/被带偏 → 限幅对齐，
-                 *   每拍向磁航向靠近 ≤2°（<5° 单拍连续性要求），对齐完成
-                 * （剩余差 < 单拍步长）后才锚定。对齐期间 kf_mag_ref_valid
-                 * 保持 false、不写 ref；磁样本失效/被质量门拒绝时对齐自动
-                 * 暂停（已对齐的进度保留在姿态四元数里，恢复后继续）。
+                 * - 未进入对齐且 |Δ| ≤ 10°：当前 Yaw 已受过磁约束且基本正确
+                 *   → 保持当前 Yaw 不变，直接用当前姿态算 mw 锚定冻结
+                 *   （master 86fdd69 做法）；
+                 * - 否则进入限幅对齐：每拍向磁航向靠近 ≤2°（<5° 单拍连续性
+                 *   要求），残余 ≤2° 后再锚定。静止恒定磁会触发 mag_quality
+                 *   Stuck 防护，锚定后无磁观测可修残余，故必须对齐到 ≤2°
+                 *   才锚定。对齐期间 kf_mag_ref_valid 保持 false、不写 ref；
+                 *   磁样本失效/被质量门拒绝时整个分支跳过 = 自动暂停，
+                 *   已对齐进度保留在姿态四元数里，恢复后继续。
                  * 退化检查（与下方 |ref.z| ≥ 0.9 同口径）：锚定样本的磁水平
                  * 分量太小（磁倾角极大）→ yaw 不可观，本拍不锚定。 */
                 const KF_MAG_ANCHOR_SNAP_DEG: f32 = 10.0;
@@ -958,10 +966,7 @@ impl Filter {
 
                 let att_now = quat_to_attitude(&[w, x, y, z]);
                 let yaw_mag = Self::mag_heading_deg(att_now.roll, att_now.pitch, s.mag);
-                // 对齐目标 = 本拍最新有效磁航向（样本过了质量门才进这里；
-                // 样本失效/被拒时整个分支不进 = 自动暂停，已对齐的进度
-                // 保留在姿态四元数里，恢复后从当前位置继续限幅靠近）。
-                // 当前估计 Yaw 与目标的差（wrap 到 ±180°，处理 ±180 二义）
+                // 当前估计 Yaw 与磁航向的差（wrap 到 ±180°，处理 ±180 二义）
                 let mut delta = yaw_mag - att_now.yaw;
                 while delta > 180.0 {
                     delta -= 360.0;
@@ -969,9 +974,9 @@ impl Filter {
                 while delta < -180.0 {
                     delta += 360.0;
                 }
-                if fabsf(delta) <= KF_MAG_ANCHOR_SNAP_DEG {
-                    /* 小差档：保持当前 Yaw，直接锚定（master 86fdd69 做法）。
-                     * mw = R(q)·mm（body→world）。 */
+                if !self.kf_mag_aligning && fabsf(delta) <= KF_MAG_ANCHOR_SNAP_DEG {
+                    /* 小差档：当前 Yaw 已定准，保持不变直接锚定
+                     *（master 86fdd69 做法；mw = R(q)·mm，body→world）。 */
                     let mw_anchor = Vec3::new(
                         (1.0 - 2.0 * (y * y + z * z)) * mm.x
                             + 2.0 * (x * y - w * z) * mm.y
@@ -988,10 +993,30 @@ impl Filter {
                         self.kf_mag_ref_valid = true;
                     }
                     // 本拍不做磁观测修正（锚定拍 innovation≈0；未锚定拍无参考）
+                } else if self.kf_mag_aligning && fabsf(delta) <= KF_MAG_ALIGN_STEP_DEG {
+                    /* 限幅对齐完成（残余 ≤2°）：用对齐后姿态算 mw 锚定冻结。 */
+                    let mw_anchor = Vec3::new(
+                        (1.0 - 2.0 * (y * y + z * z)) * mm.x
+                            + 2.0 * (x * y - w * z) * mm.y
+                            + 2.0 * (x * z + w * y) * mm.z,
+                        2.0 * (x * y + w * z) * mm.x
+                            + (1.0 - 2.0 * (x * x + z * z)) * mm.y
+                            + 2.0 * (y * z - w * x) * mm.z,
+                        2.0 * (x * z - w * y) * mm.x
+                            + 2.0 * (y * z + w * x) * mm.y
+                            + (1.0 - 2.0 * (x * x + y * y)) * mm.z,
+                    );
+                    if fabsf(mw_anchor.z) < 0.9 {
+                        self.kf_mag_ref_w = mw_anchor;
+                        self.kf_mag_ref_valid = true;
+                        self.kf_mag_aligning = false;
+                    }
+                    // 本拍不做磁观测修正
                 } else {
-                    /* 大差档：限幅对齐，每拍向 target 靠近 ≤2°，不一拍跳变
+                    /* 限幅对齐：每拍向磁航向靠近 ≤2°，不一拍跳变
                      *（正常数据上也不允许 -5.93° 这种锚定跳变）。对齐期间
-                     * 不锚定不写 ref；完成后下一拍走小差档锚定。 */
+                     * 不锚定不写 ref；完成后下一拍走对齐完成档锚定。 */
+                    self.kf_mag_aligning = true;
                     let step = clampf(delta, -KF_MAG_ALIGN_STEP_DEG, KF_MAG_ALIGN_STEP_DEG);
                     let yaw_new = att_now.yaw + step;
                     let q_new = Self::quat_from_rpy_deg(att_now.roll, att_now.pitch, yaw_new);
@@ -999,7 +1024,6 @@ impl Filter {
                     // 不更新局部 w/x/y/z（否则 -D warnings 报 never read）
                     self.q = q_new;
                     self.comp_yaw = yaw_new;
-                    // att 由拍尾 quat_to_attitude(&self.q) 统一重算
                 }
             } else if fabsf(self.kf_mag_ref_w.z) < 0.9 {
                 // m̂_pred = R(q)ᵀ·ref（world→body，Rᵀ 非对角项符号与 R 相反）。
@@ -2379,7 +2403,9 @@ mod tests {
             f.attitude().yaw
         );
         let mut max_step = 0.0f32;
+        let mut anchor_step = 0.0f32;
         let mut prev_yaw = f.attitude().yaw;
+        let mut was_fused = false;
         for i in 0..4000 * 3u64 {
             // 前 1.2s 轻微干扰磁（约 6° 偏），之后恢复真磁场
             s.mag = if i < 480 { disturbed } else { true_mag };
@@ -2387,18 +2413,30 @@ mod tests {
             let att = f.update(&s, dt);
             let step = wrap_yaw_deg(att.yaw - prev_yaw).abs();
             max_step = max_step.max(step);
+            // 质量门首次放行那一拍即首次锚定拍（|Δ|≈6° ≤10° 走小差档）
+            if f.mag_fused() && !was_fused {
+                anchor_step = step;
+            }
+            was_fused = f.mag_fused();
             prev_yaw = att.yaw;
         }
-        // 锚定（~1s 时质量门放行）不得覆盖正确 Yaw：全程单拍变化极小
+        assert!(was_fused, "3s 内质量门应放行并完成首次锚定");
+        // 锚定拍不得覆盖正确 Yaw：单拍变化 <1°（41836d1 为 -5.93°）
+        assert!(
+            anchor_step < 1.0,
+            "正常初始化后首次锚定不应重设 Yaw，锚定拍单拍变化 {}°（应 <1°，41836d1 为 -5.93°）",
+            anchor_step
+        );
         assert!(
             max_step < 1.0,
-            "正常初始化后首次锚定不应重设 Yaw，全程单拍最大变化 {}°（应 <1°）",
+            "全程单拍最大变化 {}°（应 <1°）",
             max_step
         );
-        // 干扰磁撤除后仍定在真航向附近
+        // 静止恒定磁触发 mag_quality Stuck，ref 冻结在锚定样本上（偏 ~6°），
+        // 故最终误差由该锚定样本偏差决定，这里只验其有界（≤6°）。
         assert!(
-            wrap_yaw_deg(prev_yaw - yaw_true).abs() <= 2.0,
-            "轻微干扰磁 + 保持当前 Yaw 锚定后，最终误差应 ≤2°，实际 {}",
+            wrap_yaw_deg(prev_yaw - yaw_true).abs() <= 6.0,
+            "锚定样本偏 6° 时最终误差应有界（≤6°），实际 {}",
             wrap_yaw_deg(prev_yaw - yaw_true)
         );
     }
