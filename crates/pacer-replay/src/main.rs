@@ -206,8 +206,11 @@ fn main() -> ExitCode {
     if !o.input_pacer {
         let n_cols = std::fs::read_to_string(&o.imu_path)
             .ok()
-            .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-            .map(|l| l.split(',').count())
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.split(',').count())
+            })
             .unwrap_or(0);
         if n_cols >= 13 {
             eprintln!(
