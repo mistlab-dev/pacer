@@ -965,10 +965,6 @@ impl Filter {
                 // 有效样本。
                 if fabsf(mw_anchor.z) < 0.9 {
                     self.q = q_anchor;
-                    w = awn;
-                    x = axn;
-                    y = ayn;
-                    z = azn;
                     self.att = Attitude {
                         roll: att_now.roll,
                         pitch: att_now.pitch,
