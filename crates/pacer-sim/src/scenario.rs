@@ -2084,8 +2084,15 @@ pub fn mag_quality() -> Report {
     let pitch_est = r.last.attitude.pitch.abs();
 
     // 电机/电源强干扰：脏数据被挡在融合外，姿态退回陀螺+加计
+    // 先跑 2s 正常地磁建立已锚定的世界磁参考（#61 起首次锚定会用磁航向
+    // 重设 Yaw；若首帧就是干扰磁，init 会被带偏 ~30°，干扰退出后首次
+    // 锚定必然一次性对齐到真航向，与下方"重新融合单拍 <5°"的连续性
+    // 断言语义冲突——那条断言验的是"已锚定后短暂干扰→恢复"的平滑性，
+    // 而"首帧异常磁后恢复对齐"由 #61 的单测专门覆盖）。
     let mut ri = Rig::new();
     ri.plant.set_attitude(0.0, 0.0);
+    ri.mag_mode = MagInject::Normal;
+    ri.run(2.0, fly_pose(), true, bat_ok());
     ri.mag_mode = MagInject::Interference;
     ri.run(2.0, fly_pose(), true, bat_ok());
     let fused_interf = ri.ctrl.filter.mag_fused();
