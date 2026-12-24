@@ -995,11 +995,9 @@ impl Filter {
                     let step = clampf(delta, -KF_MAG_ALIGN_STEP_DEG, KF_MAG_ALIGN_STEP_DEG);
                     let yaw_new = att_now.yaw + step;
                     let q_new = Self::quat_from_rpy_deg(att_now.roll, att_now.pitch, yaw_new);
+                    // 拍尾统一由 self.q 重算 att；本拍不走磁观测，
+                    // 不更新局部 w/x/y/z（否则 -D warnings 报 never read）
                     self.q = q_new;
-                    w = q_new[0];
-                    x = q_new[1];
-                    y = q_new[2];
-                    z = q_new[3];
                     self.comp_yaw = yaw_new;
                     // att 由拍尾 quat_to_attitude(&self.q) 统一重算
                 }
