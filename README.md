@@ -104,8 +104,18 @@ cargo run -p pacer-sim                       # 跑全部仿真场景，打印结
 cargo run -p pacer-sim -- balance -v         # 单场景 + 逐帧表
 cargo run -p pacer-sim -- --csv nominal      # 导出 CSV 画图
 
+# #64 PX4 真实日志回放（默认 eskf，与固件 control.rs 一致）
+# px4 模式（默认）：pyulog 导出的 sensor_combined + vehicle_attitude
+# pacer 模式：产品侧 13 列合并 CSV（含磁力计 LSB 与 PX4 姿态真值），或 --mag 单独给磁
+# --filter both 同时跑 eskf/madgwick 对比；--segments 分段统计（含磁融合占比）
+# --pdbg out.log 按 --pdbg-hz（默认 20）导出 $PDBG，viewer --replay 可直接回放
+cargo run -p pacer-replay -- <imu.csv> [attitude.csv] [bias.csv] \
+    [--input px4|pacer] [--filter eskf|madgwick|both] [--mag <mag.csv>] \
+    [--csv out.csv] [--pdbg out.log] [--segments a-b,...]
+
 python3 scripts/test_pacer_monitor.py        # #53 上位机工具单测（纯标准库）
 python3 scripts/test_pacer_attitude_viewer.py  # #56 3D 姿态展示工具单测（纯标准库）
+cargo test -p pacer-replay                   # #64 回放工具单测（解析/对齐/统计/$PDBG 导出）
 
 cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
 ```

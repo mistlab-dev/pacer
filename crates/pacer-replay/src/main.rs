@@ -1,70 +1,62 @@
 //! PX4 真实飞行日志回放验证
 //!
 //! 输入：pyulog 从 ulog 导出的 CSV（sensor_combined IMU + vehicle_attitude 真值
-//! + estimator_sensor_bias 官方 bias 参考）。
+//! + estimator_sensor_bias 官方 bias 参考），或产品侧合并 13 列 CSV
+//! （t_us,ax,ay,az,gx,gy,gz,mx,my,mz,px4_roll,px4_pitch,px4_yaw）。
 //!
-//! PX4 与本机约定差异：
+//! PX4 与本机约定差异（--input px4，默认）：
 //! - PX4 sensor_combined 的 accel 是 FRD 比力（静止 az ≈ -1g），
 //!   pacer 滤波器约定"重力指示向量"（静止 az ≈ +1g）→ accel 三轴取反。
 //! - PX4 gyro 单位 rad/s → pacer 要 deg/s。
-//! - pacer roll/pitch 定义与 FRD ZYX Euler 一致，真值四元数直接转欧拉角对比。
+//! --input pacer：数据已是 pacer 约定（accel m/s² 重力指示向量、gyro deg/s、
+//! mag LSB、真值度），不做取反和单位换算。
+//!
+//! 默认 --filter eskf（FilterType::Kalman，与固件 control.rs 一致）；
+//! madgwick / both 可选对比。
 //!
 //! 用法：
-//!   cargo run -p pacer-replay -- <imu.csv> [attitude.csv] [bias.csv] [--csv out.csv]
+//!   pacer-replay <imu.csv> [attitude.csv] [bias.csv]
+//!       [--mag <mag.csv>] [--input px4|pacer] [--filter eskf|madgwick|both]
+//!       [--csv out.csv] [--pdbg out.log] [--pdbg-hz N]
+//!       [--segments a-b,c-d,...] [--warmup S]
 
-use pacer_core::imu_types::{ImuSample, Vec3};
-use pacer_core::filter::{Filter, FilterConfig};
+use pacer_core::filter::{Filter, FilterConfig, FilterType};
+use pacer_core::imu_types::Vec3;
+use pacer_replay::{
+    align_mag, align_truth, compute_stats, make_sample, parse_imu_line, parse_mag_line,
+    parse_merged_line, parse_opts, parse_segments, quat_to_rpy, FilterSel, ImuFrame, Opts,
+    PdbgExporter, ReplaySnapshot, SegStats, TruthFrame,
+};
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::ExitCode;
 
-/// 解析一行 IMU CSV: t_us,ax,ay,az,gx,gy,gz
-fn parse_imu_line(line: &str) -> Option<(f64, [f64; 3], [f64; 3])> {
-    let f: Vec<&str> = line.split(',').collect();
-    if f.len() < 7 || f[0] == "t_us" {
-        return None;
-    }
-    let t = f[0].parse().ok()?;
-    let a = [f[1].parse().ok()?, f[2].parse().ok()?, f[3].parse().ok()?];
-    let g = [f[4].parse().ok()?, f[5].parse().ok()?, f[6].parse().ok()?];
-    Some((t, a, g))
-}
-
-/// 四元数 (w,x,y,z) → roll/pitch（deg），FRD ZYX Euler
-fn quat_to_roll_pitch(qw: f64, qx: f64, qy: f64, qz: f64) -> (f64, f64) {
-    let roll = (2.0 * (qw * qx + qy * qz)).atan2(1.0 - 2.0 * (qx * qx + qy * qy));
-    let sinp = (2.0 * (qw * qy - qz * qx)).clamp(-1.0, 1.0);
-    let pitch = sinp.asin();
-    (roll.to_degrees(), pitch.to_degrees())
-}
-
-struct ImuFrame {
-    t_us: f64,
-    accel: Vec3, // 已转到 pacer 约定（m/s²）
-    gyro_dps: Vec3,
-}
-
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        eprintln!("用法: pacer-replay <imu.csv> [attitude.csv] [bias.csv] [--csv out.csv]");
-        return ExitCode::FAILURE;
-    }
-    let imu_path = &args[0];
-    let att_path = args.get(1).filter(|a| !a.starts_with('-'));
-    let bias_path = args.get(2).filter(|a| !a.starts_with('-'));
-    let csv_out = args
-        .iter()
-        .position(|a| a == "--csv")
-        .and_then(|i| args.get(i + 1));
-
-    // ---- 读 IMU ----
-    let file = File::open(imu_path).expect("打不开 imu.csv");
+/// 读 IMU（px4 / pacer 两种约定；pacer 允许 13 列合并 CSV 带磁与真值）
+fn read_frames(o: &Opts) -> (Vec<ImuFrame>, Vec<TruthFrame>) {
+    let file = File::open(&o.imu_path).expect("打不开 imu.csv");
     let mut frames: Vec<ImuFrame> = Vec::new();
+    let mut truth: Vec<TruthFrame> = Vec::new();
     for line in BufReader::new(file).lines() {
         let line = line.unwrap();
-        if let Some((t, a, g)) = parse_imu_line(&line) {
+        if o.input_pacer {
+            if let Some((t, a, g, m, rpy)) = parse_merged_line(&line) {
+                frames.push(ImuFrame {
+                    t_us: t,
+                    accel: Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32),
+                    gyro_dps: Vec3::new(g[0] as f32, g[1] as f32, g[2] as f32),
+                    mag: Some(Vec3::new(m[0] as f32, m[1] as f32, m[2] as f32)),
+                });
+                truth.push(TruthFrame { t_us: t, roll: rpy[0], pitch: rpy[1], yaw: rpy[2] });
+            } else if let Some((t, a, g)) = parse_imu_line(&line) {
+                frames.push(ImuFrame {
+                    t_us: t,
+                    accel: Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32),
+                    gyro_dps: Vec3::new(g[0] as f32, g[1] as f32, g[2] as f32),
+                    mag: None,
+                });
+            }
+        } else if let Some((t, a, g)) = parse_imu_line(&line) {
             frames.push(ImuFrame {
                 t_us: t,
                 // PX4 FRD 比力 → pacer 重力指示向量：三轴取反
@@ -74,184 +66,321 @@ fn main() -> ExitCode {
                     (g[1] as f32).to_degrees(),
                     (g[2] as f32).to_degrees(),
                 ),
+                mag: None,
             });
         }
     }
+    (frames, truth)
+}
+
+/// 读 --mag 文件（LSB）
+fn read_mag(path: &str) -> Vec<(f64, [f64; 3])> {
+    let f = File::open(path).expect("打不开 mag.csv");
+    BufReader::new(f)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| parse_mag_line(&line))
+        .collect()
+}
+
+/// 读真值 attitude.csv：t_us,qw,qx,qy,qz（px4 模式）
+fn read_truth_quat(path: &str) -> Vec<TruthFrame> {
+    let f = File::open(path).expect("打不开 attitude.csv");
+    BufReader::new(f)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| {
+            let c: Vec<&str> = line.split(',').collect();
+            if c.len() < 5 || c[0] == "t_us" {
+                return None;
+            }
+            let t = c[0].parse::<f64>().ok()?;
+            let (r, p, y) = quat_to_rpy(
+                c[1].parse().ok()?,
+                c[2].parse().ok()?,
+                c[3].parse().ok()?,
+                c[4].parse().ok()?,
+            );
+            Some(TruthFrame { t_us: t, roll: r, pitch: p, yaw: y })
+        })
+        .collect()
+}
+
+/// 用同一输入跑一个滤波器，输出每拍快照
+fn run_one(frames: &[ImuFrame], kind: FilterType, o: &Opts) -> Vec<(f64, ReplaySnapshot, Vec3)> {
+    let mut filt = Filter::new({
+        let mut cfg = FilterConfig::default();
+        cfg.kind = kind;
+        if o.no_adaptive_beta {
+            cfg.adaptive_beta = false;
+        }
+        if o.no_bias_adapt {
+            cfg.gyro_bias_adapt = false;
+        }
+        if o.no_lpf {
+            cfg.accel_lpf_hz = 0.0;
+        }
+        if let Some(b) = o.beta_base {
+            cfg.beta = b;
+        }
+        cfg
+    });
+    if let Some(seed) = o.bias_init {
+        filt.set_gyro_bias_seed(seed);
+    }
+    let mut out: Vec<(f64, ReplaySnapshot, Vec3)> = Vec::with_capacity(frames.len());
+    let first = &frames[0];
+    filt.init_with_accel(&make_sample(first, first.t_us));
+    let mut prev_t = first.t_us;
+    for fr in frames {
+        let dt = ((fr.t_us - prev_t) / 1e6) as f32;
+        prev_t = fr.t_us;
+        let s = make_sample(fr, fr.t_us);
+        let att = filt.update(&s, dt);
+        out.push((
+            fr.t_us,
+            ReplaySnapshot {
+                roll: att.roll,
+                pitch: att.pitch,
+                yaw: att.yaw,
+                mag_fused: filt.mag_fused(),
+            },
+            filt.gyro_bias_estimate(),
+        ));
+    }
+    out
+}
+
+fn print_stats(name: &str, st: &SegStats, out_of_range: bool) {
+    println!("  [{}]", name);
+    if st.n == 0 {
+        if out_of_range {
+            println!("    超出日志时长，跳过");
+        } else {
+            println!("    无对比帧（真值缺失或该段无对齐样本）");
+        }
+        return;
+    }
+    let axes = ["roll", "pitch", "yaw"];
+    for (i, axis) in axes.iter().enumerate() {
+        println!(
+            "    {:<5} 均值(est/ref/err) {:8.2}/{:8.2}/{:+7.2}  RMSE {:6.2}  最大 |{:6.2}|",
+            axis,
+            st.mean_est(i),
+            st.mean_ref(i),
+            st.mean_err(i),
+            st.rmse(i),
+            st.max_abs[i],
+        );
+    }
+    println!(
+        "    对比帧数 {}，磁融合占比 {:.1}%",
+        st.n,
+        100.0 * st.mag_fused as f64 / st.n as f64
+    );
+}
+
+fn main() -> ExitCode {
+    let o = match parse_opts(env::args().skip(1)) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (mut frames, mut truth) = read_frames(&o);
     if frames.len() < 100 {
         eprintln!("IMU 帧太少: {}", frames.len());
         return ExitCode::FAILURE;
     }
-    println!("IMU 帧: {}, 时长 {:.1}s", frames.len(), (frames.last().unwrap().t_us - frames[0].t_us) / 1e6);
+    let t0_us = frames[0].t_us;
+    println!(
+        "IMU 帧: {}, 时长 {:.1}s",
+        frames.len(),
+        (frames.last().unwrap().t_us - t0_us) / 1e6
+    );
 
-    // ---- 读真值（可选）----
-    let truth: Vec<(f64, f64, f64)> = att_path.map(|p| {
-        let f = File::open(p).expect("打不开 attitude.csv");
-        BufReader::new(f)
-            .lines()
-            .map_while(Result::ok)
-            .filter_map(|line| {
-                let c: Vec<&str> = line.split(',').collect();
-                if c.len() < 5 || c[0] == "t_us" {
-                    return None;
-                }
-                let t = c[0].parse::<f64>().ok()?;
-                let (r, p) = quat_to_roll_pitch(c[1].parse().ok()?, c[2].parse().ok()?, c[3].parse().ok()?, c[4].parse().ok()?);
-                Some((t, r, p))
+    // 非阻塞建议：px4 模式给 13 列合并 CSV 时大概率是忘了 --input pacer，
+    // gyro 按 px4 口径把 deg/s 当 rad/s 换算会得出无意义结果，提前提示。
+    if !o.input_pacer {
+        let n_cols = std::fs::read_to_string(&o.imu_path)
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.split(',').count())
             })
-            .collect()
-    }).unwrap_or_default();
-    if !truth.is_empty() {
-        println!("真值帧: {}", truth.len());
-    }
-
-    // ---- 读 PX4 bias 参考（可选）----
-    let bias_ref: Vec<(f64, [f64; 3])> = bias_path.map(|p| {
-        let f = File::open(p).expect("打不开 bias.csv");
-        BufReader::new(f)
-            .lines()
-            .map_while(Result::ok)
-            .filter_map(|line| {
-                let c: Vec<&str> = line.split(',').collect();
-                if c.len() < 4 || c[0] == "t_us" {
-                    return None;
-                }
-                Some((
-                    c[0].parse::<f64>().ok()?,
-                    [c[1].parse().ok()?, c[2].parse().ok()?, c[3].parse().ok()?],
-                ))
-            })
-            .collect()
-    }).unwrap_or_default();
-
-    // ---- 回放：默认配置（adaptive_beta + bias_adapt + accel LPF 25Hz）----
-    let mut seed = Vec3::ZERO;
-    let mut filt = Filter::new({
-        let mut cfg = FilterConfig::default();
-        for arg in &env::args().collect::<Vec<_>>() {
-            match arg.as_str() {
-                "--no-adaptive-beta" => cfg.adaptive_beta = false,
-                "--no-bias-adapt" => cfg.gyro_bias_adapt = false,
-                "--no-lpf" => cfg.accel_lpf_hz = 0.0,
-                "--bias-init" => {
-                    // 模拟"上电 flash bias"：deg/s 三轴，逗号分隔
-                    let i = args.iter().position(|a| a == "--bias-init").unwrap();
-                    let v: Vec<f32> = args[i + 1].split(',').map(|s| s.parse().expect("--bias-init bx,by,bz")).collect();
-                    seed = Vec3::new(v[0], v[1], v[2]);
-                }
-                "--beta-base" => {
-                    let i = args.iter().position(|a| a == "--beta-base").unwrap();
-                    cfg.beta = args[i + 1].parse().expect("--beta-base <float>");
-                }
-                _ => {}
-            }
+            .unwrap_or(0);
+        if n_cols >= 13 {
+            eprintln!(
+                "提示: 输入首行有 {} 列，看起来是合并 CSV——px4 模式会按 rad/s 换算 gyro，\
+                 若列序是 t_us,ax..gz,mx,my,mz,px4_rpy 请加 --input pacer",
+                n_cols
+            );
         }
-        cfg
-    });
-    if seed != Vec3::ZERO {
-        filt.set_gyro_bias_seed(seed);
     }
-    let first = &frames[0];
-    filt.init_with_accel(&ImuSample {
-        accel: first.accel,
-        gyro: first.gyro_dps,
-        mag: Vec3::ZERO,
-        temperature: 25.0,
-        timestamp_us: first.t_us as u64,
-    });
 
-    // 误差累计（跳过首 2s 收敛期）
-    let warmup_us = 2_000_000.0;
-    let mut sum_sq = [0.0f64; 4]; // roll, pitch, roll+pitch, n
-    let mut bias_err_max = 0.0f64; // 与 PX4 bias 参考的最大偏差（有参考时）
-    let mut out = csv_out.map(|p| {
-        let f = File::create(p).expect("建不了输出文件");
+    // 磁力计：合并 CSV 已带；否则读 --mag 并按拍对齐
+    let mag_ext = o.mag_path.as_deref().map(read_mag);
+    if let Some(mag) = &mag_ext {
+        println!("磁力计帧: {}", mag.len());
+        for fr in frames.iter_mut() {
+            fr.mag = align_mag(mag, fr.t_us);
+        }
+    }
+    // 真值：合并 CSV 已带；否则读 attitude.csv 四元数
+    if truth.is_empty() {
+        if let Some(p) = &o.att_path {
+            truth = read_truth_quat(p);
+            println!("真值帧: {}", truth.len());
+        }
+    } else {
+        println!("真值帧(合并CSV): {}", truth.len());
+    }
+
+    // bias 参考（可选）：只读入，供人查；误差统计维持原口径
+    let bias_ref: Vec<(f64, [f64; 3])> = o
+        .bias_path
+        .as_deref()
+        .map(|p| {
+            let f = File::open(p).expect("打不开 bias.csv");
+            BufReader::new(f)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| {
+                    let c: Vec<&str> = line.split(',').collect();
+                    if c.len() < 4 || c[0] == "t_us" {
+                        return None;
+                    }
+                    Some((
+                        c[0].parse::<f64>().ok()?,
+                        [c[1].parse().ok()?, c[2].parse().ok()?, c[3].parse().ok()?],
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let segments = match parse_segments(&o.segments) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("--segments: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let warmup_us = o.warmup_s * 1e6;
+
+    // 跑滤波器
+    let eskf = run_one(&frames, FilterType::Kalman, &o);
+    let mad = match o.filter {
+        FilterSel::Madgwick | FilterSel::Both => Some(run_one(&frames, FilterType::Madgwick, &o)),
+        _ => None,
+    };
+
+    let (g_eskf, s_eskf) = compute_stats(&eskf, &truth, t0_us, warmup_us, &segments);
+
+    // ---- CSV 输出 ----
+    if let Some(path) = &o.csv_out {
+        let f = File::create(path).expect("建不了输出文件");
         let mut w = BufWriter::new(f);
-        writeln!(w, "t_us,roll_est,pitch_est,yaw_est,roll_ref,pitch_ref,bx,by,bz").unwrap();
-        w
-    });
-
-    let mut prev_t = first.t_us;
-    let mut fi = 0usize; // truth index
-    let mut bi = 0usize; // bias index
-    for (k, fr) in frames.iter().enumerate() {
-        let dt = ((fr.t_us - prev_t) / 1e6) as f32;
-        prev_t = fr.t_us;
-        let s = ImuSample {
-            accel: fr.accel,
-            gyro: fr.gyro_dps,
-            mag: Vec3::ZERO,
-            temperature: 25.0,
-            timestamp_us: fr.t_us as u64,
-        };
-        let att = filt.update(&s, dt);
-
-        // bias 参考：取 <= 当前时刻的最新参考
-        while bi + 1 < bias_ref.len() && bias_ref[bi + 1].0 <= fr.t_us {
-            bi += 1;
+        write!(
+            w,
+            "t_us,roll_est,pitch_est,yaw_est,roll_ref,pitch_ref,yaw_ref,bx,by,bz,mx,my,mz,mag_fused"
+        )
+        .unwrap();
+        if mad.is_some() {
+            write!(w, ",mad_roll,mad_pitch,mad_yaw").unwrap();
         }
-        let b = filt.gyro_bias_estimate();
-        if !bias_ref.is_empty() {
-            let d0 = (b.x as f64 - bias_ref[bi].1[0] * 180.0 / std::f64::consts::PI).abs();
-            let d1 = (b.y as f64 - bias_ref[bi].1[1] * 180.0 / std::f64::consts::PI).abs();
-            let d2 = (b.z as f64 - bias_ref[bi].1[2] * 180.0 / std::f64::consts::PI).abs();
-            bias_err_max = bias_err_max.max(d0).max(d1).max(d2);
-        }
-
-        // 真值插值取最近一帧
-        let mut rr = f64::NAN;
-        let mut pp = f64::NAN;
-        if !truth.is_empty() {
-            while fi + 1 < truth.len() && truth[fi + 1].0 <= fr.t_us {
-                fi += 1;
-            }
-            let (tref, tr, tp) = truth[fi];
-            if (fr.t_us - tref).abs() < 50_000.0 {
-                rr = tr;
-                pp = tp;
-            }
-        }
-
-        if fr.t_us > warmup_us && !rr.is_nan() {
-            let er = (att.roll as f64 - rr) as f64;
-            let ep = (att.pitch as f64 - pp) as f64;
-            sum_sq[0] += er * er;
-            sum_sq[1] += ep * ep;
-            sum_sq[2] += er * er + ep * ep;
-            sum_sq[3] += 1.0;
-        }
-
-        if let Some(w) = out.as_mut() {
-            writeln!(
+        writeln!(w).unwrap();
+        for (k, &(t, snap, b)) in eskf.iter().enumerate() {
+            let mag = frames[k].mag;
+            let (rr, pp, yy) = match align_truth(&truth, t) {
+                Some(v) => (v.roll, v.pitch, v.yaw),
+                None => (f64::NAN, f64::NAN, f64::NAN),
+            };
+            write!(
                 w,
-                "{:.0},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4}",
-                fr.t_us, att.roll, att.pitch, att.yaw, rr, pp, b.x, b.y, b.z
+                "{:.0},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.1},{:.1},{:.1},{}",
+                t,
+                snap.roll,
+                snap.pitch,
+                snap.yaw,
+                rr,
+                pp,
+                yy,
+                b.x,
+                b.y,
+                b.z,
+                mag.map(|m| m.x).unwrap_or(f32::NAN),
+                mag.map(|m| m.y).unwrap_or(f32::NAN),
+                mag.map(|m| m.z).unwrap_or(f32::NAN),
+                snap.mag_fused,
             )
             .unwrap();
+            if let Some(md) = &mad {
+                let (_, ms, _) = md[k];
+                write!(w, ",{:.3},{:.3},{:.3}", ms.roll, ms.pitch, ms.yaw).unwrap();
+            }
+            writeln!(w).unwrap();
         }
-        let _ = k;
+        println!("CSV 已写出: {}", path);
+    }
+
+    // ---- $PDBG 导出（eskf 口径）----
+    if let Some(path) = &o.pdbg_out {
+        let f = File::create(path).expect("建不了 pdbg 输出文件");
+        let mut w = BufWriter::new(f);
+        let mut ex = PdbgExporter::new(o.pdbg_hz);
+        for &(t, snap, _) in eskf.iter() {
+            if let Some(line) = ex.make_line(t, snap.roll, snap.pitch, snap.yaw) {
+                writeln!(w, "{}", line).unwrap();
+            }
+        }
+        println!(
+            "PDBG 已写出: {}（{} Hz，viewer --replay 可直接回放）",
+            path, o.pdbg_hz
+        );
     }
 
     // ---- 汇总 ----
     println!();
-    if sum_sq[3] > 0.0 {
-        let n = sum_sq[3];
-        let rmse_roll = (sum_sq[0] / n).sqrt();
-        let rmse_pitch = (sum_sq[1] / n).sqrt();
-        let rmse_all = (sum_sq[2] / n).sqrt();
-        println!("回放结果（跳过首 2s 收敛期，对 PX4 EKF 真值）:");
-        println!("  对比帧数   : {}", n as u64);
-        println!("  roll  RMSE : {:.2} deg", rmse_roll);
-        println!("  pitch RMSE : {:.2} deg", rmse_pitch);
-        println!("  综合 RMSE  : {:.2} deg", rmse_all);
-        if !bias_ref.is_empty() {
-            println!("  bias 估计与 PX4 estimator_sensor_bias 最大偏差: {:.3} deg/s", bias_err_max);
-        }
-        // 结论线
-        let ok = rmse_all < 5.0;
-        println!();
-        println!("{}", if ok { "PASS (综合 RMSE < 5 deg)" } else { "FAIL (综合 RMSE >= 5 deg)" });
+    println!("回放结果（跳过首 {:.1}s 收敛期，对 PX4 EKF 真值）:", o.warmup_s);
+    print_stats("eskf", &g_eskf, false);
+    if let Some(md) = &mad {
+        let (g_mad, _) = compute_stats(md, &truth, t0_us, warmup_us, &segments);
+        print_stats("madgwick", &g_mad, false);
     }
 
-    let _ = bias_err_max;
+    println!("  分段统计（相对首帧，{}）:", o.segments);
+    let dur_s = (frames.last().unwrap().t_us - t0_us) / 1e6;
+    for (range, st) in &s_eskf {
+        print_stats(&format!("{:.1}-{:.1}s", range.0, range.1), st, range.0 > dur_s);
+    }
+
+    // 结论线：roll/pitch 综合 RMSE < 5（eskf 口径）
+    println!();
+    let rp = g_eskf.rmse_rollpitch();
+    let ok = !rp.is_nan() && rp < 5.0;
+    println!(
+        "  eskf Roll/Pitch 综合 RMSE: {:.2} deg",
+        if rp.is_nan() { f64::NAN } else { rp }
+    );
+    println!(
+        "  eskf Yaw RMSE (对照，不作 PASS 条件): {:.2} deg",
+        g_eskf.rmse(2)
+    );
+    if !bias_ref.is_empty() {
+        println!("  bias 参考帧: {}（参考换算 rad/s→deg/s 由人查对照）", bias_ref.len());
+    }
+    println!(
+        "{}",
+        if ok {
+            "PASS (综合 RMSE < 5 deg)"
+        } else {
+            "FAIL (综合 RMSE >= 5 deg 或无对比帧)"
+        }
+    );
+
     ExitCode::SUCCESS
 }
