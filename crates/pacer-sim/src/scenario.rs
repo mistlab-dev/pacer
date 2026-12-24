@@ -2092,16 +2092,15 @@ pub fn mag_quality() -> Report {
     let interf_att_dev = (ri.last.attitude.roll.abs())
         .max(ri.last.attitude.pitch.abs());
 
-    // 未校准偏置：模长被顶出带外。#62 后模长 ~155 µT 落在软门限带
-    // (90,220] → Degraded 降权弱融合（不再硬拒收）：融合标记进行，但
-    // 参考未锚定前降权样本不锚定不注入（filter.rs #62 规则），Yaw 保持
-    // init 值不随时间增长。首帧 init 用偏置磁航向带偏 ~14.5° 属既有
-    // 行为（首帧磁航向初始化语义，#61 已有，不在本议题范围）。
+    // #62 后模长 ~155 µT 落在软门限带 (90,220] → Degraded 降权弱融合（不再
+    // 硬拒收）：融合标记进行，但参考未锚定前降权样本不锚定不注入
+    //（filter.rs #62 规则），Yaw 保持 init 值不随时间增长。首帧 init 用
+    // 偏置磁航向带偏 ~14.5° 属既有行为（首帧磁航向初始化语义，#61 已有，
+    // 不在本议题范围）。
     let mut rb = Rig::new();
     rb.plant.set_attitude(0.0, 0.0);
     rb.mag_mode = MagInject::Bias;
-    let mut bias_yaw_drift = 0.0f32;
-    {
+    let bias_yaw_drift = {
         rb.tick(fly_pose(), true, bat_ok());
         let yaw0 = rb.last.attitude.yaw; // 首帧 init 后的基线（init 带偏属既有行为）
         let mut max_abs_yaw = 0.0f32;
@@ -2109,8 +2108,8 @@ pub fn mag_quality() -> Report {
             rb.tick(fly_pose(), true, bat_ok());
             max_abs_yaw = max_abs_yaw.max((rb.last.attitude.yaw - yaw0).abs());
         }
-        bias_yaw_drift = max_abs_yaw;
-    }
+        max_abs_yaw
+    };
     let fused_bias = rb.ctrl.filter.mag_fused();
     let bias_att_dev = (rb.last.attitude.roll.abs())
         .max(rb.last.attitude.pitch.abs());
