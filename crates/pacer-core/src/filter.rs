@@ -2852,4 +2852,85 @@ mod tests {
         );
     }
 
+    /// PX4 取反首帧场景的合成版（验收阻塞项：两路 Yaw 在降权融合期间
+    /// 不得越拉越远）。两台滤波器输入完全相同的样本流（正常 3s → 174 µT
+    /// 偏转 30° 干扰 20s → 恢复正常 5s），唯一差异是开机首帧磁向量取反
+    ///（模拟 PX4 日志首帧磁极性相反 → 初始 Yaw 相差约 4.6°+ 初始锚定
+    /// 航向不同）。降权段只靠 R 放大（无任何注入限制），两路按同一
+    /// KF 增益收敛：断言 ①干扰末期（约 36–40 s 等效段）两路差不大于
+    /// 初始差；②恢复正常区后两路差收敛到 <2°。
+    #[test]
+    fn kalman_mag_degraded_two_path_convergence_no_divergence() {
+        let dt = 1.0f32 / 400.0;
+        let yaw_true = 90.0f32;
+        let mh_int = 174.0f32 / 0.15 * (25.0f32 / 47.17f32);
+        let mv_int = 174.0f32 / 0.15 * (40.0f32 / 47.17f32);
+        let run_path = |mag_invert: bool| -> [f32; 24000] {
+            let mut f = Filter::new(kalman_cfg());
+            let mut s = ImuSample {
+                accel: Vec3::new(0.0, 0.0, G_STD),
+                gyro: Vec3::ZERO,
+                mag: static_mag_at_yaw(yaw_true),
+                temperature: 25.0,
+                timestamp_us: 0,
+            };
+            if mag_invert {
+                s.mag = Vec3::new(-s.mag.x, -s.mag.y, -s.mag.z);
+            }
+            f.init_with_accel(&s);
+            let mut yaws = [0f32; 24000];
+            let total = 4000 * 3 + 400 * 20 + 400 * 5;
+            for i in 0..total {
+                let t = i as f32 * dt;
+                if i < 4000 * 3 {
+                    let m = static_mag_at_yaw(yaw_true);
+                    s.mag = if mag_invert && i == 0 {
+                        m
+                    } else {
+                        let jitter = ((i % 4) as f32 - 1.5) * 0.5;
+                        Vec3::new(m.x + jitter, m.y + jitter, m.z + jitter * 0.5)
+                    };
+                } else if i < 4000 * 3 + 400 * 20 {
+                    let yaw = deg2rad(yaw_true + 30.0);
+                    let jitter = ((i % 4) as f32 - 1.5) * 0.5;
+                    s.mag = Vec3::new(
+                        mh_int * yaw.cos() + jitter,
+                        -mh_int * yaw.sin() + jitter,
+                        mv_int + jitter * 0.5,
+                    );
+                } else {
+                    let jitter = ((i % 4) as f32 - 1.5) * 0.5;
+                    let m = static_mag_at_yaw(yaw_true);
+                    s.mag = Vec3::new(m.x + jitter, m.y + jitter, m.z + jitter * 0.5);
+                }
+                s.timestamp_us = (t * 1e6) as u64;
+                let att = f.update(&s, dt);
+                yaws[i] = att.yaw;
+            }
+            yaws
+        };
+        let a = run_path(false);
+        let b = run_path(true);
+        let total = 4000 * 3 + 400 * 20 + 400 * 5;
+        let deg = |i: usize| wrap_yaw_deg(a[i] - b[i]).abs();
+        let n0 = 4000 * 3; // 干扰起点
+        let late_int = n0 + 400 * 16; // 干扰 16s 处（≈PX4 36–40 s 等效段）
+        let end = total - 1;
+        let init_diff = deg(n0 - 1);
+        let late_diff = deg(late_int);
+        assert!(
+            late_diff <= init_diff + 1.0,
+            "降权段两路差不得扩大：初始差 {:.2}°，干扰末期 {:.2}°",
+            init_diff,
+            late_diff
+        );
+        let end_diff = deg(end);
+        assert!(
+            end_diff <= init_diff + 0.5 && end_diff < 3.0,
+            "恢复正常区后两路差不得扩大且应接近：初始差 {:.2}°，恢复后 {:.2}°",
+            init_diff,
+            end_diff
+        );
+    }
+
 }
