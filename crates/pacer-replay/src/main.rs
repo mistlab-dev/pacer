@@ -23,179 +23,14 @@
 use pacer_core::filter::{Filter, FilterConfig, FilterType};
 use pacer_core::imu_types::Vec3;
 use pacer_replay::{
-    align_mag, align_truth, make_sample, parse_imu_line, parse_mag_line, parse_merged_line,
-    parse_segments, quat_to_rpy, ImuFrame, PdbgExporter, ReplaySnapshot, SegStats, TruthFrame,
+    align_mag, align_truth, compute_stats, make_sample, parse_imu_line, parse_mag_line,
+    parse_merged_line, parse_opts, parse_segments, quat_to_rpy, FilterSel, ImuFrame, Opts,
+    PdbgExporter, ReplaySnapshot, SegStats, TruthFrame,
 };
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::ExitCode;
-
-const DEFAULT_SEGMENTS: &str = "0.5-2,4-37,40.5-42.1";
-
-struct Opts {
-    imu_path: String,
-    att_path: Option<String>,
-    bias_path: Option<String>,
-    mag_path: Option<String>,
-    input_pacer: bool,
-    filter: FilterSel,
-    csv_out: Option<String>,
-    pdbg_out: Option<String>,
-    pdbg_hz: f64,
-    segments: String,
-    warmup_s: f64,
-    // 旧开关（透传 FilterConfig）
-    no_adaptive_beta: bool,
-    no_bias_adapt: bool,
-    no_lpf: bool,
-    bias_init: Option<Vec3>,
-    beta_base: Option<f32>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum FilterSel {
-    Eskf,
-    Madgwick,
-    Both,
-}
-
-fn usage() -> String {
-    "用法: pacer-replay <imu.csv> [attitude.csv] [bias.csv] [--mag <mag.csv>] \
-     [--input px4|pacer] [--filter eskf|madgwick|both] [--csv out.csv] \
-     [--pdbg out.log] [--pdbg-hz N] [--segments a-b,c-d,...] [--warmup S]"
-        .into()
-}
-
-fn parse_opts() -> Result<Opts, String> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        return Err(usage());
-    }
-    let mut pos: Vec<String> = Vec::new();
-    let mut mag_path = None;
-    let mut input_pacer = false;
-    let mut filter = FilterSel::Eskf;
-    let mut csv_out = None;
-    let mut pdbg_out = None;
-    let mut pdbg_hz = 20.0;
-    let mut segments = DEFAULT_SEGMENTS.to_string();
-    let mut warmup_s = 2.0;
-    let mut no_adaptive_beta = false;
-    let mut no_bias_adapt = false;
-    let mut no_lpf = false;
-    let mut bias_init = None;
-    let mut beta_base = None;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--mag" => {
-                i += 1;
-                mag_path = Some(args.get(i).cloned().ok_or("--mag 缺参数")?);
-            }
-            "--input" => {
-                i += 1;
-                let v = args.get(i).cloned().ok_or("--input 缺参数")?;
-                match v.as_str() {
-                    "px4" => input_pacer = false,
-                    "pacer" => input_pacer = true,
-                    _ => return Err(format!("--input 只支持 px4|pacer，得到 {}", v)),
-                }
-            }
-            "--filter" => {
-                i += 1;
-                let v = args.get(i).cloned().ok_or("--filter 缺参数")?;
-                filter = match v.as_str() {
-                    "eskf" => FilterSel::Eskf,
-                    "madgwick" => FilterSel::Madgwick,
-                    "both" => FilterSel::Both,
-                    _ => return Err(format!("--filter 只支持 eskf|madgwick|both，得到 {}", v)),
-                };
-            }
-            "--csv" => {
-                i += 1;
-                csv_out = Some(args.get(i).cloned().ok_or("--csv 缺参数")?);
-            }
-            "--pdbg" => {
-                i += 1;
-                pdbg_out = Some(args.get(i).cloned().ok_or("--pdbg 缺参数")?);
-            }
-            "--pdbg-hz" => {
-                i += 1;
-                pdbg_hz = args
-                    .get(i)
-                    .cloned()
-                    .ok_or("--pdbg-hz 缺参数")?
-                    .parse()
-                    .map_err(|_| "--pdbg-hz 非法")?;
-            }
-            "--segments" => {
-                i += 1;
-                segments = args.get(i).cloned().ok_or("--segments 缺参数")?;
-            }
-            "--warmup" => {
-                i += 1;
-                warmup_s = args
-                    .get(i)
-                    .cloned()
-                    .ok_or("--warmup 缺参数")?
-                    .parse()
-                    .map_err(|_| "--warmup 非法")?;
-            }
-            "--no-adaptive-beta" => no_adaptive_beta = true,
-            "--no-bias-adapt" => no_bias_adapt = true,
-            "--no-lpf" => no_lpf = true,
-            "--bias-init" => {
-                i += 1;
-                let v = args.get(i).cloned().ok_or("--bias-init 缺参数")?;
-                let p: Vec<f32> = v.split(',').map(|s| s.parse().expect("--bias-init bx,by,bz")).collect();
-                if p.len() != 3 {
-                    return Err("--bias-init 要 bx,by,bz 三个值".into());
-                }
-                bias_init = Some(Vec3::new(p[0], p[1], p[2]));
-            }
-            "--beta-base" => {
-                i += 1;
-                beta_base = Some(
-                    args.get(i)
-                        .cloned()
-                        .ok_or("--beta-base 缺参数")?
-                        .parse()
-                        .map_err(|_| "--beta-base 非法")?,
-                );
-            }
-            other => {
-                if other.starts_with('-') && other.len() > 1 {
-                    return Err(format!("未知参数 {}", other));
-                }
-                pos.push(other.to_string());
-            }
-        }
-        i += 1;
-    }
-    if pos.is_empty() {
-        return Err(usage());
-    }
-    Ok(Opts {
-        imu_path: pos[0].clone(),
-        att_path: pos.get(1).cloned(),
-        bias_path: pos.get(2).cloned(),
-        mag_path,
-        input_pacer,
-        filter,
-        csv_out,
-        pdbg_out,
-        pdbg_hz,
-        segments,
-        warmup_s,
-        no_adaptive_beta,
-        no_bias_adapt,
-        no_lpf,
-        bias_init,
-        beta_base,
-    })
-}
 
 /// 读 IMU（px4 / pacer 两种约定；pacer 允许 13 列合并 CSV 带磁与真值）
 fn read_frames(o: &Opts) -> (Vec<ImuFrame>, Vec<TruthFrame>) {
@@ -316,39 +151,14 @@ fn run_one(frames: &[ImuFrame], kind: FilterType, o: &Opts) -> Vec<(f64, ReplayS
     out
 }
 
-/// 统计：全局 + 分段
-fn compute_stats(
-    snaps: &[(f64, ReplaySnapshot, Vec3)],
-    truth: &[TruthFrame],
-    warmup_us: f64,
-    segments: &[(f64, f64)],
-) -> (SegStats, Vec<((f64, f64), SegStats)>) {
-    let mut global = SegStats::default();
-    let mut segs: Vec<((f64, f64), SegStats)> = segments
-        .iter()
-        .map(|s| ((*s), SegStats::default()))
-        .collect();
-    for &(t, snap, _) in snaps {
-        let Some(tf) = align_truth(truth, t) else { continue };
-        if t < warmup_us {
-            continue;
-        }
-        let est = [snap.roll, snap.pitch, snap.yaw];
-        let ref_ = [tf.roll as f32, tf.pitch as f32, tf.yaw as f32];
-        global.push(est, ref_, snap.mag_fused);
-        for (range, st) in segs.iter_mut() {
-            if t / 1e6 >= range.0 && t / 1e6 <= range.1 {
-                st.push(est, ref_, snap.mag_fused);
-            }
-        }
-    }
-    (global, segs)
-}
-
-fn print_stats(name: &str, st: &SegStats) {
+fn print_stats(name: &str, st: &SegStats, out_of_range: bool) {
     println!("  [{}]", name);
     if st.n == 0 {
-        println!("    无对比帧（真值缺失或全部落在 warmup 内）");
+        if out_of_range {
+            println!("    超出日志时长，跳过");
+        } else {
+            println!("    无对比帧（真值缺失或该段无对齐样本）");
+        }
         return;
     }
     let axes = ["roll", "pitch", "yaw"];
@@ -371,7 +181,7 @@ fn print_stats(name: &str, st: &SegStats) {
 }
 
 fn main() -> ExitCode {
-    let o = match parse_opts() {
+    let o = match parse_opts(env::args().skip(1)) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{}", e);
@@ -384,11 +194,29 @@ fn main() -> ExitCode {
         eprintln!("IMU 帧太少: {}", frames.len());
         return ExitCode::FAILURE;
     }
+    let t0_us = frames[0].t_us;
     println!(
         "IMU 帧: {}, 时长 {:.1}s",
         frames.len(),
-        (frames.last().unwrap().t_us - frames[0].t_us) / 1e6
+        (frames.last().unwrap().t_us - t0_us) / 1e6
     );
+
+    // 非阻塞建议：px4 模式给 13 列合并 CSV 时大概率是忘了 --input pacer，
+    // gyro 按 px4 口径把 deg/s 当 rad/s 换算会得出无意义结果，提前提示。
+    if !o.input_pacer {
+        let n_cols = std::fs::read_to_string(&o.imu_path)
+            .ok()
+            .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+            .map(|l| l.split(',').count())
+            .unwrap_or(0);
+        if n_cols >= 13 {
+            eprintln!(
+                "提示: 输入首行有 {} 列，看起来是合并 CSV——px4 模式会按 rad/s 换算 gyro，\
+                 若列序是 t_us,ax..gz,mx,my,mz,px4_rpy 请加 --input pacer",
+                n_cols
+            );
+        }
+    }
 
     // 磁力计：合并 CSV 已带；否则读 --mag 并按拍对齐
     let mag_ext = o.mag_path.as_deref().map(read_mag);
@@ -447,7 +275,7 @@ fn main() -> ExitCode {
         _ => None,
     };
 
-    let (g_eskf, s_eskf) = compute_stats(&eskf, &truth, warmup_us, &segments);
+    let (g_eskf, s_eskf) = compute_stats(&eskf, &truth, t0_us, warmup_us, &segments);
 
     // ---- CSV 输出 ----
     if let Some(path) = &o.csv_out {
@@ -515,15 +343,16 @@ fn main() -> ExitCode {
     // ---- 汇总 ----
     println!();
     println!("回放结果（跳过首 {:.1}s 收敛期，对 PX4 EKF 真值）:", o.warmup_s);
-    print_stats("eskf", &g_eskf);
+    print_stats("eskf", &g_eskf, false);
     if let Some(md) = &mad {
-        let (g_mad, _) = compute_stats(md, &truth, warmup_us, &segments);
-        print_stats("madgwick", &g_mad);
+        let (g_mad, _) = compute_stats(md, &truth, t0_us, warmup_us, &segments);
+        print_stats("madgwick", &g_mad, false);
     }
 
-    println!("  分段统计（{}）:", o.segments);
+    println!("  分段统计（相对首帧，{}）:", o.segments);
+    let dur_s = (frames.last().unwrap().t_us - t0_us) / 1e6;
     for (range, st) in &s_eskf {
-        print_stats(&format!("{:.1}-{:.1}s", range.0, range.1), st);
+        print_stats(&format!("{:.1}-{:.1}s", range.0, range.1), st, range.0 > dur_s);
     }
 
     // 结论线：roll/pitch 综合 RMSE < 5（eskf 口径）
