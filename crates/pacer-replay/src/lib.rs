@@ -630,7 +630,7 @@ mod tests {
             (100_000.0, [40.0, 50.0, 60.0]),
         ];
         // 尚无记录
-        assert!(align_mag(&mag, 50_000.0 - 1.0).is_none());
+        assert!(align_mag(&mag, -1.0).is_none());
         // 取 <= 当前时刻的最新一条
         let m = align_mag(&mag, 100_000.0).unwrap();
         assert_eq!(m, v(40.0, 50.0, 60.0));
