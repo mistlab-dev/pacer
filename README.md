@@ -196,8 +196,13 @@ python3 scripts/test_pacer_attitude_viewer.py                          # 单元�
 `requestAnimationFrame` 等做最小替身），断言 `connectSSE()` 真的把
 `onmessage` 挂上、喂 `$PDBG` / `ATT` 帧后状态栏与电机面板被更新、
 `frameLoop()` 不抛错；并把历史 bug（`es.onmessage` 未定义、被 `try/catch`
-吞掉导致画面不刷新）注回去，反向验证这条回归确实抓得住。这两项需要本机有
-`node`（没装时自动 skip 并写明原因）；其余 Python 单测只用标准库。
+吞掉导致画面不刷新）注回去，反向验证这条回归确实抓得住。另有
+`TestProject3DProjection`（#59）：用 `node` 真跑 `scripts/_projection_node.js`
+（同样最小替身），在默认视角下实际计算投影坐标，断言 3D 视图左右不镜像
+（FRONT 比机尾更远、M1 FL 在 M2 FR 左边）、Roll/Pitch/Yaw 方向与页面约定
+一致、任意姿态下电机圆盘/标签/FRONT 箭头不超出 420x360 画布、机身面按
+深度从远到近排序绘制。这些项需要本机有 `node`（没装时自动 skip 并写明
+原因）；其余 Python 单测只用标准库。
 
 页面脚本的替身统一用 `Object.defineProperty(globalThis, ...)` 定义：较新的
 Node（21+）把 `navigator`、`EventSource` 等内建量定义为只读 getter，直接赋值
@@ -227,10 +232,14 @@ SSE 推送是**事件驱动、随到随发**：`/events` 队列空时用条件�
 
 界面各区域：
 
-- **3D 机身视图**：X 型布局，电机 `M1 FL`（左前）/`M2 FR`（右前）/`M3 RL`
-  （左后）/`M4 RR`（右后），机头红色箭头 + `FRONT` 标识；随 Roll/Pitch/Yaw
-  实时 3D 旋转；鼠标拖拽调观察视角、「重置视角」「偏航归零」按钮；四个电机
-  圆盘颜色/大小随展示值强弱变化（未解锁用预览混控，解锁飞行用实际输出）。
+- **3D 机身视图**：相机位于机尾后方（+z 侧）朝机头（-z）俯视，左右与方向
+  约定一致（不镜像）；X 型布局，电机 `M1 FL`（左前）/`M2 FR`（右前）/
+  `M3 RL`（左后）/`M4 RR`（右后），机头红色箭头 + `FRONT` 标识；随
+  Roll/Pitch/Yaw 实时 3D 旋转；机身面与机臂/电机按深度从远到近绘制
+  （画家算法）；默认视角下任意姿态（Roll/Pitch ±45°、Yaw 0~360°）电机圆盘、
+  标签与 `FRONT` 箭头完整显示、不被画布裁切；鼠标拖拽调观察视角（往下拖更
+  俯视）、「重置视角」「偏航归零」按钮；四个电机圆盘颜色/大小随展示值强弱
+  变化（未解锁用预览混控，解锁飞行用实际输出）。
 - **人工地平线**：地平线随 Roll 旋转、随 Pitch 上下移动，显示 R/P/Y 实时数值
   （1 位小数）。
 - **四路电机面板**：M1~M4 柱状图、百分比与 PWM 脉宽；state 0/1 醒目标注

@@ -173,9 +173,10 @@ function addLog(text, isErr){
 }
 
 /* ---------------- 3D 数学（自写透视投影） ----------------
- * 世界系：x 右，y 上，z 指向机头方向（机尾 -z 朝观察者默认面）。
+ * 世界系：x 右，y 上，机头沿 -z 伸出（机尾在 +z 侧，朝向观察者默认面）。
  * 俯视（绕 y 轴，从上看）逆时针为正 → 用标准右手系绕 +y 旋转角 yaw。
- * 注意页面 z 轴约定：机头沿 -z 伸出，观察者在 +z 一侧，默认看到机尾。
+ * 相机位于 +z 侧（机尾后方），朝 -z（机头）方向看，透视深度 depth = dist - z：
+ * z 越大（越靠机尾/越靠近相机）depth 越小，画面上越大。
  */
 function deg2rad(d){ return d*Math.PI/180; }
 function rotXYZ(v, roll, pitch, yaw){
@@ -196,33 +197,27 @@ function rotXYZ(v, roll, pitch, yaw){
   t = c*x + s*z; z = -s*x + c*z; x = t;
   return [x,y,z];
 }
-var cam = { dist: 4.2, cx: 210, cy: 180, f: 620 };
+var cam = { dist: 6.0, cx: 210, cy: 180, f: 620 };
 function project(p){
-  // 相机：先按观察角（camYaw 绕 y、camPitch 绕 x）旋转世界，再透视
+  // 相机位于 +z 侧（机尾后方），朝 -z（机头方向）看：
+  // 先按观察角（camYaw 绕 y、camPitch 绕 x）旋转世界，再对 -z 方向做透视。
+  // 返回 [屏幕x, 屏幕y, 缩放k, depth]；depth 越大 = 离相机越远（画家算法用）。
   var x=p[0], y=p[1], z=p[2], t, c, s;
   c=Math.cos(st.camYaw); s=Math.sin(st.camYaw);
   t = c*x + s*z; z = -s*x + c*z; x = t;
+  // 标准 +camPitch 绕 x 轴旋转：正 camPitch = 从后上方往下俯视
   c=Math.cos(st.camPitch); s=Math.sin(st.camPitch);
-  t = c*y + s*z; z = -s*y + c*z; y = t;
-  z = z + cam.dist;                       // 相机在 +z 侧
-  if (z < 0.1) z = 0.1;
-  var k = cam.f / z;
-  return [cam.cx + x*k, cam.cy - y*k, k, z];
+  t = c*y - s*z; z = s*y + c*z; y = t;
+  // 透视深度：相机在 +z 侧朝 -z 看 → depth = dist - z，z 越大离相机越远
+  var depth = cam.dist - z;
+  if (depth < 0.1) depth = 0.1;
+  var k = cam.f / depth;
+  return [cam.cx + x*k, cam.cy - y*k, k, depth];
 }
 function shade(hex, k){ // 简单亮度调节
   var r=parseInt(hex.slice(1,3),16), g=parseInt(hex.slice(3,5),16), b=parseInt(hex.slice(5,7),16);
   r=Math.round(r*k); g=Math.round(g*k); b=Math.round(b*k);
   return "rgb("+r+","+g+","+b+")";
-}
-function poly3(ctx, pts, fill, stroke){
-  ctx.beginPath();
-  for (var i=0;i<pts.length;i++){
-    var p=project(pts[i]);
-    if(i===0) ctx.moveTo(p[0],p[1]); else ctx.lineTo(p[0],p[1]);
-  }
-  ctx.closePath();
-  if (fill){ ctx.fillStyle=fill; ctx.fill(); }
-  if (stroke){ ctx.strokeStyle=stroke; ctx.lineWidth=1.2; ctx.stroke(); }
 }
 
 /* 机身几何（单位约 1）*/
@@ -230,8 +225,8 @@ var ARM=0.92, BODY=[0.34,0.11,0.46]; // 臂长半距、机身半宽/半高/半�
 function bodyBox(){
   var w=BODY[0], h=BODY[1], l=BODY[2];
   return [
-    [[-w,-h,-l],[ w,-h,-l],[ w, h,-l],[-w, h,-l]],   // 尾面
-    [[-w,-h, l],[ w,-h, l],[ w, h, l],[-w, h, l]],   // 头面
+    [[-w,-h,-l],[ w,-h,-l],[ w, h,-l],[-w, h,-l]],   // 头面（机头沿 -z）
+    [[-w,-h, l],[ w,-h, l],[ w, h, l],[-w, h, l]],   // 尾面（朝相机 +z 侧）
     [[-w,-h,-l],[-w,-h, l],[-w, h, l],[-w, h,-l]],   // 左面
     [[ w,-h,-l],[ w,-h, l],[ w, h, l],[ w, h,-l]],   // 右面
     [[-w, h,-l],[ w, h,-l],[ w, h, l],[-w, h, l]],   // 顶面
@@ -258,50 +253,99 @@ function draw3D(){
   var roll=deg2rad(st.roll), pitch=deg2rad(st.pitch), yaw=deg2rad(st.yaw + st.yawOffset);
   function R(v){ return rotXYZ(v, roll, pitch, yaw); }
 
-  // 机身
+  // ---- 画家算法：收集全部 3D 项目（机身 6 面 + 4 机臂/电机 + FRONT 箭头），
+  //      按深度从远到近排序后依次绘制（depth 大 = 离相机远 = 先画）。
+  //      收集逻辑独立成 collect3DItems()，便于单测直接断言排序结果。
+  var items = collect3DItems();
+
+  for (var it=0; it<items.length; it++){
+    var item = items[it];
+    if (item.kind === "face"){
+      ctx.beginPath();
+      for (var q2=0;q2<item.pts.length;q2++){
+        if (q2===0) ctx.moveTo(item.pts[q2][0], item.pts[q2][1]);
+        else ctx.lineTo(item.pts[q2][0], item.pts[q2][1]);
+      }
+      ctx.closePath();
+      ctx.fillStyle = item.col; ctx.fill();
+      ctx.strokeStyle = "#4a5a6a"; ctx.lineWidth = 1.2; ctx.stroke();
+    } else if (item.kind === "motor"){
+      ctx.strokeStyle="#55606c"; ctx.lineWidth=4;
+      ctx.beginPath(); ctx.moveTo(item.pa[0],item.pa[1]);
+      ctx.lineTo(item.pb[0],item.pb[1]); ctx.stroke();
+      // 电机圆盘：亮度/半径随当前展示值（未解锁=预览混控，飞行=实际输出）
+      ctx.beginPath(); ctx.arc(item.pr[0], item.pr[1], item.r, 0, 2*Math.PI);
+      var col = item.v>0.02 ? shade("#e8b84a", 0.5+0.9*item.v) : "#3a4450";
+      ctx.fillStyle = col; ctx.fill();
+      ctx.strokeStyle = "#6a7684"; ctx.lineWidth=1; ctx.stroke();
+      ctx.fillStyle = "#cfd6de"; ctx.font = "bold 11px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(item.name, item.pr[0], item.pr[1]-item.r-4);
+    } else { // front
+      ctx.strokeStyle="#ff5544"; ctx.lineWidth=3.5;
+      ctx.beginPath(); ctx.moveTo(item.pb[0],item.pb[1]);
+      ctx.lineTo(item.pn[0],item.pn[1]); ctx.stroke();
+      // 箭头三角
+      var dx=item.pn[0]-item.pb[0], dy=item.pn[1]-item.pb[1], L=Math.hypot(dx,dy)||1;
+      var ux=dx/L, uy=dy/L;
+      ctx.beginPath();
+      ctx.moveTo(item.pn[0], item.pn[1]);
+      ctx.lineTo(item.pn[0]-ux*11-uy*5, item.pn[1]-uy*11+ux*5);
+      ctx.lineTo(item.pn[0]-ux*11+uy*5, item.pn[1]-uy*11-ux*5);
+      ctx.closePath(); ctx.fillStyle="#ff5544"; ctx.fill();
+      ctx.fillStyle="#ff8877"; ctx.font="bold 12px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("FRONT", item.pn[0], item.pn[1]-12);
+    }
+  }
+}
+
+/* 收集 3D 绘制项目并按深度从远到近排序（画家算法，issue #59 问题 3）。
+ * 返回数组首项最远、末项最近；draw3D 按此顺序绘制。
+ * 深度一律取修好的 project() 返回的第 4 个值（与透视一致）：
+ * - 机身面：4 顶点平均深度；
+ * - 机臂/电机：电机圆盘中心深度；
+ * - FRONT 箭头：箭头尖端深度。
+ */
+function collect3DItems(){
+  var roll=deg2rad(st.roll), pitch=deg2rad(st.pitch), yaw=deg2rad(st.yaw + st.yawOffset);
+  function R(v){ return rotXYZ(v, roll, pitch, yaw); }
+  var items = [];
+
+  // 机身 6 个面：每个面按 4 顶点平均深度
   var faces = bodyBox();
   var faceCol = ["#2e3a46","#3a4754","#2a3440","#2a3440","#384552","#232b33"];
   for (var i=0;i<faces.length;i++){
-    poly3(ctx, faces[i].map(R), faceCol[i], "#4a5a6a");
+    var pts = faces[i].map(function(v){ return project(R(v)); });
+    var depth = 0;
+    for (var q=0;q<pts.length;q++) depth += pts[q][3];
+    depth /= pts.length;
+    items.push({ depth: depth, kind: "face", fi: i, pts: pts, col: faceCol[i] });
   }
-  // 四臂 + 电机圆盘
+
+  // 四臂 + 电机圆盘（含标签），按电机圆盘中心深度
   var showVals = (st.mix !== null && st.preview) ? st.mix
                : (st.out !== null ? st.out : null);
   for (var m=0;m<4;m++){
     var tip = R(MOTOR_POS_X[m]);
     var base = R([MOTOR_POS_X[m][0]*0.35, 0, MOTOR_POS_X[m][2]*0.35]);
-    var pa=project(base), pb=project(tip);
-    ctx.strokeStyle="#55606c"; ctx.lineWidth=4;
-    ctx.beginPath(); ctx.moveTo(pa[0],pa[1]); ctx.lineTo(pb[0],pb[1]); ctx.stroke();
-    // 电机圆盘：亮度/半径随当前展示值（未解锁=预览混控，飞行=实际输出）
-    var v = showVals ? Math.max(0, Math.min(1, showVals[m])) : 0;
     var pr = project(R([MOTOR_POS_X[m][0], 0.05, MOTOR_POS_X[m][2]]));
-    var r  = 13 + 7*v;
-    ctx.beginPath(); ctx.arc(pr[0], pr[1], r, 0, 2*Math.PI);
-    var col = v>0.02 ? shade("#e8b84a", 0.5+0.9*v) : "#3a4450";
-    ctx.fillStyle = col; ctx.fill();
-    ctx.strokeStyle = "#6a7684"; ctx.lineWidth=1; ctx.stroke();
-    ctx.fillStyle = "#cfd6de"; ctx.font = "bold 11px monospace";
-    ctx.textAlign = "center";
-    ctx.fillText(MOTOR_NAMES[m], pr[0], pr[1]-r-4);
+    var v = showVals ? Math.max(0, Math.min(1, showVals[m])) : 0;
+    items.push({
+      depth: pr[3], kind: "motor", mi: m,
+      pa: project(base), pb: project(tip), pr: pr,
+      r: 13 + 7*v, v: v, name: MOTOR_NAMES[m],
+    });
   }
-  // 机头 FRONT 箭头（红色高亮）
+
+  // 机头 FRONT 箭头（红色高亮），按箭头尖端深度
   var nose = R([0, 0, -1.55]), noseBase = R([0, 0, -BODY[2]]);
   var pn=project(nose), pb2=project(noseBase);
-  ctx.strokeStyle="#ff5544"; ctx.lineWidth=3.5;
-  ctx.beginPath(); ctx.moveTo(pb2[0],pb2[1]); ctx.lineTo(pn[0],pn[1]); ctx.stroke();
-  // 箭头三角
-  (function(){
-    var dx=pn[0]-pb2[0], dy=pn[1]-pb2[1], L=Math.hypot(dx,dy)||1;
-    var ux=dx/L, uy=dy/L;
-    ctx.beginPath();
-    ctx.moveTo(pn[0], pn[1]);
-    ctx.lineTo(pn[0]-ux*11-uy*5, pn[1]-uy*11+ux*5);
-    ctx.lineTo(pn[0]-ux*11+uy*5, pn[1]-uy*11-ux*5);
-    ctx.closePath(); ctx.fillStyle="#ff5544"; ctx.fill();
-  })();
-  ctx.fillStyle="#ff8877"; ctx.font="bold 12px monospace";
-  ctx.fillText("FRONT", pn[0], pn[1]-12);
+  items.push({ depth: pn[3], kind: "front", pn: pn, pb: pb2 });
+
+  // 从远到近（depth 降序）
+  items.sort(function(a,b){ return b.depth - a.depth; });
+  return items;
 }
 
 /* ---------------- 人工地平线 ---------------- */
