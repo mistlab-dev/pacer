@@ -112,6 +112,7 @@ pub struct Filter {
     kf_bias_dps: Vec3,
     /// Kalman：本拍观测更新后的姿态误差注入标志（诊断用）
     kf_last_innov_rms: f32,
+    /// 诊断：最近一拍重力更新内部新息向量、â、ĝ_b（测试核对用）
     /// Kalman：世界系磁参考向量（单位化，首拍锚定后完全冻结）。
     /// 3 维磁向量观测的"内部罗盘"：观测 y = m̂_meas − R(q)ᵀ·m̂_ref_w。
     /// ref 必须来自**上一拍**（本拍 innovation 用更新前的 ref），
@@ -147,13 +148,11 @@ fn p_idx(r: usize, c: usize) -> usize {
 fn mat3_inv(m: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let (a, b, c, d, e, f, g, h, i) =
         (m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]);
-    let aeg = a * e - b * d;
-    let afh = a * f - c * d;
-    let bfg = b * f - c * e;
-    let cdh = c * d - a * g;
-    let beh = b * h - a * i;
-    let cei = c * e - b * g;
-    let det = aeg * i - afh * h + bfg * g + cdh * i - beh * f + cei * d;
+    // 行列式按第一行展开：a(ei−fh) − b(di−fg) + c(dh−eg)。
+    // 旧式把 2x2 余子式又乘了一个元素（如 cdh·i 展开成 cdi−agi），
+    // 非对角矩阵的行列式整体算错，S⁻¹ 带上错误倍数（板子水平时 S 恰为
+    // 对角阵，才一直没暴露）。
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
     // 展开自标准伴随公式（RowMajor + adjugate）
     let inv_det = 1.0 / det;
     [
@@ -910,12 +909,16 @@ impl Filter {
                 }
             }
 
-            // 姿态注入：δq = [1, δθ/2] 左乘
+            // 姿态注入：δq = [1, δθ/2] **右乘**（q ⊗ dq）。
+            // H=[g_b]× 与协方差传播 Φ=[I−[ω]×dt | −dt] 描述的都是机体系
+            // 误差 δθ，必须以 q ⊗ dq 注入才自洽。原先按 dq ⊗ q（世界系误差）
+            // 注入，水平姿态下两者恰好一致，一旦倾斜修正就落到错误的轴上，
+            // 运动中姿态被带偏（见 kalman_tracks_rotation_while_tilted）。
             let dq = [1.0, dth[0] * 0.5, dth[1] * 0.5, dth[2] * 0.5];
-            let nw = dq[0] * w - dq[1] * x - dq[2] * y - dq[3] * z;
-            let nx = dq[0] * x + dq[1] * w + dq[2] * z - dq[3] * y;
-            let ny = dq[0] * y - dq[1] * z + dq[2] * w + dq[3] * x;
-            let nz = dq[0] * z + dq[1] * y - dq[2] * x + dq[3] * w;
+            let nw = w * dq[0] - x * dq[1] - y * dq[2] - z * dq[3];
+            let nx = w * dq[1] + x * dq[0] + y * dq[3] - z * dq[2];
+            let ny = w * dq[2] - x * dq[3] + y * dq[0] + z * dq[1];
+            let nz = w * dq[3] + x * dq[2] - y * dq[1] + z * dq[0];
             let qnn = sqrtf(nw * nw + nx * nx + ny * ny + nz * nz);
             if qnn > 0.0001 {
                 let inv = 1.0 / qnn;
@@ -2625,4 +2628,89 @@ mod tests {
             target
         );
     }
+
+    /// 倾斜姿态下转动：理想陀螺 + 与真值一致的重力，估计应紧跟真值。
+    ///
+    /// 重力观测的线性化 H=[g_b]× 描述的是**机体系**姿态误差，要求误差按
+    /// q ⊗ dq 注入；若按世界系 dq ⊗ q 注入，则只有水平姿态下两者一致，
+    /// 倾斜后修正会落到错误的轴上，一动就偏。现有测试都是水平运动或
+    /// 静止正确初始化（innovation 恒 0），覆盖不到这一点。
+    #[test]
+    fn kalman_tracks_rotation_while_tilted() {
+        fn gravity_b(q: &[f32; 4]) -> Vec3 {
+            // R(q)ᵀ·e_z·G，与 kalman_update 里的 g_b 同式
+            let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+            Vec3::new(
+                G_STD * 2.0 * (x * z - w * y),
+                G_STD * 2.0 * (w * x + y * z),
+                G_STD * (w * w - x * x - y * y + z * z),
+            )
+        }
+        let dt = 1.0f32 / 400.0;
+        let cfg = kalman_cfg();
+        // 倾斜姿态下三轴持续摆动（60/30/20 dps），理想陀螺 + 与真值一致的重力。
+        // 无磁时偏航对重力不可观，只约束 roll/pitch；这里断言两者跟踪误差 <2°。
+        // 覆盖：重力观测的误差注入必须按机体系（q ⊗ dq），倾斜时才落在正确的轴上。
+        for base in [(60.0f32, -30.0f32, 0.0f32), (87.0, -34.0, 0.0), (-40.0, 25.0, 0.0)] {
+            let mut q_true = Filter::quat_from_rpy_deg(base.0, base.1, base.2);
+            let mut f = Filter::new(cfg);
+            let s0 = ImuSample {
+                accel: gravity_b(&q_true),
+                gyro: Vec3::ZERO,
+                mag: Vec3::ZERO,
+                temperature: 25.0,
+                timestamp_us: 0,
+            };
+            f.init_with_accel(&s0);
+            let mut max_rp_err = 0.0f32;
+            for i in 1..=400 * 4 {
+                let t = i as f32 * dt;
+                // 机体角速度（dps）：三轴不同频率的摆动
+                let w = Vec3::new(
+                    (core::f32::consts::TAU * 1.0 * t).sin() * 60.0,
+                    (core::f32::consts::TAU * 0.7 * t).sin() * 30.0,
+                    (core::f32::consts::TAU * 0.5 * t).sin() * 20.0,
+                );
+                // 真值积分：一阶 q ⊗ [1, ω·dt/2]，与滤波器传播同式
+                let (gx, gy, gz) = (deg2rad(w.x), deg2rad(w.y), deg2rad(w.z));
+                let (w0, x0, y0, z0) = (q_true[0], q_true[1], q_true[2], q_true[3]);
+                let h = 0.5 * dt;
+                let mut qn = [
+                    w0 + (-x0 * gx - y0 * gy - z0 * gz) * h,
+                    x0 + (w0 * gx + y0 * gz - z0 * gy) * h,
+                    y0 + (w0 * gy - x0 * gz + z0 * gx) * h,
+                    z0 + (w0 * gz + x0 * gy - y0 * gx) * h,
+                ];
+                let n = sqrtf(qn.iter().map(|c| c * c).sum());
+                for c in qn.iter_mut() {
+                    *c /= n;
+                }
+                q_true = qn;
+                let s = ImuSample {
+                    accel: gravity_b(&q_true),
+                    gyro: w,
+                    mag: Vec3::ZERO,
+                    temperature: 25.0,
+                    timestamp_us: i * 2500,
+                };
+                let att = f.update(&s, dt);
+                let truth = quat_to_attitude(&q_true);
+                // 跳过前 0.5s：让初始化近似误差收敛后再统计
+                if i > 200 {
+                    let e = wrap_angle_deg(att.roll - truth.roll)
+                        .abs()
+                        .max(wrap_angle_deg(att.pitch - truth.pitch).abs());
+                    max_rp_err = max_rp_err.max(e);
+                }
+            }
+            assert!(
+                max_rp_err < 2.0,
+                "Kalman 倾斜({}°, {}°)转动时 roll/pitch 偏离真值 {}°（理想传感器应 <2°）",
+                base.0,
+                base.1,
+                max_rp_err
+            );
+        }
+    }
 }
+
