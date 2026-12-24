@@ -22,6 +22,7 @@ r"""test_pacer_attitude_viewer.py — pacer_attitude_viewer.py 单元测试（is
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -728,6 +729,229 @@ console.log(JSON.stringify(out));
         m = re.search(r"function connectSSE\(\)\{.*?\n\}", text, re.S)
         self.assertIsNotNone(m, "找不到 connectSSE")
         self.assertIn("applyEvent(ev,", m.group(0))
+
+
+class TestProject3DProjection(unittest.TestCase):
+    """issue #59（2026-12-24）回归：3D 投影左右镜像、画布裁切、深度排序。
+
+    旧 project() 的 `z = z + cam.dist` 让相机实际位于旋转后的 -z 侧、朝 +z 看，
+    整个 3D 画面左右镜像（FRONT 最近、左前电机 M1 FL 落在画面右侧）。
+    这里从页面 <script> 里取出 project / rotXYZ / collect3DItems / cam / MOTOR_POS_X，
+    用 node 在默认视角（camYaw=-30°, camPitch=+22°）下真实计算投影，
+    按 #59 验收标准逐条断言。
+    """
+
+    PROJ = os.path.join(HERE, "_projection_node.js")
+    W, H = 420, 360
+    D2R = math.pi / 180.0
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("node") is None:
+            raise unittest.SkipTest("本机没有 node，跳过 3D 投影测试")
+        with open(pav.PAGE_PATH, "r", encoding="utf-8") as f:
+            cls.page_src = f.read()
+        # project 必须用修好的口径：depth = dist - z（相机在 +z 侧朝 -z 看）
+        m = re.search(r"function project\(p\)\{.*?\n\}", cls.page_src, re.S)
+        if not m:
+            raise AssertionError("HTML 里找不到 project 函数定义")
+        proj_src = m.group(0)
+        if "cam.dist - z" not in proj_src:
+            raise AssertionError(
+                "project() 未修镜像问题：透视深度应为 depth = cam.dist - z "
+                f"（相机位于 +z 侧机尾后方朝 -z 看）；实际源码：\n{proj_src}")
+        if "z + cam.dist" in proj_src or "z +cam.dist" in proj_src:
+            raise AssertionError("project() 仍残留 z = z + cam.dist（相机在 -z 侧的旧口径）")
+
+    @classmethod
+    def _probe(cls, attitude=(0, 0, 0)):
+        """跑 _projection_node.js，返回解析后的 JSON。"""
+        task = json.dumps({"attitude": list(attitude)})
+        p = subprocess.run(["node", cls.PROJ, pav.PAGE_PATH, task],
+                           capture_output=True, text=True, timeout=60)
+        try:
+            data = json.loads(p.stdout.strip() or "{}")
+        except json.JSONDecodeError:
+            raise AssertionError(
+                f"投影脚本输出无法解析: {p.stdout!r} / {p.stderr!r}")
+        if p.returncode != 0 or "fatal" in data:
+            raise AssertionError(f"node 投影脚本失败: {data} {p.stderr}")
+        return data
+
+    @classmethod
+    def _motor(cls, data, name):
+        for mrec in data["motors"]:
+            if mrec["name"] == name:
+                return mrec
+        raise AssertionError(f"找不到电机 {name}: {data['motors']}")
+
+    # ---- 验收 1：R=0, P=0, Y=0（机尾后方朝机头俯视，左右不镜像） ----
+
+    def test_yaw0_front_is_farthest_and_left_right_not_mirrored(self):
+        data = self._probe((0, 0, 0))
+        fl = self._motor(data, "M1 FL")
+        fr = self._motor(data, "M2 FR")
+        rl = self._motor(data, "M3 RL")
+        rr = self._motor(data, "M4 RR")
+        front = data["front"]
+        # FRONT 指向远离相机的前方：深度大于全部 4 个电机（机尾一侧最近）
+        for mrec in data["motors"]:
+            self.assertGreater(
+                front["depth"], mrec["depth"],
+                f"FRONT depth={front['depth']} 应比 {mrec['name']} "
+                f"depth={mrec['depth']} 更远（相机在机尾 +z 侧朝 -z 看）")
+        # 两个前电机的深度大于两个后电机（前 = -z = 更远离相机）
+        for rear, front_m in (("M3 RL", "M1 FL"), ("M4 RR", "M2 FR")):
+            self.assertGreater(
+                self._motor(data, front_m)["depth"],
+                self._motor(data, rear)["depth"],
+                f"前电机 {front_m} 应比后电机 {rear} 更深（更远）")
+        # 左前在右前左边、左后在右后右边（画面上不镜像）
+        self.assertLess(fl["x"], fr["x"],
+                        f"M1 FL(x={fl['x']:.0f}) 应在 M2 FR(x={fr['x']:.0f}) 左边")
+        self.assertLess(rl["x"], rr["x"],
+                        f"M3 RL(x={rl['x']:.0f}) 应在 M4 RR(x={rr['x']:.0f}) 左边")
+
+    def test_yaw0_front_arrow_leaves_toward_nose_not_viewer(self):
+        """默认视角下 FRONT 箭头（机头 -z 方向）深度必须大于机尾方向点。
+
+        直接用页面 rotXYZ/project 核对：机头 [0,0,-1.55] 与机尾 [0,0,+1.55]
+        的深度关系 —— 修好的相机（+z 侧）下机头更远。旧镜像实现下正好相反。
+        """
+        task = json.dumps({
+            "attitude": [0, 0, 0],
+            "probePoints": [[0, 0, -1.55], [0, 0, 1.55]],
+        })
+        p = subprocess.run(["node", self.PROJ, pav.PAGE_PATH, task],
+                           capture_output=True, text=True, timeout=60)
+        data = json.loads(p.stdout.strip())
+        nose, tail = data["probe"][0], data["probe"][1]
+        self.assertGreater(nose["depth"], tail["depth"],
+                           f"机头 depth={nose['depth']} 应比机尾 "
+                           f"depth={tail['depth']} 更远（相机在机尾后方）")
+
+    # ---- 验收 2：Roll > 0 右滚 = 右侧向下 ----
+
+    def test_roll20_right_side_lower_on_screen(self):
+        base = self._probe((0, 0, 0))
+        data = self._probe((20, 0, 0))
+        # 屏幕 y 向下为正：右滚后右侧（FR/RR）的 y 应更大（更低）
+        for right, left in (("M2 FR", "M1 FL"), ("M4 RR", "M3 RL")):
+            self.assertGreater(
+                self._motor(data, right)["y"], self._motor(data, left)["y"],
+                f"Roll=+20（右滚）时 {right}(y={self._motor(data, right)['y']:.0f}) "
+                f"应比 {left}(y={self._motor(data, left)['y']:.0f}) 更低（屏幕 y 更大）")
+        # 相对平放状态：FR/RR 的 y 增大、FL/RL 的 y 减小（右侧向下、左侧抬起）
+        for right, left in (("M2 FR", "M1 FL"), ("M4 RR", "M3 RL")):
+            self.assertGreater(self._motor(data, right)["y"],
+                               self._motor(base, right)["y"],
+                               f"右滚后 {right} 应向下（y 增大）")
+            self.assertLess(self._motor(data, left)["y"],
+                            self._motor(base, left)["y"],
+                            f"右滚后 {left} 应抬起（y 减小）")
+
+    # ---- 验收 3：Pitch > 0 机头向下 ----
+
+    def test_pitch20_nose_side_down_tail_side_up(self):
+        base = self._probe((0, 0, 0))
+        data = self._probe((0, 20, 0))
+        # FRONT 箭头与两个前电机向下（y 增大），两个后电机向上（y 减小）
+        self.assertGreater(data["front"]["y"], base["front"]["y"],
+                           f"Pitch=+20 时 FRONT 应向下："
+                           f"y {base['front']['y']:.0f} → {data['front']['y']:.0f}")
+        for front_m, rear in (("M1 FL", "M3 RL"), ("M2 FR", "M4 RR")):
+            self.assertGreater(
+                self._motor(data, front_m)["y"], self._motor(base, front_m)["y"],
+                f"Pitch=+20 时前电机 {front_m} 应向下（y 增大）")
+            self.assertLess(
+                self._motor(data, rear)["y"], self._motor(base, rear)["y"],
+                f"Pitch=+20 时后电机 {rear} 应向上（y 减小）")
+
+    # ---- 验收 4：Yaw > 0 机头向左 ----
+
+    def test_yaw30_front_moves_left(self):
+        base = self._probe((0, 0, 0))
+        data = self._probe((0, 0, 30))
+        self.assertLess(data["front"]["x"], base["front"]["x"],
+                        f"Yaw=+30（机头向左）时 FRONT x 应减小："
+                        f"{base['front']['x']:.0f} → {data['front']['x']:.0f}")
+
+    # ---- 验收 5：任意姿态下不超出 420x360 画布 ----
+
+    def test_full_envelope_fits_canvas(self):
+        """Yaw 0~359 每 15°、Roll/Pitch ∈ {-45,-30,0,30,45} 全组合，
+        4 个电机投影点 + 最大圆盘半径（13+7=20）与标签留白（文字基线在
+        圆盘上方 r+4，再留一行 ~11px）、FRONT 箭头尖端 + 文字留白，
+        都必须完整落在 420x360 内。
+        """
+        rolls = (-45, -30, 0, 30, 45)
+        pitches = (-45, -30, 0, 30, 45)
+        worst = None
+        for roll in rolls:
+            for pitch in pitches:
+                for yaw in range(0, 360, 15):
+                    data = self._probe((roll, pitch, yaw))
+                    # 电机圆盘：最大半径 20；标签画在圆盘上方 r+4 处再占 ~11px 高
+                    for mrec in data["motors"]:
+                        cx, cy = mrec["x"], mrec["y"]
+                        margin = {
+                            "left": cx - 20, "right": cx + 20,
+                            "top": cy - 20 - 4 - 11, "bottom": cy + 20,
+                        }
+                        self._check_bounds(margin, f"{mrec['name']} R={roll} P={pitch} Y={yaw}")
+                    # FRONT 箭头尖端：文字 "FRONT"（~44px 宽）在上方 12px 处，
+                    # 箭头半宽 ~5px；留 22px 水平边距
+                    fx, fy = data["front"]["x"], data["front"]["y"]
+                    self._check_bounds({
+                        "left": fx - 22, "right": fx + 22,
+                        "top": fy - 12 - 14, "bottom": fy + 5,
+                    }, f"FRONT R={roll} P={pitch} Y={yaw}")
+                    worst = margin
+        # 默认视角下机身不能缩得太小：4 个电机圆盘（含半径）的水平范围
+        # 应占画布宽的大部分（含近大远小的透视放大）
+        data = self._probe((0, 0, 0))
+        xs = [m["x"] for m in data["motors"]]
+        span = (max(xs) + 20) - (min(xs) - 20)
+        self.assertGreater(span, self.W * 0.55,
+                           f"默认视角下电机布局水平范围 {span:.0f}px "
+                           f"不足画布宽 {self.W} 的 55%，机身缩得太小")
+
+    def _check_bounds(self, margin, what):
+        self.assertGreaterEqual(margin["left"], 0,
+                                f"{what} 左边被裁：x={margin['left']:.0f}")
+        self.assertLessEqual(margin["right"], self.W,
+                             f"{what} 右边被裁：x={margin['right']:.0f} > {self.W}")
+        self.assertGreaterEqual(margin["top"], 0,
+                                f"{what} 上边被裁：y={margin['top']:.0f}")
+        self.assertLessEqual(margin["bottom"], self.H,
+                             f"{what} 下边被裁：y={margin['bottom']:.0f} > {self.H}")
+
+    # ---- 验收 6：深度排序（画家算法，远的先画） ----
+
+    def test_face_draw_order_is_far_to_near(self):
+        """任意姿态下 items 必须按 depth 降序排列（远→近）；并抽一个
+        机头正对相机的角度（Yaw=180°，机头转向 +z / 相机一侧）核对：
+        尾面（fi=0）比头面（fi=1）远、且先画。
+        """
+        for att in ((0, 0, 0), (0, 0, 180), (20, -10, 210), (0, 0, 45)):
+            data = self._probe(att)
+            items = data["items"]
+            depths = [it["depth"] for it in items]
+            for i in range(1, len(depths)):
+                self.assertGreaterEqual(
+                    depths[i - 1], depths[i] - 1e-9,
+                    f"姿态 {att} 下绘制顺序不是从远到近："
+                    f"第 {i-1} 项 depth={depths[i-1]:.3f} < 第 {i} 项 depth={depths[i]:.3f}")
+        # Yaw=180°：机头（-z）转向 +z / 相机一侧 → 头面（fi=0，z=-l）最近、
+        # 尾面（fi=1，z=+l）最远，尾面必须先画（画家算法：远者先画）
+        data = self._probe((0, 0, 180))
+        faces = {it["fi"]: it for it in data["items"] if it["kind"] == "face"}
+        nose, tail = faces[0], faces[1]
+        self.assertGreater(tail["depth"], nose["depth"],
+                           f"Yaw=180 时尾面 depth={tail['depth']:.2f} 应比头面 "
+                           f"depth={nose['depth']:.2f} 更远（机头朝向相机）")
+        self.assertLess(data["items"].index(tail), data["items"].index(nose),
+                        "尾面（更远）必须先于头面（更近）绘制")
 
 
 if __name__ == "__main__":
