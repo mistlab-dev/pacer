@@ -135,6 +135,8 @@ pub struct Filter {
     kf_mag_align_sample_b: Vec3,
     /// 磁力计质量监视器 (#33)：不可信磁数据不进入姿态滤波
     mag_quality: MagQuality,
+    /// 本拍磁样本是否降权可信 (#62)：ok() 且模长在软门限带
+    mag_degraded: bool,
 }
 
 /// 6x6 对称协方差的索引（只存对称矩阵，用全 36 元素数组 + 手写乘法，no_std 无 alloc）
@@ -221,6 +223,7 @@ impl Filter {
             kf_mag_align_target_deg: 0.0,
             kf_mag_align_sample_b: Vec3::ZERO,
             mag_quality: MagQuality::new(MagQualityConfig::default()),
+            mag_degraded: false,
         }
     }
 
@@ -247,6 +250,7 @@ impl Filter {
         self.kf_mag_align_target_deg = 0.0;
         self.kf_mag_align_sample_b = Vec3::ZERO;
         self.mag_quality = MagQuality::new(MagQualityConfig::default());
+        self.mag_degraded = false;
         self.att = Attitude::default();
     }
 
@@ -323,8 +327,12 @@ impl Filter {
         /* 磁力计质量把关 (#33)：模长带外/卡死/突变/强干扰的磁数据不进入
          * 姿态滤波——本拍按"无磁数据"处理（退回陀螺 + 加速度计）。
          * 全零磁通 = 无磁数据流（磁计未回数据），监视器按无新数据处理，
-         * 照样挡在融合外（与原"非零才融合"行为一致，且不产生假拒绝）。 */
+         * 照样挡在融合外（与原"非零才融合"行为一致，且不产生假拒绝）。
+         * 降权可信 (#62)：模长在 (norm_max_ut, norm_soft_max_ut] 软门限带
+         * 内且无卡死/突变的样本判 Degraded——不置零，照常传给 Kalman，
+         * 由磁观测按模长放大观测噪声弱融合（见 kalman_update 磁观测段）。 */
         let mag_ok = self.mag_quality.push(sample.mag, dt);
+        self.mag_degraded = self.mag_quality.degraded();
         let s_final = ImuSample { mag: if mag_ok { s_debias.mag } else { Vec3::ZERO }, ..s_debias };
 
         match self.cfg.kind {
@@ -342,6 +350,12 @@ impl Filter {
     /// 磁数据当前是否被允许参与磁融合（含重新融合窗口）
     pub fn mag_fused(&self) -> bool {
         self.mag_quality.ok()
+    }
+
+    /// 本拍磁样本是否降权可信 (#62)：模长在 (norm_max_ut, norm_soft_max_ut]
+    /// 软门限带内且无卡死/突变。CLI/STATUS/日志可见，诊断用。
+    pub fn mag_degraded(&self) -> bool {
+        self.mag_degraded
     }
 
     /// 累计磁质量拒绝拍数（诊断）
@@ -953,6 +967,9 @@ impl Filter {
          * bias 不直接注入——修正由 P 的姿态-bias 耦合块在重力观测里完成
          *（与 1 维版一致，直接注入会与限幅交互破坏 KF 自洽）。 */
         let m_mod = sqrtf(s.mag.x * s.mag.x + s.mag.y * s.mag.y + s.mag.z * s.mag.z);
+        // 降权观测的注入限幅（#62，rad 口径 = 0.001°/拍 = 0.4°/s）：
+        // 见下方磁观测段用法注释
+        const KF_MAG_DEGRADED_INJ_STEP_RAD: f32 = 1.745e-5;
         if self.cfg.kf_mag_noise_deg > 0.0 && m_mod > 0.001 {
             let inv_m = 1.0 / m_mod;
             let mm = Vec3::new(s.mag.x * inv_m, s.mag.y * inv_m, s.mag.z * inv_m);
@@ -965,6 +982,14 @@ impl Filter {
             // 温漂/异常可忽略），锚定一次即可；磁异常由 mag_quality 门 +
             // |dyaw| > 60° 门控双重防护。 */
             if !self.kf_mag_ref_valid {
+                /* 降权样本不得锚定世界磁参考（issue #62）：参考只能由
+                 * 正常区样本锚定——运动段电机磁干扰不仅抬模长还把方向
+                 * 带偏 10°~39°，若允许降权样本锚定，参考会锚在受干扰
+                 * 的方向上永久锁死。参考尚未锚定时降权样本本拍跳过，
+                 * 等正常区样本（平放段/落地段）锚定后再参与弱融合。 */
+                if self.mag_degraded {
+                    // 本拍降权且未锚定：跳过磁观测（包括对齐分支）
+                } else {
                 /* 首拍锚定（issue #61 + 审查整改）：
                  * 锚定前的估计 Yaw 可能没受过磁约束（首帧无磁 init Yaw=0 /
                  * 首帧磁异常被带偏），直接用 R(q)·mm 锚参考会把 yaw 偏差
@@ -1080,6 +1105,7 @@ impl Filter {
                         self.comp_yaw = yaw_new;
                     }
                 }
+                } // 降权样本不锚定参考（#62）：if self.mag_degraded else 结束
             } else if fabsf(self.kf_mag_ref_w.z) < 0.9 {
                 // m̂_pred = R(q)ᵀ·ref（world→body，Rᵀ 非对角项符号与 R 相反）。
                 // Rᵀ 第一行 = (1−2(y²+z²), 2(xy+wz), 2(xz−wy))。
@@ -1121,7 +1147,24 @@ impl Filter {
 
                     let r_v = {
                         let rm = deg2rad(self.cfg.kf_mag_noise_deg);
-                        rm * rm
+                        // 降权弱融合 (#62)：模长在软门限带时观测噪声按模长
+                        // 放大——k = 1 + 9·(norm−90)/(220−90)，90 µT 时 k=1
+                        //（行为与正常区完全一致）、220 µT 时 k=10（R 放大
+                        // 100 倍，弱权重仅防陀螺积分漂移）。正常区 k=1 不变。
+                        // 注意单位：norm_ut 是 µT（m_mod 是 LSB，乘 ut_per_lsb
+                        // 换算——实测教训：直接用 LSB 算 k 会放大 ~13 倍，
+                        // R 巨大 → 磁观测彻底失效 → P33 无界涨、Yaw 裸漂）。
+                        let rm2 = if self.mag_degraded {
+                            let ut = self.mag_quality.config();
+                            let norm_ut = m_mod * ut.ut_per_lsb;
+                            let k = 1.0
+                                + 9.0 * (norm_ut - ut.norm_max_ut)
+                                    / (ut.norm_soft_max_ut - ut.norm_max_ut);
+                            rm * k
+                        } else {
+                            rm
+                        };
+                        rm2 * rm2
                     };
                     // S = P₃₃ + R
                     let p33 = p[p_idx(2, 2)];
@@ -1171,9 +1214,19 @@ impl Filter {
                             }
                         }
                         // bias 行列的 P 与 bias 状态完全不动（见上）。
-                        // 注入限幅 ±0.3°/拍（=120°/s 追踪上限）：足够跟
-                        // 真机旋转，防大角度差一步跳变
-                        let dthz = clampf(k_att[2] * dyaw_rad, -0.3, 0.3);
+                        // 注入限幅：正常 ±0.3（rad 口径，原有行为不动）。
+                        // 降权样本 (#62) 缩到 0.001°/拍（1.745e-5 rad，
+                        // =0.4°/s）：绝对限幅是 R 放大挡不住的最后防线——
+                        // 实测（单位 bug 修复后复核）恒定 30° 干扰方向下
+                        // 不限幅 0.5s 即拉满；缩到 0.4°/s 后 20s 恒定干扰
+                        // 累积 8° ≤10°（issue #62 验收线，留浮点裕量），
+                        // 同时 0.4°/s 修正率足以压制真机量级的陀螺 yaw 漂移。
+                        let inj_lim = if self.mag_degraded {
+                            KF_MAG_DEGRADED_INJ_STEP_RAD
+                        } else {
+                            0.3
+                        };
+                        let dthz = clampf(k_att[2] * dyaw_rad, -inj_lim, inj_lim);
                         let dq3 = dthz * 0.5;
                         let nw2 = w - dq3 * z;
                         let nx2 = x - dq3 * y;
@@ -2625,4 +2678,164 @@ mod tests {
             target
         );
     }
+
+    /// issue #62 验收 1+2：运动段中等磁干扰降权弱融合 + 恢复收敛。
+    /// 先用正常磁场（~47 µT）锚定参考并定准 Yaw=90°，再切到模长 ~174 µT、
+    /// 方向偏转 +30° 的干扰磁场持续 20 s（模拟电机起转的持续干扰）：
+    /// 样本应为 Degraded 并参与融合，Yaw 被拉偏 ≤10°（明显小于 30° 干扰）；
+    /// 干扰撤除恢复真实磁场后 5 s 内 Yaw 误差回到 ≤2°。
+    /// 干扰按阶跃切入（issue 验收口径：一拍到位），恒定段
+    /// 带 LSB 级噪声抖动（避免触发 Stale 卡死防护）。
+    #[test]
+    fn kalman_mag_degraded_interference_limits_yaw_drift_and_recovers() {
+        let dt = 1.0f32 / 400.0;
+        let yaw_true = 90.0f32;
+        let mut f = Filter::new(kalman_cfg());
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: static_mag_at_yaw(yaw_true),
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        // 阶段 0：静止 3s 正常磁场——参考锚定 + Yaw 定准
+        for i in 0..4000 * 3u64 {
+            s.timestamp_us = (i as f32 * 1e6 * dt) as u64;
+            f.update(&s, dt);
+        }
+        let yaw_ref = f.attitude().yaw;
+        assert!(
+            wrap_yaw_deg(yaw_ref - yaw_true).abs() < 2.0,
+            "正常磁场下 Yaw 应定准 90°，实际 {}",
+            yaw_ref
+        );
+        assert!(!f.mag_degraded(), "正常区不得标降权");
+
+        // 干扰磁场：方向偏转 +30°，模长 174 µT（水平 138 + 垂直 40 →
+        // sqrt(138²+40²)≈143.7... 取水平分量使总模长≈174）
+        // static_mag_at_yaw 模长 sqrt(25²+40²)=47.2 µT；干扰 = 同方向
+        // 单位向量 × 174 µT 再偏转 30° 航向。
+        let deg_int = yaw_true + 30.0;
+        let mh_int = 174.0f32 / 0.15 * (25.0f32 / 47.17f32); // 保持水平/垂直比例
+        let mv_int = 174.0f32 / 0.15 * (40.0f32 / 47.17f32);
+        let mag_at = |yaw: f32, mh: f32, mv: f32, tick: u64| {
+            let c = deg2rad(yaw).cos();
+            let sn = deg2rad(yaw).sin();
+            // LSB 级抖动防 Stale（幅度 <0.15 µT 不影响模长检查）
+            let jitter = ((tick % 4) as f32 - 1.5) * 0.5;
+            Vec3::new(mh * c + jitter, -mh * sn + jitter, mv + jitter * 0.5)
+        };
+
+        // 阶段 1：干扰**阶跃**切入（issue 验收口径：模长 174 µT + 方向偏转
+        // 30° 一拍到位）+ 持续 20s（20×400=8000 拍 @400Hz）。阶跃瞬间
+        // >15 µT 模长跳变触发 Jump 拒收（40 拍冷却），持续 174 µT 恒定
+        // 1s reacquire 窗口后被接受为 Degraded 弱融合。统计从进入
+        // Degraded 融合起的 Yaw 偏差。降权注入限幅 0.4°/s → 20s 上限
+        // 8° ≤ 10°（验收线，留浮点裕量）。
+        let int_ticks = 400 * 20; // 20s @400Hz
+        let mut max_dev = 0.0f32;
+        let mut degraded_seen = false;
+        let mut dev_baseline = 0.0f32;
+        for i in 0..int_ticks {
+            let t = ((3 * 4000 + i as usize) as f32) * dt;
+            s.mag = mag_at(deg_int, mh_int, mv_int, i);
+            s.timestamp_us = (t * 1e6) as u64;
+            let att = f.update(&s, dt);
+            if f.mag_degraded() {
+                if !degraded_seen {
+                    degraded_seen = true;
+                    // 以进入降权融合那一拍的偏差为基线（Jump 冷却 +
+                    // reacquire 1s 期间磁观测不注入，基线≈0）
+                    dev_baseline = wrap_yaw_deg(att.yaw - yaw_true);
+                }
+                let dev = wrap_yaw_deg(att.yaw - yaw_true - dev_baseline);
+                max_dev = max_dev.max(dev.abs());
+            }
+        }
+        assert!(
+            degraded_seen,
+            "干扰段样本应为 Degraded 状态参与融合"
+        );
+        assert!(
+            max_dev <= 10.0,
+            "降权弱融合下 20s 干扰 Yaw 偏差应 ≤10°（干扰偏转 30°），实际峰值 {}°",
+            max_dev
+        );
+
+        // 阶段 2：撤除干扰恢复真实磁场（正常区 k=1 立即全权重融合），
+        // 5s（5×400=2000 拍）内 Yaw 回 ≤2°
+        s.mag = mag_at(yaw_true, 25.0f32 / 0.15, 40.0f32 / 0.15, 0);
+        let mut rec_err = f32::MAX;
+        for i in 0..(400 * 5) {
+            s.mag = mag_at(yaw_true, 25.0f32 / 0.15, 40.0f32 / 0.15, i);
+            let t = ((3 * 4000 + int_ticks as usize + i as usize) as f32) * dt;
+            s.timestamp_us = (t * 1e6) as u64;
+            let att = f.update(&s, dt);
+            rec_err = wrap_yaw_deg(att.yaw - yaw_true);
+        }
+        assert!(
+            rec_err.abs() <= 2.0,
+            "干扰撤除 5s 后 Yaw 误差应回到 ≤2°，实际 {}°",
+            rec_err
+        );
+    }
+
+    /// issue #62 验收 4：降权样本不得锚定世界磁参考。开机（ref 未锚定）
+    /// 就给软门限带内磁场（~174 µT、方向偏转），kf_mag_ref_valid 必须
+    /// 保持 false（上层私有字段，同模块直读）；之后出现正常区样本才锚定，
+    /// 且锚定方向对应正常区磁航向（不是被干扰带偏的方向）。
+    #[test]
+    fn kalman_mag_degraded_samples_do_not_anchor_reference() {
+        let dt = 1.0f32 / 400.0;
+        let yaw_true = 90.0f32;
+        let mut f = Filter::new(kalman_cfg());
+        let mh_int = 174.0f32 / 0.15 * (25.0f32 / 47.17f32);
+        let mv_int = 174.0f32 / 0.15 * (40.0f32 / 47.17f32);
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: static_mag_at_yaw(yaw_true + 30.0), // 方向偏 30°
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        // 手动把模长缩放到 ~174 µT（软门限带）——直接构造干扰模长样本
+        let scale = 174.0f32 / 47.17f32;
+        s.mag = Vec3::new(s.mag.x * scale, s.mag.y * scale, s.mag.z * scale);
+        f.init_with_accel(&s);
+        // 只喂降权区磁场 5s
+        let mut ever_degraded = false;
+        for i in 0..4000 * 5u64 {
+            let c = deg2rad(yaw_true + 30.0).cos();
+            let sn = deg2rad(yaw_true + 30.0).sin();
+            let jitter = ((i % 4) as f32 - 1.5) * 0.5;
+            s.mag = Vec3::new(mh_int * c + jitter, -mh_int * sn + jitter, mv_int + jitter * 0.5);
+            s.timestamp_us = (i as f32 * 1e6 * dt) as u64;
+            f.update(&s, dt);
+            if f.mag_degraded() {
+                ever_degraded = true;
+            }
+            assert!(
+                !f.kf_mag_ref_valid,
+                "降权样本不得锚定世界磁参考（t={:.2}s）",
+                i as f32 * dt
+            );
+        }
+        assert!(ever_degraded, "5s 降权磁场应至少有一拍处于降权状态");
+        // 切正常区磁场（模长 ~47 µT、真航向 90°）：应正常锚定
+        for i in 0..4000 * 3u64 {
+            let t = (20000 + i) as f32 * dt;
+            s.mag = static_mag_at_yaw(yaw_true);
+            s.timestamp_us = (t * 1e6) as u64;
+            f.update(&s, dt);
+        }
+        assert!(f.kf_mag_ref_valid, "正常区样本应锚定世界磁参考");
+        let err = wrap_yaw_deg(f.attitude().yaw - yaw_true);
+        assert!(
+            err.abs() < 5.0,
+            "正常区锚定后 Yaw 应回到真航向 90° 附近，实际误差 {}°",
+            err
+        );
+    }
+
 }

@@ -2580,6 +2580,7 @@ mod app {
                             let mut s = String::<160>::new();
                             let st = match ctrl.filter.mag_status() {
                                 pacer_core::mag_quality::MagStatus::Ok => "ok",
+                                pacer_core::mag_quality::MagStatus::Degraded => "degr",
                                 pacer_core::mag_quality::MagStatus::NormRange => "norm",
                                 pacer_core::mag_quality::MagStatus::Jump => "jump",
                                 pacer_core::mag_quality::MagStatus::Stale => "stale",
