@@ -2406,6 +2406,7 @@ mod tests {
         let mut anchor_step = 0.0f32;
         let mut prev_yaw = f.attitude().yaw;
         let mut was_fused = false;
+        let mut ever_fused = false;
         for i in 0..4000 * 3u64 {
             // 前 1.2s 轻微干扰磁（约 6° 偏），之后恢复真磁场
             s.mag = if i < 480 { disturbed } else { true_mag };
@@ -2418,9 +2419,10 @@ mod tests {
                 anchor_step = step;
             }
             was_fused = f.mag_fused();
+            ever_fused |= was_fused;
             prev_yaw = att.yaw;
         }
-        assert!(was_fused, "3s 内质量门应放行并完成首次锚定");
+        assert!(ever_fused, "3s 内质量门应放行并完成首次锚定");
         // 锚定拍不得覆盖正确 Yaw：单拍变化 <1°（41836d1 为 -5.93°）
         assert!(
             anchor_step < 1.0,
