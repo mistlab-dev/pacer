@@ -2100,7 +2100,7 @@ pub fn mag_quality() -> Report {
     let mut rb = Rig::new();
     rb.plant.set_attitude(0.0, 0.0);
     rb.mag_mode = MagInject::Bias;
-    let mut bias_yaw_drift = 0.0f32;
+    let bias_yaw_drift;
     {
         rb.tick(fly_pose(), true, bat_ok());
         let yaw0 = rb.last.attitude.yaw; // 首帧 init 后的基线（init 带偏属既有行为）
