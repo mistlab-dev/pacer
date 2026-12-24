@@ -2588,7 +2588,7 @@ mod tests {
 
             // 质量门首次放行那一拍即进入对齐（|Δ|=90°>10°）并锁存目标
             if f.mag_fused() && !was_fused {
-                latched_target = Some(Self::mag_heading_deg(att.roll, att.pitch, s.mag));
+                latched_target = Some(Filter::mag_heading_deg(att.roll, att.pitch, s.mag));
             }
             was_fused = f.mag_fused();
             if let Some(target) = latched_target {
