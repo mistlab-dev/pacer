@@ -513,30 +513,36 @@ impl<M: Mixer> ControlLoop<M> {
                 }
                 self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                 let mut out = self.att_ctrl.update(&att, &self.last_sample, dt).clone();
-                /* #65 四轮整改（复验 8066354573 第 2 条 + 8066661128 第
-                 * 3 条）：等待期定高刹车段的姿态修正缩放。机理：等待期
-                 * 低油门（刹车段/部分刹车尾段）下姿态环输出的修正经分
+                /* #65 五轮整改（复验 8066354573 第 2 条 + 8066661128 第
+                 * 3 条 + 8068535216）：等待期定高刹车段的姿态修正缩放。
+                 * 机理：等待期低油门（刹车段）下姿态环输出的修正经分
                  * 配层三步脱饱和（#65）保差动时低端上抬，四路均值抬到
                  * lo + span/2 抵消刹车油门：CI 实测刹车段均值 0.10–0.26
                  * （master 逐路 clamp 0.06–0.08），刹车段结束时剩余爬升
                  * 速度 0.62/1.3 m/s 消不掉（阻尼关），顶出 ToF 量程后
-                 * 持续爬升 36–502m。控制层按复验指定方式处理：等待期定
-                 * 高油门低于悬停点−门限余量（刹车段；等待放平/救援脉冲
-                 * 的油门都在悬停点附近，不进本门限，修正完整保留）且本
-                 * 拍会低端饱和（X 型最小路 = thr − |r| − |p| − |y| <
-                 * lo）时，把送进混控的 Roll/Pitch 修正按同一比例缩小
-                 * （方向不变，Yaw 不动），使有效跨度 ≤
-                 * 2·(LOSTLINK_BRAKE_MEAN_MAX − lo) = 0.06、脱饱和上抬后
-                 * 均值 ≤ 0.08 = master 刹车段水平；不饱和的拍均值 = 油
-                 * 门，与 master 一致。缩放只在本分支的局部 `out` 上，不
-                 * 影响 att_ctrl 内部状态（积分/P 记忆完整，刹车段结束的
-                 * 下一拍全量差动即可用）。判断只看「等待期定高低油门 +
-                 * 本拍会低端饱和」，与修正量大小无关；混控层保持完整三
-                 * 步脱饱和（任何削差动的限幅都已在三轮整改中删除并按复
-                 * 验要求不得加回）。正常飞行、降落、返航及等待期放平不
-                 * 在此列，差动完整保留——lostlink_level、mixer_desat 等
-                 * 场景行为不变。 */
-                if self.alt_est.valid && out.throttle < crate::config::CFG_HOVER_THROTTLE - crate::config::LOSTLINK_BRAKE_GATE_MARGIN {
+                 * 持续爬升 36–502m。控制层按复验指定方式处理：等待期
+                 * 定高油门低于悬停点−门限余量、**且 est.vz 高于刹车判
+                 * 据（五轮整改 8068535216：上一轮宽门限把等待放平的低
+                 * 油门拍也盖住，lostlink_level 放平 2s 后 8.0°，master
+                 * 0.0°——真正的定高刹车段特征是 est.vz 明确向上被压回，
+                 * 放平/悬停期 vz 在 0 附近）且本拍会低端饱和**（X 型最
+                 * 小路 = thr − |r|/2 − |p|/2 − |y|/2 < lo）时，把送进
+                 * 混控的 Roll/Pitch 修正按同一比例缩小（方向不变，Yaw
+                 * 不动），使有效跨度 ≤ 2·(LOSTLINK_BRAKE_MEAN_MAX − lo)
+                 * = 0.06、脱饱和上抬后均值 ≤ 0.08 = master 刹车段水平；
+                 * 不饱和的拍均值 = 油门，与 master 一致。缩放只在本分
+                 * 支的局部 `out` 上，不影响 att_ctrl 内部状态（积分/P
+                 * 记忆完整，刹车段结束的下一拍全量差动即可用）。判断只
+                 * 看「等待期定高低油门 + 刹车 vz + 本拍会低端饱和」三个
+                 * 状态量条件，与修正量大小无关；混控层保持完整三步脱饱
+                 * 和（任何削差动的限幅都已在三轮整改中删除并按复验要求
+                 * 不得加回）。正常飞行、降落、返航及等待期放平（vz≈0）
+                 * 不在此列，差动完整保留——lostlink_level、mixer_desat
+                 * 等场景行为不变。 */
+                if self.alt_est.valid
+                    && out.throttle < crate::config::CFG_HOVER_THROTTLE - crate::config::LOSTLINK_BRAKE_GATE_MARGIN
+                    && self.alt_est.vz > crate::config::LOSTLINK_BRAKE_VZ_MIN
+                {
                     let r0 = clampf(out.roll, -1.0, 1.0);
                     let p0 = clampf(out.pitch, -1.0, 1.0);
                     let y0 = clampf(out.yaw, -1.0, 1.0);
@@ -1176,13 +1182,17 @@ mod tests {
     }
 
     /// #65 四轮整改（复验 8066354573 第 5 条）：等待期定高刹车段的
-    /// 姿态修正缩放单测。构造：进入等待时持续注入 a_vert 偏置使定高
-    /// 锁高后 PI 把油门压贴怠速下限 = 刹车段，并用加速度计 pitch 分量
-    /// 让姿态环输出大幅 Roll/Pitch 修正（机身被注入"倾斜"）。断言：
-    /// 刹车段内电机四路平均推力 ≤ LOSTLINK_BRAKE_MEAN_MAX + 容差
-    /// （master 逐路 clamp 刹车段水平 0.06–0.08），且该拍送进混控的
-    /// 有效差动跨度 ≤ 2·(MEAN_MAX − lo) 级；悬停点附近油门（等待放平
-    /// 场景）不受缩放影响——lostlink_brake_no_scaling_near_hover 覆盖。
+    /// 姿态修正缩放单测。构造：进入等待时持续注入 a_vert 偏置 + ToF
+    /// 读数按恒定爬升率上移（复现真实刹车段：切入等待时 est.vz 明确
+    /// 向上、定高锁高后 PI 把油门压贴怠速下限 = 刹车段，est.vz 高于
+    /// LOSTLINK_BRAKE_VZ_MIN——五轮整改 8068535216 的刹车 vz 判据），
+    /// 并用加速度计 pitch 分量让姿态环输出大幅 Roll/Pitch 修正（机身
+    /// 被注入"倾斜"）。断言：刹车段内电机四路平均推力 ≤
+    /// max(油门, LOSTLINK_BRAKE_MEAN_MAX) + 容差（master 逐路 clamp 刹
+    /// 车段水平 0.06–0.08），且差动跨度与均值自洽；悬停点附近油门
+    /// （等待放平场景）不受缩放影响——lostlink_brake_no_scaling_near_
+    /// hover 覆盖，放平期 vz≈0 不进刹车 vz 判据由
+    /// lostlink_leveling_low_throttle_keeps_full_correction 覆盖。
     /// 混控层三步脱饱和本身不变（mixer 单测覆盖）。
     #[test]
     fn lostlink_brake_segment_scales_att_correction() {
@@ -1199,9 +1209,15 @@ mod tests {
         // 托一把/阵风，定高锁高后成为刹车段压力）+ pitch 倾斜读数
         // （制造大幅姿态修正，与失联等待刹车段机身被扰动的实际工况
         // 同构）。控制环看到 pitch>0 会给负 pitch 修正 + 陀螺响应。
+        // 另注入恒定爬升（ToF 读数上移）使 est.vz ≈ 0.6 m/s > 刹车判
+        // 据 0.30——真实刹车段发生时定高正是在压向上速度；z 控制在
+        // 量程内（≤ 3.7m < TOF 上限 4m）不触救援。
         let a_bias = 2.0f32;
+        let vz_sim = 0.6f32;
         let n_wait = frames as usize + (2.0 / DT) as usize;
+        let mut t = 0.0f32;
         for _ in 0..n_wait {
+            t += DT;
             let mut s2 = level_sample();
             s2.accel.z += a_bias;
             // 静力学投影（见 altitude::vertical_accel 注释）：pitch=12°
@@ -1209,12 +1225,13 @@ mod tests {
             // pitch 倾角，Angle 模式下姿态环输出大幅反向 pitch 修正
             // （模拟刹车段机身被扰动的实际工况）。
             s2.accel.x = -crate::altitude::G * 0.207_911_7; // −g·sin(12°)
+            let tof_mm = (2200.0 + vz_sim * t * 1000.0) as u16;
             let lost = TickInput {
                 sample: Some(s2),
                 rc: fly_pose(),
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
-                tof_mm: Some(2200),
+                tof_mm: Some(tof_mm),
                 pos: None,
             };
             let out = c.step(lost, DT);
@@ -1314,6 +1331,89 @@ mod tests {
         assert!(
             max_span > span_cap,
             "悬停点附近放平修正不受刹车段缩放约束（跨度 {:.4} > {:.4}）",
+            max_span,
+            span_cap
+        );
+    }
+
+    /// #65 五轮整改（复验 8068535216）：等待放平期间的低油门拍不缩放
+    /// ——即使油门低于 hover−门限余量且本拍会低端饱和，est.vz ≤ 刹车
+    /// 判据（放平期无向上速度）时 Roll/Pitch 修正也完整保留。构造两
+    /// 相：A 相注入 a_vert 偏置 + ToF 读数恒速上移（est.vz ≈ 0.6 >
+    /// 判据，定高锁高后位置环要下沉、油门被压贴怠速下限 = 刹车段，
+    /// 速度环 integral 压到负限）；B 相冻结 ToF、撤偏置、注入 25° 倾
+    /// 斜（放平修正量大）——est.vz 回落到判据以下而油门仍低（z 高于
+    /// 锁存目标）。断言 B 相内 est.vz ≤ 判据的低油门拍电机差动跨度
+    /// 不被 2·(MEAN_MAX − lo) 有效跨度上限压缩。
+    #[test]
+    fn lostlink_leveling_low_throttle_keeps_full_correction() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let frames = (crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32
+            / 1000.0
+            + 0.1)
+            / DT;
+        let a_bias = 2.0f32;
+        let vz_sim = 0.6f32;
+        let mut t = 0.0f32;
+        // A 相：真实刹车段——est.vz 明确向上（判据以上），定高压油门
+        let n_a = frames as usize + (1.6 / DT) as usize;
+        let mut tof_hold = 0.0f32;
+        for _ in 0..n_a {
+            t += DT;
+            tof_hold = 2200.0 + vz_sim * t * 1000.0;
+            let mut s2 = level_sample();
+            s2.accel.z += a_bias;
+            let lost = TickInput {
+                sample: Some(s2),
+                rc: fly_pose(),
+                remote_valid: false,
+                battery_raw: Some(bat_ok()),
+                tof_mm: Some(tof_hold as u16),
+                pos: None,
+            };
+            let _ = c.step(lost, DT);
+        }
+        // B 相：放平工况——25° 倾斜、ToF 冻结（est.vz 回落到判据以下）、
+        // 油门仍低（z 高于锁存目标，位置环继续要下沉）。
+        let mut seen = false;
+        let mut max_span = 0.0f32;
+        for _ in 0..((1.5 / DT) as usize) {
+            let mut s2 = level_sample();
+            // 倾斜 25°：accel.x = −g·sin25° ≈ −4.15（放平修正量大）
+            s2.accel.x = -crate::altitude::G * 0.422_618_3;
+            let lost = TickInput {
+                sample: Some(s2),
+                rc: fly_pose(),
+                remote_valid: false,
+                battery_raw: Some(bat_ok()),
+                tof_mm: Some(tof_hold as u16),
+                pos: None,
+            };
+            let out = c.step(lost, DT);
+            if out.state == FlightState::LostLinkWait
+                && c.alt_est.vz <= crate::config::LOSTLINK_BRAKE_VZ_MIN
+                && out.throttle < CFG_HOVER_THROTTLE - LOSTLINK_BRAKE_GATE_MARGIN
+            {
+                seen = true;
+                let roll_diff =
+                    (out.motors[0] + out.motors[2]) - (out.motors[1] + out.motors[3]);
+                let pitch_diff =
+                    (out.motors[2] + out.motors[3]) - (out.motors[0] + out.motors[1]);
+                let span = roll_diff.abs() + pitch_diff.abs();
+                if span > max_span {
+                    max_span = span;
+                }
+            }
+        }
+        assert!(
+            seen,
+            "应有 est.vz ≤ 刹车判据的等待期低油门拍（放平工况）"
+        );
+        let span_cap = 2.0 * (LOSTLINK_BRAKE_MEAN_MAX - CFG_MIXER_THROTTLE_MIN);
+        assert!(
+            max_span > span_cap,
+            "放平期低油门拍修正不被缩放（跨度 {:.4} > {:.4}）",
             max_span,
             span_cap
         );
