@@ -2221,7 +2221,6 @@ pub fn mixer_desat_high_throttle() -> Report {
 
     // 指令回中，3s 内扶平；记录首次进入 |roll|,|pitch| < 5° 的恢复时间
     let center = RemoteCmd { throttle: 0.6, roll: 0.0, pitch: 0.0, yaw: 0.0 };
-    let t_return = r.t;
     let mut recover_s = None;
     let n = (3.0 / DT).round() as u32;
     for k in 0..n {
