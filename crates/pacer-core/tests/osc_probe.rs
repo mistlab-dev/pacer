@@ -1,7 +1,6 @@
-//! 倾斜摇摆问题探针：复现「修正限幅硬拉 → 低频极限环」与「模长正常但
+//! 倾斜摇摆问题验收测试：复现「修正限幅硬拉 → 低频极限环」与「模长正常但
 //! 方向被干扰的磁数据」在旧实现下的姿态振荡，并验证 innovation gate 丢帧
-//! 后收敛。开源参照：PX4 EKF2 MAG_INNOV_GATE / ACC_INNOV_GATE、ArduPilot
-//! mag dip 一致性检查。
+//! 后收敛；同时验证磁被质量门拒绝后恢复不会被一致性判据永久锁死。
 //!
 //! 场景（400Hz，dt=2.5ms，共 20s）：
 //! - 真姿态：roll=30°、pitch=-10° 固定倾斜，yaw 真值 45°（静止倾斜——
@@ -12,13 +11,12 @@
 //!   → mag_quality 模长门放行）。
 //!
 //! 对比配置：
-//! 1. legacy：全部门限关闭 + 旧水平模门限（等价旧实现行为）
-//! 2. gate：新默认（mag gate 30°、acc gate 20°、dip gate 20°、horiz 0.02）
+//! 1. legacy：关闭全部新 gate 与一致性判据、恢复 ±0.3 rad/拍注入限幅、
+//!    旧水平模门限（等价旧实现行为）；
+//! 2. gate：新默认（全部 gate 开启）。
 //!
 //! 指标：8~20s（干扰段+恢复段）roll/pitch/yaw 的 RMSE、max|误差| 与
 //! 单拍步长 RMS（振荡判据）。
-//!
-//! 运行：cargo run --release -p pacer-core --example osc_probe
 
 extern crate std;
 
@@ -86,7 +84,8 @@ fn mag_body_lsb(q: &[f32; 4], heading_err_deg: f32) -> Vec3 {
     Vec3::new(bx / 0.15, by / 0.15, bz / 0.15)
 }
 
-fn run(label: &str, cfg: FilterConfig) {
+/// 返回 8~20s 的 [RMSE, max|err|, 步长RMS]（roll/pitch/yaw）
+fn run(label: &str, cfg: FilterConfig) -> [[f64; 3]; 3] {
     let dt = 1.0f32 / 400.0;
     let n = (20.0 / dt) as usize;
     let mut f = Filter::new(cfg);
@@ -106,8 +105,7 @@ fn run(label: &str, cfg: FilterConfig) {
     let mut prev = [0.0f32; 3];
     let mut in_win = 0u64;
     let mut rate_reject = 0u64;
-    let mut diag = std::string::String::new();
-    // 统计基准：t=9.0s 的 yaw（磁稳定段结束、干扰已开始前的最后稳定值）。
+    // 统计基准：t=8.0s 的 yaw（磁稳定段结束、干扰开始前的最后稳定值）。
     // 注：锚定数学在倾斜下有 mag_heading tilt-comp 系统差（本场景 yaw 停在
     // 90° 而非 45°），探针只测「干扰开始后 yaw 被拖多远 / 是否振荡」，
     // 以干扰开始前最后一个稳定 yaw 为基准。
@@ -129,13 +127,6 @@ fn run(label: &str, cfg: FilterConfig) {
         s.mag = mag_body_lsb(&q_true, mag_err);
         s.timestamp_us = (t * 1e6) as u64;
         let att = f.update(&s, dt);
-        // 诊断：0.5s 间隔记录 yaw 轨迹（0~10s）
-        if (t / 0.5).fract() < dt && t <= 10.0 {
-            diag.push_str(&format!(
-                "t={:5.2}s yaw={:8.3} dgyro={:7.3} rdiff={:7.3} rate_ok={} refv={} magq={:?}\n",
-                t, att.yaw, f.kf_mag_dgyro_deg(), f.kf_mag_rate_diff_dps(), f.kf_mag_rate_ok(), f.kf_mag_ref_valid(), f.mag_status()
-            ));
-        }
         // 干扰开始前最后一拍（t<8s）记录基准 yaw
         if !base_set && t + dt >= 8.0 {
             base_yaw = att.yaw;
@@ -175,63 +166,129 @@ fn run(label: &str, cfg: FilterConfig) {
     let step_rms: std::vec::Vec<f64> = (0..3)
         .map(|k| (step_sum[k] / in_win as f64).sqrt())
         .collect();
-    // 测试框架会吞 stdout，写文件供外部读取
-    let mut out = std::string::String::new();
-    std::fmt::Write::write_fmt(
-        &mut out,
-        format_args!(
-            "--- {} ---\n8~20s RMSE      roll={:6.2}°  pitch={:6.2}°  yaw={:6.2}°\n8~20s max|err|  roll={:6.2}°  pitch={:6.2}°  yaw={:6.2}°\n8~20s 步长RMS   roll={:6.3}°  pitch={:6.3}°  yaw={:6.3}°\nrate_ok 拒绝拍数(8~20s)={}\n",
-            label, rmse[0], rmse[1], rmse[2], err_max[0], err_max[1], err_max[2], step_rms[0], step_rms[1], step_rms[2], rate_reject
-        ),
-    )
-    .ok();
-    append_out(&out);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/tmp/osc_probe_diag.txt")
-        .and_then(|mut f| {
-            std::io::Write::write_all(&mut f, format!("==== {} ====\n{}\n", label, diag).as_bytes())
-        })
-        .ok();
+    std::println!(
+        "--- {} ---\n8~20s RMSE roll={:.2}° pitch={:.2}° yaw={:.2}° / max yaw={:.2}° / step RMS yaw={:.3}° / rate拒绝={}",
+        label, rmse[0], rmse[1], rmse[2], err_max[2], step_rms[2], rate_reject
+    );
+    [[rmse[0], rmse[1], rmse[2]], [err_max[0], err_max[1], err_max[2]], [step_rms[0], step_rms[1], step_rms[2]]]
 }
-#[test]
-fn osc_probe_legacy_vs_gate() {
-    // 每次运行清空输出文件（rm 可能被环境拦，用 create+truncate）
-    if let Ok(f) = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open("/tmp/osc_probe_out.txt") {
-        drop(f);
-    }
-    if let Ok(f) = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open("/tmp/osc_probe_diag.txt") {
-        drop(f);
-    }
-    std::println!("倾斜 30°/-10° 静止 + 磁方向干扰 8~14s（模长不变，模长门放行）\n");
 
-    // 1. legacy：全部 gate 关闭 + 旧水平模门限（等价旧实现）
-    let legacy = FilterConfig {
+/// 真实旧实现对照配置：关闭所有新 gate 与一致性判据，恢复 ±0.3 rad/拍
+/// 注入限幅与旧水平模门限。
+fn legacy_config() -> FilterConfig {
+    FilterConfig {
         kind: FilterType::Kalman,
         kf_mag_innov_gate_deg: 0.0,
         kf_acc_innov_gate_deg: 0.0,
         mag_dip_gate_deg: 0.0,
         kf_mag_rate_gate_dps: 0.0,
+        kf_mag_gyro_drift_deg: 0.0,
+        kf_mag_align_drift_deg: 0.0,
+        kf_mag_inject_max_rad: 0.3,
         kf_mag_horiz_min2: 1e-4,
         ..FilterConfig::default()
-    };
-    run("legacy（无 gate，旧实现）", legacy);
+    }
+}
 
-    // 2. 新默认：三个 gate 全开
+#[test]
+fn osc_probe_legacy_vs_gate() {
+    let legacy = legacy_config();
     let gate = FilterConfig {
         kind: FilterType::Kalman,
         ..FilterConfig::default()
     };
-    run("gate（新默认 mag30/acc20/dip20/rate8）", gate);
 
-    // 3. 对照：无干扰（磁一直正常）——gate 不得误拒、姿态稳定
-    std::println!("\n=== 对照：无干扰（磁 0~20s 全程正常）===");
-    run_no_interference("gate 无干扰", gate);
-    run_no_interference("legacy 无干扰", legacy);
+    let l = run("legacy（旧实现）", legacy.clone());
+    let g = run("gate（新默认）", gate.clone());
+
+    // 验收断言 1：新 gate 显著抑制倾斜下磁方向慢拖造成的振荡与拖偏
+    assert!(l[0][2] > 20.0, "legacy 对照应复现大拖偏，实际 yaw RMSE={:.2}°", l[0][2]);
+    assert!(g[0][2] < 1.0, "gate 下干扰段 yaw RMSE 应 <1°，实际 {:.2}°", g[0][2]);
+    assert!(g[1][2] < 1.0, "gate 下干扰段 max|拖偏| 应 <1°，实际 {:.2}°", g[1][2]);
+    assert!(g[2][2] < 0.05, "gate 下 yaw 单拍步长 RMS 应 <0.05°，实际 {:.3}°", g[2][2]);
+    assert!(g[2][0] < 0.05 && g[2][1] < 0.05, "gate 下 roll/pitch 不得振荡");
+
+    // 验收断言 2：无干扰对照（磁 0~20s 全程正常）——gate 不得误拒、姿态稳定
+    let clean_gate = run_no_interference("gate 无干扰", gate);
+    assert_eq!(clean_gate.0, 0, "无干扰时 gate 不得误拒（拒绝 {} 拍）", clean_gate.0);
+    assert!(clean_gate.2 < 0.01, "无干扰时 yaw 波动应 <0.01°，实际 {:.3}°", clean_gate.2);
+    let clean_legacy = run_no_interference("legacy 无干扰", legacy);
+    assert_eq!(clean_legacy.0, 0, "无干扰时 legacy 不得误拒");
 }
 
-fn run_no_interference(label: &str, cfg: FilterConfig) {
+/// 拒绝后恢复路径验收：磁被质量门整段拒绝（零磁场）期间陀螺积分持续，
+/// 恢复瞬间不得把拒绝区间内的机体转动误判为磁慢拖/快拖而永久锁死。
+#[test]
+fn osc_probe_reject_then_recovers_without_lockout() {
+    let dt = 1.0f32 / 400.0;
+    let mut f = Filter::new(FilterConfig {
+        kind: FilterType::Kalman,
+        ..FilterConfig::default()
+    });
+    let q_true = quat_from_rpy_deg(30.0, -10.0, 45.0);
+    let mut s = ImuSample {
+        accel: gravity_body(&q_true),
+        gyro: Vec3::ZERO,
+        mag: mag_body_lsb(&q_true, 0.0),
+        temperature: 25.0,
+        timestamp_us: 0,
+    };
+    f.init_with_accel(&s);
+
+    // 0~2s 正常磁锚定
+    for i in 0..(2.0 / dt) as usize {
+        s.timestamp_us = (i as f32 * dt * 1e6) as u64;
+        f.update(&s, dt);
+    }
+    assert!(f.kf_mag_ref_valid(), "正常磁应完成锚定");
+    let yaw_before = f.attitude().yaw;
+
+    // 2~6s 磁被质量门拒绝（零磁场），同时绕 z 以 20°/s 旋转 80°
+    for i in (2.0 / dt) as usize..(6.0 / dt) as usize {
+        let t = i as f32 * dt;
+        let yaw = 45.0 + 20.0 * (t - 2.0);
+        let q = quat_from_rpy_deg(30.0, -10.0, yaw);
+        s.accel = gravity_body(&q);
+        s.gyro = Vec3::new(0.0, 0.0, 20.0_f32.to_radians());
+        s.mag = Vec3::ZERO;
+        s.timestamp_us = (t * 1e6) as u64;
+        f.update(&s, dt);
+    }
+    let yaw_after_rot = f.attitude().yaw;
+    assert!(
+        wrap_deg(yaw_after_rot - yaw_before).abs() > 60.0,
+        "拒绝期间陀螺应正常积分转动，实际 {:.2}°",
+        wrap_deg(yaw_after_rot - yaw_before)
+    );
+
+    // 6~10s 磁恢复（新朝向的真实磁场），姿态应继续被磁约束、不永久锁死
+    let q_final = quat_from_rpy_deg(30.0, -10.0, 125.0);
+    s.gyro = Vec3::ZERO;
+    s.accel = gravity_body(&q_final);
+    s.mag = mag_body_lsb(&q_final, 0.0);
+    let mut reject_after_recover = 0u32;
+    for i in (6.0 / dt) as usize..(10.0 / dt) as usize {
+        s.timestamp_us = (i as f32 * dt * 1e6) as u64;
+        f.update(&s, dt);
+        if !f.kf_mag_rate_ok() {
+            reject_after_recover += 1;
+        }
+    }
+    assert!(
+        reject_after_recover < 400,
+        "磁恢复后不得被一致性判据永久锁死（拒绝 {} 拍）",
+        reject_after_recover
+    );
+    let yaw_final = f.attitude().yaw;
+    let yaw_at_recover = yaw_after_rot;
+    assert!(
+        wrap_deg(yaw_final - yaw_at_recover).abs() < 10.0,
+        "磁恢复后姿态应保持稳定（漂移 {:.2}°）",
+        wrap_deg(yaw_final - yaw_at_recover)
+    );
+}
+
+fn run_no_interference(label: &str, cfg: FilterConfig) -> (u64, f32, f32) {
     let dt = 1.0f32 / 400.0;
     let n = (20.0 / dt) as usize;
     let mut f = Filter::new(cfg);
@@ -259,23 +316,9 @@ fn run_no_interference(label: &str, cfg: FilterConfig) {
             yaw_max = yaw_max.max(att.yaw);
         }
     }
-    let mut out = std::string::String::new();
-    std::fmt::Write::write_fmt(
-        &mut out,
-        format_args!(
-            "--- {} ---\n8~20s rate 拒绝拍数={} yaw 稳定区间=[{:.3}, {:.3}]（波动 {:.3}°）\n",
-            label, rate_reject, yaw_min, yaw_max, yaw_max - yaw_min
-        ),
-    )
-    .ok();
-    append_out(&out);
-}
-
-fn append_out(out: &str) {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/tmp/osc_probe_out.txt")
-        .and_then(|mut f| std::io::Write::write_all(&mut f, out.as_bytes()))
-        .ok();
+    std::println!(
+        "--- {} --- 8~20s rate 拒绝拍数={} yaw 稳定区间=[{:.3}, {:.3}]（波动 {:.3}°）",
+        label, rate_reject, yaw_min, yaw_max, yaw_max - yaw_min
+    );
+    (rate_reject, yaw_min, yaw_max - yaw_min)
 }
