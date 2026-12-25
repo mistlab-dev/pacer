@@ -7,6 +7,7 @@
 //! SLV1 写 CNTL2 连续测量模式)。
 
 use crate::imu_types::{ImuSample, Vec3};
+use crate::math_util::{fabsf, sqrtf};
 
 /* ================ I2C 抽象 ================
  * 自带最小 trait，避免 embedded-hal 0.2/1.0 版本撕裂:
@@ -135,6 +136,10 @@ pub enum IcmError {
     /// AK09916 磁力计 WIA1 不匹配
     BadMagId(u8),
     NotReady,
+    /// 标定期间机体在动，零偏不可信
+    NotStill,
+    /// 加速度标定要求水平静置；当前姿态不能当成水平零点
+    NotLevel,
 }
 
 impl core::fmt::Display for IcmError {
@@ -144,6 +149,8 @@ impl core::fmt::Display for IcmError {
             IcmError::BadId(id) => write!(f, "WHO_AM_I=0x{:02x}, expected 0x{:02x}", id, ICM20948_ID),
             IcmError::BadMagId(id) => write!(f, "MAG ID=0x{:02x}, expected WIA1=0x{:02x}/WIA2=0x{:02x}", id, AK09916_ID, AK09916_ID2),
             IcmError::NotReady => write!(f, "not ready"),
+            IcmError::NotStill => write!(f, "not still"),
+            IcmError::NotLevel => write!(f, "not level"),
         }
     }
 }
@@ -160,6 +167,92 @@ pub trait DelayUs {
 /// 以后若板卡上 ICM-20948 的安装方向与手册默认不同，只改本常量
 /// （允许换轴和改符号），不在滤波层另做旋转。
 pub const MAG_AXIS_MAP: [(usize, f32); 3] = [(0, 1.0), (1, -1.0), (2, -1.0)];
+
+/// 标准重力。加速度水平标定把静止时的 Z 轴目标定在 +1g。
+const CALIB_G: f32 = 9.80665;
+/// 静止判定：标定窗口内陀螺任一轴峰峰值上限（dps）
+const CALIB_GYRO_SPAN_DPS: f32 = 8.0;
+/// 静止判定：陀螺任一轴均值绝对值上限（dps）。常值转动峰峰值接近 0，
+/// 单靠跨度分不出“静止”和“匀速旋转”。
+const CALIB_GYRO_MEAN_MAX_DPS: f32 = 8.0;
+/// 静止判定：加速度任一轴峰峰值上限（m/s²）
+const CALIB_ACCEL_SPAN: f32 = 1.5;
+/// 水平判定：|a| 相对 1g 的允许范围
+const CALIB_ACCEL_NORM_MIN: f32 = 0.80 * CALIB_G;
+const CALIB_ACCEL_NORM_MAX: f32 = 1.20 * CALIB_G;
+/// 水平判定：倾角上限 8°，即水平分量占比 sin(8°)
+const CALIB_LEVEL_SIN_MAX: f32 = 0.1392;
+
+/// 标定采样累计：均值 + 各轴峰峰值，用来判断静止。
+struct CalibAccum {
+    sum: Vec3,
+    min: Vec3,
+    max: Vec3,
+    started: bool,
+}
+
+impl CalibAccum {
+    fn new() -> Self {
+        Self {
+            sum: Vec3::ZERO,
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+            started: false,
+        }
+    }
+
+    fn push(&mut self, v: Vec3) {
+        self.sum.x += v.x;
+        self.sum.y += v.y;
+        self.sum.z += v.z;
+        if !self.started {
+            self.min = v;
+            self.max = v;
+            self.started = true;
+            return;
+        }
+        if v.x < self.min.x {
+            self.min.x = v.x;
+        }
+        if v.y < self.min.y {
+            self.min.y = v.y;
+        }
+        if v.z < self.min.z {
+            self.min.z = v.z;
+        }
+        if v.x > self.max.x {
+            self.max.x = v.x;
+        }
+        if v.y > self.max.y {
+            self.max.y = v.y;
+        }
+        if v.z > self.max.z {
+            self.max.z = v.z;
+        }
+    }
+
+    fn mean(&self, samples: i32) -> Vec3 {
+        let n = samples as f32;
+        Vec3::new(self.sum.x / n, self.sum.y / n, self.sum.z / n)
+    }
+
+    fn still(&self, span_max: f32) -> bool {
+        self.started
+            && (self.max.x - self.min.x) <= span_max
+            && (self.max.y - self.min.y) <= span_max
+            && (self.max.z - self.min.z) <= span_max
+    }
+}
+
+/// 原始加速度是否接近“水平静置、Z 轴朝上 +1g”。
+fn accel_pose_is_level(raw: Vec3) -> bool {
+    let norm = sqrtf(raw.x * raw.x + raw.y * raw.y + raw.z * raw.z);
+    if norm < CALIB_ACCEL_NORM_MIN || norm > CALIB_ACCEL_NORM_MAX || raw.z <= 0.0 {
+        return false;
+    }
+    let horiz = sqrtf(raw.x * raw.x + raw.y * raw.y);
+    (horiz / norm) <= CALIB_LEVEL_SIN_MAX
+}
 
 /// 按下标取 Vec3 分量
 fn axis_of(v: Vec3, i: usize) -> f32 {
@@ -536,7 +629,8 @@ where
         Ok(())
     }
 
-    /// 对应 C `icm_calibrate` — 陀螺零偏 (保持静止)
+    /// 陀螺零偏：任意姿态均可，但必须静止。
+    /// 累计的是扣偏前的原始角速度；重复标定不会把已保存零偏再叠一次。
     pub fn calibrate_gyro(
         &mut self,
         samples: i32,
@@ -545,20 +639,42 @@ where
         if !self.ready {
             return Err(IcmError::NotReady);
         }
-        let mut sum = Vec3::ZERO;
+        if samples <= 0 {
+            return Err(IcmError::NotStill);
+        }
+        let mut gyro = CalibAccum::new();
+        let mut accel = CalibAccum::new();
         let mut sample = ImuSample::default();
         for _ in 0..samples {
             self.read(&mut sample)?;
-            sum.x += sample.gyro.x;
-            sum.y += sample.gyro.y;
-            sum.z += sample.gyro.z;
+            gyro.push(Vec3::new(
+                sample.gyro.x + self.gyro_bias.x,
+                sample.gyro.y + self.gyro_bias.y,
+                sample.gyro.z + self.gyro_bias.z,
+            ));
+            accel.push(Vec3::new(
+                sample.accel.x + self.accel_bias.x,
+                sample.accel.y + self.accel_bias.y,
+                sample.accel.z + self.accel_bias.z,
+            ));
             delay.delay_us(5000);
         }
-        self.gyro_bias = Vec3::new(sum.x / samples as f32, sum.y / samples as f32, sum.z / samples as f32);
+        if !gyro.still(CALIB_GYRO_SPAN_DPS) || !accel.still(CALIB_ACCEL_SPAN) {
+            return Err(IcmError::NotStill);
+        }
+        let mean = gyro.mean(samples);
+        if fabsf(mean.x) > CALIB_GYRO_MEAN_MAX_DPS
+            || fabsf(mean.y) > CALIB_GYRO_MEAN_MAX_DPS
+            || fabsf(mean.z) > CALIB_GYRO_MEAN_MAX_DPS
+        {
+            return Err(IcmError::NotStill);
+        }
+        self.gyro_bias = mean;
         Ok(())
     }
 
-    /// 对应 C `icm_calibrate_accel` — 加速度零偏 (水平静置, 理想 Z=+1g)
+    /// 加速度零偏：必须静止且水平（Z≈+1g，X/Y≈0）。
+    /// 单姿态无法区分“零偏”和“倾斜”，斜躺时拒绝写入，避免把重力分量存成 bias。
     pub fn calibrate_accel(
         &mut self,
         samples: i32,
@@ -567,20 +683,35 @@ where
         if !self.ready {
             return Err(IcmError::NotReady);
         }
-        let mut sum = Vec3::ZERO;
+        if samples <= 0 {
+            return Err(IcmError::NotStill);
+        }
+        let mut gyro = CalibAccum::new();
+        let mut accel = CalibAccum::new();
         let mut sample = ImuSample::default();
         for _ in 0..samples {
             self.read(&mut sample)?;
-            /* 先还原当前零偏，再累计原始值 */
-            sum.x += sample.accel.x + self.accel_bias.x;
-            sum.y += sample.accel.y + self.accel_bias.y;
-            sum.z += sample.accel.z + self.accel_bias.z;
+            gyro.push(Vec3::new(
+                sample.gyro.x + self.gyro_bias.x,
+                sample.gyro.y + self.gyro_bias.y,
+                sample.gyro.z + self.gyro_bias.z,
+            ));
+            accel.push(Vec3::new(
+                sample.accel.x + self.accel_bias.x,
+                sample.accel.y + self.accel_bias.y,
+                sample.accel.z + self.accel_bias.z,
+            ));
             delay.delay_us(5000);
         }
-        let n = samples as f32;
-        let raw_mean = Vec3::new(sum.x / n, sum.y / n, sum.z / n);
+        if !gyro.still(CALIB_GYRO_SPAN_DPS) || !accel.still(CALIB_ACCEL_SPAN) {
+            return Err(IcmError::NotStill);
+        }
+        let raw_mean = accel.mean(samples);
+        if !accel_pose_is_level(raw_mean) {
+            return Err(IcmError::NotLevel);
+        }
         /* 理想: 水平静止 Z=+1g (9.80665 m/s²) */
-        self.accel_bias = Vec3::new(raw_mean.x, raw_mean.y, raw_mean.z - 9.80665);
+        self.accel_bias = Vec3::new(raw_mean.x, raw_mean.y, raw_mean.z - CALIB_G);
         Ok(())
     }
 
@@ -1083,11 +1214,11 @@ mod tests {
         let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
 
-        // 恒定 gyro x = 1638 (offset 6,7) → 49.99 dps
-        inject_data(&icm.i2c, 6, 0x06, 0x66);
+        // 恒定 gyro x = 66 (offset 6,7) → 2.014 dps，落在静止零偏合理范围内
+        inject_data(&icm.i2c, 6, 0x00, 0x42);
 
         icm.calibrate_gyro(10, &mut NoDelay).unwrap();
-        assert!((icm.gyro_bias().x - 49.9878).abs() < 0.01);
+        assert!((icm.gyro_bias().x - 2.014).abs() < 0.02);
 
         // 之后的 read 应减去 bias
         let mut s = ImuSample::default();
@@ -1101,18 +1232,50 @@ mod tests {
         let mut icm = Icm20948::new(mock);
         icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
 
-        // 水平静置: ax=ay=0, az = 16384 → 16384*(8*9.80665/32768) = 39.227 m/s² (4g)
-        inject_data(&icm.i2c, 4, 0x40, 0x00);
+        // 水平静置: ax=ay=0, az=4096 LSB。±8g 下 4096 LSB = 1g = 9.80665 m/s²
+        inject_data(&icm.i2c, 4, 0x10, 0x00);
 
         icm.calibrate_accel(10, &mut NoDelay).unwrap();
-        // bias.z = 4.903 - 9.80665 = -4.903
-        // bias.z = 39.227 - 9.80665 = 29.42
-        assert!((icm.accel_bias().z - 29.4199).abs() < 0.01);
+        assert!(icm.accel_bias().z.abs() < 0.02, "bias.z={}", icm.accel_bias().z);
 
         // 之后的 read: z ≈ 9.80665 (校准后归一化到 1g)
         let mut s = ImuSample::default();
         icm.read(&mut s).unwrap();
         assert!((s.accel.z - 9.80665).abs() < 1e-2, "az={}", s.accel.z);
+    }
+
+    #[test]
+    fn accel_calibration_rejects_tilt_and_keeps_old_bias() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        icm.set_accel_bias(&Vec3::new(0.1, -0.2, 0.3));
+
+        // 约 30° 倾斜：ax=0.5g=2048 LSB，az≈0.866g≈3547 LSB
+        inject_data(&icm.i2c, 0, 0x08, 0x00);
+        inject_data(&icm.i2c, 4, 0x0D, 0xDB);
+
+        assert_eq!(
+            icm.calibrate_accel(10, &mut NoDelay),
+            Err(IcmError::NotLevel)
+        );
+        let bias = icm.accel_bias();
+        assert!((bias.x - 0.1).abs() < 1e-6);
+        assert!((bias.y + 0.2).abs() < 1e-6);
+        assert!((bias.z - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gyro_calibration_uses_raw_when_bias_already_set() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        icm.set_gyro_bias(&Vec3::new(1.5, 0.0, 0.0));
+
+        // 原始 gyro x ≈ 2.014 dps；若错误地累计扣偏后读数，零偏会被改写
+        inject_data(&icm.i2c, 6, 0x00, 0x42);
+        icm.calibrate_gyro(10, &mut NoDelay).unwrap();
+        assert!((icm.gyro_bias().x - 2.014).abs() < 0.02, "gx={}", icm.gyro_bias().x);
     }
 
     #[test]
