@@ -170,6 +170,10 @@ pub struct Filter {
     kf_bias_dps: Vec3,
     /// Kalman：本拍观测更新后的姿态误差注入标志（诊断用）
     kf_last_innov_rms: f32,
+    /// Kalman：重力 innovation gate 连续拒绝计数（拍）。超时强制放行
+    /// 一次（PX4 innovation fault timeout 同思想）——拒绝段 est 与 â
+    /// 分歧只增不减时 scale 放大不足以解锁，必须强制融合打破死锁。
+    kf_acc_reject_ticks: u32,
     /// 诊断：最近一拍重力更新内部新息向量、â、ĝ_b（测试核对用）
     /// Kalman：世界系磁参考向量（单位化，首拍锚定后完全冻结）。
     /// 3 维磁向量观测的"内部罗盘"：观测 y = m̂_meas − R(q)ᵀ·m̂_ref_w。
@@ -431,6 +435,7 @@ impl Filter {
             kf_p: [0.0; 36],
             kf_bias_dps: Vec3::ZERO,
             kf_last_innov_rms: 0.0,
+            kf_acc_reject_ticks: 0,
             kf_mag_ref_w: Vec3::ZERO,
             kf_mag_ref_valid: false,
             kf_mag_aligning: false,
@@ -468,6 +473,7 @@ impl Filter {
         self.kf_p = [0.0; 36];
         self.kf_bias_dps = Vec3::ZERO;
         self.kf_last_innov_rms = 0.0;
+        self.kf_acc_reject_ticks = 0;
         self.kf_mag_ref_w = Vec3::ZERO;
         self.kf_mag_ref_valid = false;
         self.kf_mag_aligning = false;
@@ -1115,6 +1121,14 @@ impl Filter {
              * 问题运动段的根因之一）。门限按 P 放大（协方差大时放宽，
              * ArduPilot test-ratio 同思想）：scale = sqrt((P_trace/3+R)/R)，
              * 上限 ×3 防长时间无有效观测后 gate 永久锁死。 */
+            /* 连续拒绝超时强制放行（PX4 innovation fault timeout 同思想）：
+             * est 与 â 真实分歧超 gate×scale 后 est 不再吸收重力观测，
+             * 拒绝段分歧只增不减（scale 放大追不上），姿态环按错误估计
+             * 出力会把真机身推得更远——纯拒绝死锁（mixer_desat 实测：
+             * est 卡在假平衡 0.47°、真机身匀速漂到 −19.7°）。连续拒绝
+             * 1s（400 拍）后强制完整融合一拍：est 被 KF 增益限速地拉向
+             * â，夹角回落进 gate 恢复正常拒绝语义。 */
+            const ACC_GATE_FORCE_TICKS: u32 = 400;
             let acc_gate_ok = if self.cfg.kf_acc_innov_gate_deg > 0.0 {
                 let inno_norm = sqrtf(
                     inno[0] * inno[0] + inno[1] * inno[1] + inno[2] * inno[2],
@@ -1122,11 +1136,18 @@ impl Filter {
                 let s_trace3 = (p[p_idx(0, 0)] + p[p_idx(1, 1)] + p[p_idx(2, 2)]) / 3.0
                     + r_acc;
                 let scale = sqrtf(s_trace3 / r_acc).min(3.0);
-                inno_norm <= deg2rad(self.cfg.kf_acc_innov_gate_deg) * scale
+                let ok = inno_norm <= deg2rad(self.cfg.kf_acc_innov_gate_deg) * scale;
+                if ok {
+                    self.kf_acc_reject_ticks = 0;
+                } else {
+                    self.kf_acc_reject_ticks += 1;
+                }
+                ok || self.kf_acc_reject_ticks > ACC_GATE_FORCE_TICKS
             } else {
                 true
             };
             if acc_gate_ok {
+                self.kf_acc_reject_ticks = 0;
 
             // H = [ĝ_b]×（3x6，姿态块）
             let h_rows = [
