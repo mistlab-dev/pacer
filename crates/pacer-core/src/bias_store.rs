@@ -135,7 +135,7 @@ impl BiasRecord {
             return None;
         }
         let vals = Self::read_f32x6(&buf[8..32])?;
-        let mag = Self::read_f32x6(&buf[32..44])?;
+        let mag = Self::read_f32x3(&buf[32..44])?;
         let mag_valid = buf[5] & BIAS_FLAG_MAG_VALID != 0;
         Some(Self {
             gyro: Vec3::new(vals[0], vals[1], vals[2]),
@@ -148,6 +148,24 @@ impl BiasRecord {
             },
             mag_valid,
         })
+    }
+
+    /// 读 3 个 f32（小端），任一非有限返回 None
+    fn read_f32x3(bytes: &[u8]) -> Option<Vec3> {
+        let mut v = [0f32; 3];
+        for (i, x) in v.iter_mut().enumerate() {
+            let raw = f32::from_le_bytes([
+                bytes[i * 4],
+                bytes[i * 4 + 1],
+                bytes[i * 4 + 2],
+                bytes[i * 4 + 3],
+            ]);
+            if !raw.is_finite() {
+                return None;
+            }
+            *x = raw;
+        }
+        Some(Vec3::new(v[0], v[1], v[2]))
     }
 
     /// 读 6 个 f32（小端），任一非有限返回 None

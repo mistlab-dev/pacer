@@ -1384,8 +1384,8 @@ mod tests {
             regs.insert((0, R3_EXT_SENS_DATA), 0x01); // ST1: DRDY
             regs.insert((0, R3_EXT_SENS_DATA + 1), 0xFF); // HXL
             regs.insert((0, R3_EXT_SENS_DATA + 2), 0x01); // HXH → raw x=511
-            regs.insert((0, R3_EXT_SENS_DATA + 3), 0x00); // HYL
-            regs.insert((0, R3_EXT_SENS_DATA + 4), 0x14); // HYH → raw y=20
+            regs.insert((0, R3_EXT_SENS_DATA + 3), 0x14); // HYL
+            regs.insert((0, R3_EXT_SENS_DATA + 4), 0x00); // HYH → raw y=20
             regs.insert((0, R3_EXT_SENS_DATA + 5), 0x1E); // HZL
             regs.insert((0, R3_EXT_SENS_DATA + 6), 0x00); // HZH → raw z=30
         }

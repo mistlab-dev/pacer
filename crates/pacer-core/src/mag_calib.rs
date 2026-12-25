@@ -31,14 +31,17 @@ pub enum MagCalibFail {
 /// 磁硬铁校准采集状态机（纯逻辑，无 I/O）
 ///
 /// 喂入的是**映射后、未减偏置**的机体坐标磁三轴（LSB）与该拍是否
-/// 有效（ST1 DRDY=1 且 ST2 HOFL=0）。duration_s 由调用方按拍累加
-/// （400 Hz → 每拍 +1/400）。
+/// 有效（ST1 DRDY=1 且 ST2 HOFL=0）。dt_s 为恒定节拍时长（400 Hz →
+/// 0.0025），时长按拍数 × dt 计算，无逐拍 f32 累加误差。
 #[derive(Debug, Clone)]
 pub struct MagHardIronCalib {
     min: Vec3,
     max: Vec3,
     samples: u32,
-    duration_s: f32,
+    /// 累计拍数 + 最近一拍时长（恒定节拍下 duration = ticks*dt 无
+    /// 逐拍累加误差，10 s 边界判定确定性强）
+    ticks: u32,
+    dt_s: f32,
 }
 
 impl MagHardIronCalib {
@@ -48,15 +51,17 @@ impl MagHardIronCalib {
             min: Vec3::new(f32::MAX, f32::MAX, f32::MAX),
             max: Vec3::new(f32::MIN, f32::MIN, f32::MIN),
             samples: 0,
-            duration_s: 0.0,
+            ticks: 0,
+            dt_s: 0.0,
         }
     }
 
     /// 累加一拍。`valid` = ST1 DRDY=1 且 ST2 HOFL=0；
     /// `dt_s` 为该拍时长（400 Hz → 0.0025）。
-    /// 时长按所有拍累加（不要求有效），样本只计有效拍。
+    /// 时长按拍数累计（不要求有效），样本只计有效拍。
     pub fn push(&mut self, mag: Vec3, valid: bool, dt_s: f32) {
-        self.duration_s += dt_s;
+        self.ticks += 1;
+        self.dt_s = dt_s;
         if valid {
             self.min.x = self.min.x.min(mag.x);
             self.min.y = self.min.y.min(mag.y);
@@ -75,13 +80,13 @@ impl MagHardIronCalib {
 
     /// 已累计时长（秒）
     pub fn duration_s(&self) -> f32 {
-        self.duration_s
+        self.ticks as f32 * self.dt_s
     }
 
     /// 判定并计算硬铁偏置。全部满足 → Ok((max+min)/2)；否则按
     /// 时长 → 样本 → 跨度的顺序返回第一个失败原因。
     pub fn finish(&self) -> Result<Vec3, MagCalibFail> {
-        if self.duration_s < MAG_CALIB_MIN_SECONDS {
+        if self.duration_s() < MAG_CALIB_MIN_SECONDS {
             return Err(MagCalibFail::TooShort);
         }
         if self.samples < MAG_CALIB_MIN_SAMPLES {
