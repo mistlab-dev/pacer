@@ -170,10 +170,6 @@ pub struct Filter {
     kf_bias_dps: Vec3,
     /// Kalman：本拍观测更新后的姿态误差注入标志（诊断用）
     kf_last_innov_rms: f32,
-    /// Kalman：重力 innovation gate 连续拒绝计数（拍）。超时强制放行
-    /// 一次（PX4 innovation fault timeout 同思想），强制拍跳过 bias
-    /// 更新防 bias 再吸收慢转。
-    kf_acc_reject_ticks: u32,
     /// 诊断：最近一拍重力更新内部新息向量、â、ĝ_b（测试核对用）
     /// Kalman：世界系磁参考向量（单位化，首拍锚定后完全冻结）。
     /// 3 维磁向量观测的"内部罗盘"：观测 y = m̂_meas − R(q)ᵀ·m̂_ref_w。
@@ -435,7 +431,6 @@ impl Filter {
             kf_p: [0.0; 36],
             kf_bias_dps: Vec3::ZERO,
             kf_last_innov_rms: 0.0,
-            kf_acc_reject_ticks: 0,
             kf_mag_ref_w: Vec3::ZERO,
             kf_mag_ref_valid: false,
             kf_mag_aligning: false,
@@ -473,7 +468,6 @@ impl Filter {
         self.kf_p = [0.0; 36];
         self.kf_bias_dps = Vec3::ZERO;
         self.kf_last_innov_rms = 0.0;
-        self.kf_acc_reject_ticks = 0;
         self.kf_mag_ref_w = Vec3::ZERO;
         self.kf_mag_ref_valid = false;
         self.kf_mag_aligning = false;
@@ -1121,36 +1115,16 @@ impl Filter {
              * 问题运动段的根因之一）。门限按 P 放大（协方差大时放宽，
              * ArduPilot test-ratio 同思想）：scale = sqrt((P_trace/3+R)/R)，
              * 上限 ×3 防长时间无有效观测后 gate 永久锁死。 */
-            /* 连续拒绝超时强制放行（PX4 innovation fault timeout 同思想）：
-             * est 与 â 真实分歧超 gate×scale 后 est 不再吸收重力观测，
-             * 拒绝段分歧只增不减，纯拒绝死锁（mixer_desat 实测：est 卡
-             * 假平衡 0.47°、真机身匀速漂到 −19.7°）。强制拍**跳过 bias
-             * 更新**（db 置零）：否则 K 的 bias 交叉项在拉姿态的同时把
-             * bias 拉向陀螺读数，下一拍 gyro−bias≈0 名义传播又冻结，
-             * est 净变化 ≈0（19.94→19.76° 几乎无效的根因）。bias 不动的
-             * 强制融合让 gyro−bias 恢复非零、est 持续被拉向 â，死锁真正
-             * 打破；夹角回落进 gate 后恢复正常拒绝语义。 */
-            const ACC_GATE_FORCE_TICKS: u32 = 400;
-            let (acc_gate_ok, acc_force_fuse) = if self.cfg.kf_acc_innov_gate_deg > 0.0 {
+            let acc_gate_ok = if self.cfg.kf_acc_innov_gate_deg > 0.0 {
                 let inno_norm = sqrtf(
                     inno[0] * inno[0] + inno[1] * inno[1] + inno[2] * inno[2],
                 );
                 let s_trace3 = (p[p_idx(0, 0)] + p[p_idx(1, 1)] + p[p_idx(2, 2)]) / 3.0
                     + r_acc;
                 let scale = sqrtf(s_trace3 / r_acc).min(3.0);
-                if inno_norm <= deg2rad(self.cfg.kf_acc_innov_gate_deg) * scale {
-                    self.kf_acc_reject_ticks = 0;
-                    (true, false)
-                } else {
-                    self.kf_acc_reject_ticks += 1;
-                    let force = self.kf_acc_reject_ticks > ACC_GATE_FORCE_TICKS;
-                    if force {
-                        self.kf_acc_reject_ticks = 0;
-                    }
-                    (force, force)
-                }
+                inno_norm <= deg2rad(self.cfg.kf_acc_innov_gate_deg) * scale
             } else {
-                (true, false)
+                true
             };
             if acc_gate_ok {
 
@@ -1205,10 +1179,6 @@ impl Filter {
                 k_mat[4][0] * inno[0] + k_mat[4][1] * inno[1] + k_mat[4][2] * inno[2],
                 k_mat[5][0] * inno[0] + k_mat[5][1] * inno[1] + k_mat[5][2] * inno[2],
             ];
-            /* 超时强制放行拍跳过 bias 更新（db 置零）：bias 若被交叉项
-             * 拉向陀螺读数，下一拍 gyro−bias≈0 名义传播重新冻结，
-             * est 净变化 ≈0，死锁打不开（CI 实测教训）。 */
-            let db = if acc_force_fuse { [0.0f32; 3] } else { db };
 
             // Joseph 形式：P' = (I−KH)P(I−KH)ᵀ + K R Kᵀ
             let mut a_mat = [[0.0f32; 6]; 6];
