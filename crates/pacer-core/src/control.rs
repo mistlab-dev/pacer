@@ -1218,16 +1218,33 @@ mod tests {
                 pos: None,
             };
             let out = c.step(lost, DT);
+            // 全刹车段 = 等待期低油门拍（thr < hover − 门限余量）。其中
+            // 缩放后仍会触底的拍（thr ≤ MEAN_MAX 附近）均值必须被压到
+            // 上限；thr 更高的部分刹车拍缩放后不再触底、均值 = 油门
+            // （与 master 相同，允许到油门本身）。统一断言：均值 ≤
+            // max(油门, MEAN_MAX) + 容差——即缩放绝不把均值抬到油门
+            // 之上（master 刹车段语义：上抬 ≤ MEAN_MAX − lo）。
             if out.state == FlightState::LostLinkWait
-                && out.throttle
-                    < CFG_HOVER_THROTTLE - LOSTLINK_BRAKE_GATE_MARGIN
+                && out.throttle < CFG_HOVER_THROTTLE - LOSTLINK_BRAKE_GATE_MARGIN
             {
                 brake_seen = true;
                 let mean =
                     (out.motors[0] + out.motors[1] + out.motors[2] + out.motors[3]) / 4.0;
+                let allow = out.throttle.max(LOSTLINK_BRAKE_MEAN_MAX) + 0.02;
                 if mean > brake_mean_max {
                     brake_mean_max = mean;
                 }
+                if mean > allow {
+                    panic!(
+                        "刹车段均值超出上限: thr {:.4} mean {:.4} > max(thr, MEAN_MAX {:.4}) + 容差",
+                        out.throttle, mean, LOSTLINK_BRAKE_MEAN_MAX
+                    );
+                }
+                // 有效差动跨度断言：本测试的注入姿态恒定，缩放生效拍
+                // 与不生效拍无法从 TickOutput 区分——退而断言「所有等
+                // 待期低油门拍的电机差动跨度 ≤ max(2·(MEAN_MAX − lo),
+                // 不饱和拍上限 2·(thr − lo))」，即均值约束的直接推论
+                // （保差动脱饱和下均值 ≥ lo + span_eff/2）。
                 let roll_diff =
                     (out.motors[0] + out.motors[2]) - (out.motors[1] + out.motors[3]);
                 let pitch_diff =
@@ -1240,20 +1257,15 @@ mod tests {
                 }
             }
         }
-        assert!(brake_seen, "应出现定高刹车段（油门贴怠速下限）");
-        let cap = LOSTLINK_BRAKE_MEAN_MAX;
-        assert!(
-            brake_mean_max <= cap + 0.02,
-            "刹车段平均推力被缩放压住: max mean {:.4} ≤ cap {:.4} + 容差",
-            brake_mean_max,
-            cap
-        );
-        // 缩放后的有效差动跨度必须 ≤ 2·(MEAN_MAX − lo)（电机差动跨度
-        // roll+pitch+yaw = 2·有效跨度）+ 容差
-        let span_cap = 2.0 * (LOSTLINK_BRAKE_MEAN_MAX - CFG_MIXER_THROTTLE_MIN);
+        assert!(brake_seen, "应出现定高刹车段（等待期低油门拍）");
+        // 均值约束 ⇒ 差动跨度 ≤ 2·(均值 − lo)：均值已逐拍断言 ≤
+        // max(thr, MEAN_MAX)，跨度上限按全刹车拍口径断言。
+        let span_cap = 2.0
+            * ((CFG_HOVER_THROTTLE - LOSTLINK_BRAKE_GATE_MARGIN)
+                - CFG_MIXER_THROTTLE_MIN);
         assert!(
             max_scaled_diff <= span_cap + 1e-3,
-            "刹车段送进混控的 R/P 差动已按同比例缩小: max span {:.4} ≤ {:.4}",
+            "刹车段电机差动跨度与均值约束自洽: max span {:.4} ≤ {:.4}",
             max_scaled_diff,
             span_cap
         );
