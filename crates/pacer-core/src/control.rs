@@ -167,15 +167,17 @@ pub struct ControlLoop<M: Mixer = QuadMixer> {
     /// 0.50 在巡航油门 0.6 起失联的场景里切入即凭空降 0.1 注入
     /// 下坠扰动，而直接恒定 0.6 又会持续爬升（仿真实测 3.9m→26m）。
     rth_hover_thr: f32,
-    /// #65 四轮整改：混控等效推力均值相对油门指令的偏移（EMA）。
-    /// 低端脱饱和时 QuadMixer 三步策略把四路整体上抬到入界，等效均值
-    /// > 油门指令——若定高环不知道这个抬升，其油门下调会被抬升逐拍
-    /// 抵消（增益恰为 −1 的正反馈），有读数定高工况刹车段锁不住 vz，
-    /// 顶出量程后无阻尼匀速漂移（复验 8065101346 复测：完整三步 +
-    /// lostlink 场景 0/8 峰 502.90m/36.31m）。此处按拍实测
-    /// mean(motor) − thr_cmd 并 EMA 平滑，下一拍混控油门扣回——差动
-    /// 不动（复验三条约束全满足），控制环被控对象恢复为真实平均推力。
-    /// 无饱和时 mean=thr_cmd，偏移≈0，行为与逐路 clamp 一致。
+    /// #65 四轮整改：混控等效推力均值相对油门指令的偏移（EMA，只含
+    /// 低端上抬 ≥0）。低端脱饱和时 QuadMixer 三步策略把四路整体上抬
+    /// 到入界，等效均值 > 油门指令——若定高环不知道这个抬升，其油门
+    /// 下调会被抬升逐拍抵消（增益恰为 −1 的正反馈），有读数定高工况
+    /// 刹车段锁不住 vz，顶出量程后无阻尼匀速漂移（复验 8065101346
+    /// 复测：完整三步 + lostlink 场景 0/8 峰 502.90m/36.31m）。此处
+    /// 按拍实测 mean(motor) − thr_cmd 并 EMA 平滑，下一拍混控油门扣
+    /// 回——差动不动（复验三条约束全满足），控制环被控对象恢复为
+    /// 真实平均推力。高端下移不反馈（无爬升风险，反馈会构成高端
+    /// 正反馈发散）；无饱和时 mean=thr_cmd，偏移≈0，行为与逐路
+    /// clamp 一致。
     mix_lift_ema: f32,
 }
 
@@ -783,13 +785,18 @@ impl<M: Mixer> ControlLoop<M> {
         dt: f32,
     ) -> [f32; crate::mixer::MOTOR_CH_MAX] {
         /* 上一拍实测偏移补偿到本拍油门（400Hz 下滞后一拍 ≈2.5ms，
-         * 远小于定高速度环时间尺度）。EMA τ=0.04s（16 拍）。 */
+         * 远小于定高速度环时间尺度）。EMA τ=0.04s（16 拍）。
+         * 补偿量只取低端上抬（≥0）：高端下移只会压低推力、无爬升
+         * 风险，若也反馈会构成高端正反馈（thr_eff = thr − lift，
+         * lift<0 → 加油门 → 饱和更深 → lift 更负，CI 实测发散
+         * mixer_desat 114°/量程沿组 c<0 锁油门爬 20m）；低端方向
+         * thr_eff 被 mixer 油门钳位 [0,1] 兜底，有界收敛。 */
         let thr_eff = thr - self.mix_lift_ema;
         let m = self.mixer.mix(thr_eff, roll, pitch, yaw);
         let mmean = (m.motor[0] + m.motor[1] + m.motor[2] + m.motor[3]) * 0.25;
-        let lift = mmean - thr_eff;
+        let lift_t = (mmean - thr_eff).max(0.0);
         let k = if dt > 0.0 { (dt / 0.04).min(1.0) } else { 1.0 };
-        self.mix_lift_ema += (lift - self.mix_lift_ema) * k;
+        self.mix_lift_ema += (lift_t - self.mix_lift_ema) * k;
         m.motor
     }
 
