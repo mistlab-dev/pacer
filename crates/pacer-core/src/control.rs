@@ -512,7 +512,51 @@ impl<M: Mixer> ControlLoop<M> {
                     self.att_ctrl.set_mode(crate::attitude::AttMode::Angle);
                 }
                 self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
-                let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                let mut out = self.att_ctrl.update(&att, &self.last_sample, dt).clone();
+                /* #65 四轮整改（复验 8066354573）：等待期定高刹车段的
+                 * 姿态修正缩放。机理：等待期唯一把油门压进低端饱和区间
+                 * 的是定高刹车（大下降速度时 PI 贴怠速下限），此时机身
+                 * 接近水平（逐拍核对 |roll|、|pitch| ≈ 0.02°），姿态环
+                 * 输出的大幅 Roll/Pitch 差动不是在纠正真实倾斜——是
+                 * P+D 噪声尾部。分配层三步脱饱和（#65）保差动时低端
+                 * 上抬把四路均值抬到 lo + span_rp/2，抵消刹车油门：CI
+                 * 实测刹车段均值 0.10–0.26（master 逐路 clamp 0.06–
+                 * 0.08），刹车段结束时剩余爬升速度 0.62/1.3 m/s 消不掉
+                 * （阻尼关），顶出 ToF 量程后持续爬升 36–502m。控制层
+                 * 按复验指定方式处理：刹车段（thr ≤ LOSTLINK_BRAKE_THR）
+                 * 把送进混控的 Roll/Pitch/Yaw 修正按同一比例缩小（方向
+                 * 不变），使 span ≤ R·SCALE、脱饱和上抬后均值
+                 * ≤ lo + R·SCALE/2 ≈ 0.08 = master 刹车段水平。缩放只在
+                 * 本分支的局部 `out` 上，不影响 att_ctrl 内部状态（积分/P
+                 * 记忆完整，刹车段结束的下一拍全量差动即可用）。判断
+                 * 只看「是否处于等待期定高刹车段」，与修正量大小无关；
+                 * 混控层保持完整三步脱饱和（任何削差动的限幅都已在
+                 * 三轮整改中删除并按复验要求不得加回）。正常飞行、降
+                 * 落、返航及等待期放平（机身明显倾斜、定高油门不在
+                 * 怠速区）不在此列，差动完整保留——lostlink_level、
+                 * mixer_desat 等场景行为不变。 */
+                if self.alt_est.valid
+                    && out.throttle <= crate::config::LOSTLINK_BRAKE_THR
+                {
+                    let r0 = clampf(out.roll, -1.0, 1.0);
+                    let p0 = clampf(out.pitch, -1.0, 1.0);
+                    let y0 = clampf(out.yaw, -1.0, 1.0);
+                    /* span（三轴修正全部计入，与混控第 0/1 步口径一致）：
+                     * X 型四路去平移后的跨度 = 2·(|r|+|p|) + 2·|y| ≤ R */
+                    let span = 2.0 * (r0.abs() + p0.abs() + y0.abs());
+                    let s = if span > 0.0 {
+                        ((crate::config::CFG_MIXER_THROTTLE_MAX
+                            - crate::config::CFG_MIXER_THROTTLE_MIN)
+                            * crate::config::LOSTLINK_BRAKE_ATT_SCALE
+                            / span)
+                            .min(1.0)
+                    } else {
+                        1.0
+                    };
+                    out.roll = r0 * s;
+                    out.pitch = p0 * s;
+                    out.yaw = y0 * s;
+                }
                 let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
                 motors = m.motor;
                 /* 返航不可行（无定位）时不发明新动作，继续等待。 */
@@ -1119,6 +1163,92 @@ mod tests {
         let out = c.step(back, DT);
         assert_eq!(out.state, FlightState::Flying);
         assert_eq!(c.att_ctrl.mode(), crate::attitude::AttMode::Rate);
+    }
+
+    /// #65 四轮整改（复验 8066354573 第 5 条）：等待期定高刹车段的
+    /// 姿态修正缩放单测。构造：进入等待时带大上升速度（持续注入
+    /// a_vert 偏置使定高锁高后 PI 把油门压贴怠速下限 = 刹车段），并
+    /// 用加速度计 pitch 分量让姿态环输出大幅 Roll/Pitch 修正（机身
+    /// 被注入"倾斜"）。断言：刹车段（油门 ≤ LOSTLINK_BRAKE_THR）内
+    /// 电机四路平均推力 ≤ lo + R·SCALE/2 + 容差（master 逐路 clamp
+    /// 刹车段水平 0.06–0.08），且该拍送进混控的差动已按同比例缩小
+    /// （差动幅值 ≤ R·SCALE 级）。混控层三步脱饱和本身不变（mixer
+    /// 单测覆盖）。
+    #[test]
+    fn lostlink_brake_segment_scales_att_correction() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let frames = (crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32
+            / 1000.0
+            + 0.1)
+            / DT;
+        let mut brake_mean_max = 0.0f32;
+        let mut brake_seen = false;
+        let mut max_scaled_diff = 0.0f32;
+        // 等待期样本：加速度计带两路注入——竖直加速度偏置（真机被
+        // 托一把/阵风，定高锁高后成为刹车段压力）+ pitch 倾斜读数
+        // （制造大幅姿态修正，与失联等待刹车段机身被扰动的实际工况
+        // 同构）。控制环看到 pitch>0 会给负 pitch 修正 + 陀螺响应。
+        let a_bias = 2.0f32;
+        let n_wait = frames as usize + (2.0 / DT) as usize;
+        for _ in 0..n_wait {
+            let mut s2 = level_sample();
+            s2.accel.z += a_bias;
+            // 静力学投影（见 altitude::vertical_accel 注释）：pitch=12°
+            // 时机体系 accel.x = −g·sin p = −2.04，滤波器据此估计出
+            // pitch 倾角，Angle 模式下姿态环输出大幅反向 pitch 修正
+            // （模拟刹车段机身被扰动的实际工况）。
+            s2.accel.x = -crate::altitude::G * 0.207_911_7; // −g·sin(12°)
+            let lost = TickInput {
+                sample: Some(s2),
+                rc: fly_pose(),
+                remote_valid: false,
+                battery_raw: Some(bat_ok()),
+                tof_mm: Some(2200),
+                pos: None,
+            };
+            let out = c.step(lost, DT);
+            if out.state == FlightState::LostLinkWait && out.throttle <= LOSTLINK_BRAKE_THR {
+                brake_seen = true;
+                let mean =
+                    (out.motors[0] + out.motors[1] + out.motors[2] + out.motors[3]) / 4.0;
+                if mean > brake_mean_max {
+                    brake_mean_max = mean;
+                }
+                let roll_diff =
+                    (out.motors[0] + out.motors[2]) - (out.motors[1] + out.motors[3]);
+                let pitch_diff =
+                    (out.motors[2] + out.motors[3]) - (out.motors[0] + out.motors[1]);
+                let yaw_diff =
+                    (out.motors[1] + out.motors[2]) - (out.motors[0] + out.motors[3]);
+                let span = roll_diff.abs() + pitch_diff.abs() + yaw_diff.abs();
+                if span > max_scaled_diff {
+                    max_scaled_diff = span;
+                }
+            }
+        }
+        assert!(brake_seen, "应出现定高刹车段（油门贴怠速下限）");
+        let cap = CFG_MIXER_THROTTLE_MIN
+            + (CFG_MIXER_THROTTLE_MAX - CFG_MIXER_THROTTLE_MIN)
+                * LOSTLINK_BRAKE_ATT_SCALE
+                / 2.0;
+        assert!(
+            brake_mean_max <= cap + 0.02,
+            "刹车段平均推力被缩放压住: max mean {:.4} ≤ cap {:.4} + 容差",
+            brake_mean_max,
+            cap
+        );
+        // 缩放后的差动跨度必须显著小于全量（span ≤ R·SCALE ⇒ 电机差
+        // 动跨度 roll+pitch+yaw = 2·span ≤ 2·R·SCALE + 容差）
+        let span_cap = 2.0
+            * (CFG_MIXER_THROTTLE_MAX - CFG_MIXER_THROTTLE_MIN)
+            * LOSTLINK_BRAKE_ATT_SCALE;
+        assert!(
+            max_scaled_diff <= span_cap + 1e-3,
+            "刹车段送进混控的 R/P 差动已按同比例缩小: max span {:.4} ≤ {:.4}",
+            max_scaled_diff,
+            span_cap
+        );
     }
 
     /// #43：无定高时等待期油门从悬停估计起步（不突跳），速度伺服在
