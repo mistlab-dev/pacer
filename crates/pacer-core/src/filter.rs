@@ -226,6 +226,141 @@ fn p_idx(r: usize, c: usize) -> usize {
     r * 6 + c
 }
 
+/// 姿态误差方差上下限（rad²）。上限与 PX4 EKF2 四元数方差上限同量级。
+const KF_ATT_VAR_MIN: f32 = 1e-9;
+const KF_ATT_VAR_MAX: f32 = 1.0;
+/// 陀螺 bias 方差上下限（(rad/s)²）
+const KF_BIAS_VAR_MIN: f32 = 1e-10;
+const KF_BIAS_VAR_MAX: f32 = 0.5;
+/// 航向不可观时的航向方差上限（rad²），对应旧姿态方差上限
+const KF_HEADING_VAR_MAX: f32 = 1.0;
+/// 机体系航向误差状态 / 航向陀螺零偏在 6 维误差状态中的下标
+const KF_IDX_YAW: usize = 2;
+
+fn kf_force_symmetry(p: &mut [f32; 36]) {
+    for i in 0..6 {
+        for j in 0..i {
+            let a = 0.5 * (p[p_idx(i, j)] + p[p_idx(j, i)]);
+            p[p_idx(i, j)] = a;
+            p[p_idx(j, i)] = a;
+        }
+    }
+}
+
+fn kf_uncorrelate_state(p: &mut [f32; 36], idx: usize, var: f32) {
+    for j in 0..6 {
+        p[p_idx(idx, j)] = 0.0;
+        p[p_idx(j, idx)] = 0.0;
+    }
+    p[p_idx(idx, idx)] = var;
+}
+
+/// PX4 `uncorrelateAndLimitHeadingCovariance`：航向不可观时清掉航向交叉项，
+/// 避免重力等其他观测把航向一起改掉。
+fn kf_uncorrelate_and_limit_heading(p: &mut [f32; 36]) {
+    let heading_var = p[p_idx(KF_IDX_YAW, KF_IDX_YAW)];
+    let limited = if heading_var.is_finite() {
+        clampf(heading_var, KF_ATT_VAR_MIN, KF_HEADING_VAR_MAX)
+    } else {
+        KF_HEADING_VAR_MAX
+    };
+    kf_uncorrelate_state(p, KF_IDX_YAW, limited);
+}
+
+/// PX4 `fuseDirectStateMeasurement` 的零残差特例：不改状态，只按
+/// 直接观测更新协方差。用于方差超上限时逐步收回，而不是硬剪对角。
+fn kf_fuse_zero_innov_state(p: &mut [f32; 36], idx: usize, r: f32) {
+    let pii = p[p_idx(idx, idx)];
+    let innov_var = pii + r;
+    if !(innov_var.is_finite() && innov_var > 1e-12) {
+        return;
+    }
+    let mut k = [0.0f32; 6];
+    for i in 0..6 {
+        k[i] = p[p_idx(i, idx)] / innov_var;
+    }
+    // Joseph 形式，H = e_idx
+    let mut a_mat = [[0.0f32; 6]; 6];
+    for i in 0..6 {
+        for j in 0..6 {
+            a_mat[i][j] = (if i == j { 1.0 } else { 0.0 }) - k[i] * if j == idx { 1.0 } else { 0.0 };
+        }
+    }
+    let mut pj = [[0.0f32; 6]; 6];
+    for i in 0..6 {
+        for j in 0..6 {
+            let mut v = 0.0;
+            for row in 0..6 {
+                let aik = a_mat[i][row];
+                if aik == 0.0 {
+                    continue;
+                }
+                for col in 0..6 {
+                    v += aik * p[p_idx(row, col)] * a_mat[j][col];
+                }
+            }
+            pj[i][j] = v + k[i] * r * k[j];
+        }
+    }
+    for i in 0..6 {
+        for j in 0..6 {
+            p[p_idx(i, j)] = pj[i][j];
+        }
+    }
+}
+
+fn kf_reset_covariance(p: &mut [f32; 36]) {
+    let sa = deg2rad(5.0);
+    let sb = deg2rad(2.0);
+    *p = [0.0f32; 36];
+    for k in 0..3 {
+        p[p_idx(k, k)] = sa * sa;
+        p[p_idx(3 + k, 3 + k)] = sb * sb;
+    }
+}
+
+/// PX4 `constrainStateVariances` + ArduPilot `ForceSymmetry`：
+/// 强制对称，只处理对角方差。超上限时融合零残差伪观测，不逐元素剪交叉项。
+fn kf_constrain_state_variances(p: &mut [f32; 36], heading_observable: bool) {
+    let mut p_bad = false;
+    for i in 0..6 {
+        if !p[p_idx(i, i)].is_finite() {
+            p_bad = true;
+            break;
+        }
+    }
+    if p_bad {
+        kf_reset_covariance(p);
+        return;
+    }
+    for i in 0..6 {
+        for j in 0..6 {
+            if !p[p_idx(i, j)].is_finite() {
+                p[p_idx(i, j)] = 0.0;
+            }
+        }
+    }
+    kf_force_symmetry(p);
+    if !heading_observable {
+        kf_uncorrelate_and_limit_heading(p);
+    }
+    for i in 0..6 {
+        let (vmin, vmax) = if i < 3 {
+            (KF_ATT_VAR_MIN, KF_ATT_VAR_MAX)
+        } else {
+            (KF_BIAS_VAR_MIN, KF_BIAS_VAR_MAX)
+        };
+        let d = p[p_idx(i, i)];
+        if d < vmin {
+            p[p_idx(i, i)] = vmin;
+        } else if d > vmax {
+            // PX4：clip 对角会抬高相关系数；用 R=10P 的零残差融合把方差收回约 10%
+            kf_fuse_zero_innov_state(p, i, 10.0 * d);
+        }
+    }
+    kf_force_symmetry(p);
+}
+
 /// 3x3 矩阵求逆（伴随法，用于观测更新 S⁻¹）
 fn mat3_inv(m: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let (a, b, c, d, e, f, g, h, i) =
@@ -935,6 +1070,12 @@ impl Filter {
                 p[p_idx(i, j)] = p_new[i][j];
             }
         }
+        // PX4：航向不可观时先清航向交叉项，再做重力/磁观测
+        let heading_observable =
+            !self.kf_mag_quality_gap && self.cfg.kf_mag_noise_deg > 0.0;
+        if !heading_observable {
+            kf_uncorrelate_and_limit_heading(&mut p);
+        }
 
         /* ---- 更新 1：重力方向观测（机体系，标准 MEKF）----
          * 观测：y = â − ĝ_b（â=归一化加速度，ĝ_b=估计重力方向）
@@ -1585,34 +1726,10 @@ impl Filter {
             }
         }
 
-        /* 数值保护：对角 clamp 到正的有限区间（yaw 无磁观测时 P 无界增长
-         * 会慢慢推向数值问题），NaN/Inf 时整体重置为先验。 */
-        for i in 0..6 {
-            let d = p[p_idx(i, i)];
-            if !d.is_finite() {
-                let sa = deg2rad(5.0);
-                let sb = deg2rad(2.0);
-                let mut pr = [0.0f32; 36];
-                for k in 0..3 {
-                    pr[p_idx(k, k)] = sa * sa;
-                    pr[p_idx(3 + k, 3 + k)] = sb * sb;
-                }
-                p = pr;
-                break;
-            }
-            let lim = if i < 3 { 1.0f32 } else { 0.5 };
-            p[p_idx(i, i)] = clampf(d, 1e-10, lim);
-        }
-        for i in 0..6 {
-            for j in 0..6 {
-                let v = p[p_idx(i, j)];
-                if v.is_finite() {
-                    p[p_idx(i, j)] = clampf(v, -1.0, 1.0);
-                } else {
-                    p[p_idx(i, j)] = 0.0;
-                }
-            }
-        }
+        /* 数值保护：按 PX4 EKF2 / ArduPilot NavEKF3
+         * 强制对称，只约束对角方差；超上限用零残差融合收回。
+         * 航向不可观时再次清航向交叉项。NaN/Inf 时整体重置为先验。 */
+        kf_constrain_state_variances(&mut p, heading_observable);
 
         /* 协方差写回（传播与两次观测更新都在本地副本上算） */
         self.kf_p = p;
@@ -2335,6 +2452,55 @@ mod tests {
                 assert!(att.pitch.abs() < 1.0, "pitch drift: {}", att.pitch);
             }
         }
+    }
+
+    /// 磁被拒且机体静止时，航向不得因协方差失真自己转起来。
+    #[test]
+    fn kalman_still_rejected_mag_holds_yaw() {
+        let mut f = Filter::new(kalman_cfg());
+        let pitch = deg2rad(-2.4);
+        let mag = Vec3::new(-2301.0, 2325.0, -1102.0);
+        let mut s = ImuSample {
+            accel: Vec3::new(-G_STD * sinf(pitch), 0.0, G_STD * cosf(pitch)),
+            gyro: Vec3::ZERO,
+            mag,
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        let y0 = f.attitude().yaw;
+        let dt = 1.0 / 400.0;
+        let mut rng = 1u32;
+        let mut att = f.attitude();
+        for i in 0..400 * 90 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n1 = ((rng >> 8) as f32) / ((1u32 << 24) as f32) - 0.5;
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n2 = ((rng >> 8) as f32) / ((1u32 << 24) as f32) - 0.5;
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n3 = ((rng >> 8) as f32) / ((1u32 << 24) as f32) - 0.5;
+            s.gyro = Vec3::new(0.2 * n1, 0.2 * n2, 0.2 * n3);
+            s.accel.x = -G_STD * sinf(pitch) + 0.004 * n1;
+            s.accel.y = 0.004 * n2;
+            s.accel.z = G_STD * cosf(pitch) + 0.004 * n3;
+            s.mag = Vec3::new(
+                mag.x + mag_jit(i as u64),
+                mag.y - mag_jit(i as u64 + 1),
+                mag.z + mag_jit(i as u64 + 2),
+            );
+            s.timestamp_us = (i as u64) * 2500;
+            att = f.update(&s, dt);
+        }
+        let dy = wrap_yaw_deg(att.yaw - y0).abs();
+        assert!(!f.mag_fused(), "超模长磁场不得进入融合");
+        assert!(dy < 2.0, "静止且磁被拒时航向漂移应 <2°，实际 {}°", dy);
+        assert!(att.roll.abs() < 1.0 && (att.pitch + 2.4).abs() < 1.0);
+        let b = f.gyro_bias_estimate();
+        assert!(
+            b.z.abs() < 0.5,
+            "静止 yaw 零偏不应被重力残差推走: {}",
+            b.z
+        );
     }
 
     /// Kalman 静态倾斜保持：15°/-20° roll、25° pitch 不塌平

@@ -2065,27 +2065,41 @@ mod app {
         mag_bias_valid = rec.mag_valid;
         cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL LOADED\r\n");
     } else {
-        // 无有效记录: 常规上电标定 (需静置 ~2.5s) 并立即落盘
-        let g_ok = imu.calibrate_gyro(500, &mut delay).is_ok();
-        let a_ok = imu.calibrate_accel(500, &mut delay).is_ok();
-        // 自检：标定失败不再打印成功（产品审查 2026-12-21）——
-        // 打出标定失败及具体原因，写 Flash 记录，停机等待并喂狗。
-        if !g_ok || !a_ok {
+        // 无有效记录: 陀螺只要静止（任意姿态）；加速度必须水平静置。
+        // 斜躺时不把重力分量写成加速度零偏。读失败才停机；姿态/运动
+        // 不合格则跳过该项、不落盘，下次上电再试。
+        let g = imu.calibrate_gyro(500, &mut delay);
+        let a = imu.calibrate_accel(500, &mut delay);
+        let g_hard = matches!(g, Err(e) if !matches!(e, IcmError::NotStill | IcmError::NotLevel));
+        let a_hard = matches!(a, Err(e) if !matches!(e, IcmError::NotStill | IcmError::NotLevel));
+        if g_hard || a_hard {
             cli_tx.write_blocking("PACER IMU CAL FAIL\r\n");
-            let code = if !g_ok && !a_ok {
+            let code = if g_hard && a_hard {
                 FAIL_GYRO_ACCEL_CAL
-            } else if !g_ok {
+            } else if g_hard {
                 FAIL_GYRO_CAL
             } else {
                 FAIL_ACCEL_CAL
             };
             boot_fail_wait(PERIPH_IMU_CAL, 8, code, "");
         }
-        // #63：无有效记录 → 磁偏置标志为 false，落盘用 BiasRecord::new
-        // （磁偏置 0、标记无效），避免没做过磁校准的板子被记成有效。
-        let rec = build_bias_record(&imu, mag_bias_valid);
-        let _ = bias_flash_save(&mut bias_bank, bias_off, bias_sec, &rec);
-        cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
+        if matches!(g, Err(IcmError::NotStill)) {
+            cli_tx.write_blocking("PACER IMU CAL SKIP gyro (not still)\r\n");
+        }
+        if matches!(a, Err(IcmError::NotStill)) {
+            cli_tx.write_blocking("PACER IMU CAL SKIP accel (not still)\r\n");
+        } else if matches!(a, Err(IcmError::NotLevel)) {
+            cli_tx.write_blocking("PACER IMU CAL SKIP accel (not level)\r\n");
+        }
+        if g.is_ok() && a.is_ok() {
+            // #63：无有效记录 → 磁偏置标志为 false，落盘用 BiasRecord::new
+            // （磁偏置 0、标记无效），避免没做过磁校准的板子被记成有效。
+            let rec = build_bias_record(&imu, mag_bias_valid);
+            let _ = bias_flash_save(&mut bias_bank, bias_off, bias_sec, &rec);
+            cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
+        } else {
+            cli_tx.write_blocking("PACER IMU OK\r\nPACER IMU CAL PARTIAL\r\n");
+        }
     }
 
     // 姿态滤波 + 控制闭环（每拍逻辑都在 pacer-core::control，固件只做采样与写 PWM）
@@ -2506,7 +2520,7 @@ mod app {
                     let line: &str = line.as_str();
                     match cli::parse(line) {
                         Some(CliCmd::Help) => cli_tx.push_str(
-                            "\r\nCommands: help status sysinfo imu gps pos mag magtest dbg dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\ncalib mag [start|stop|cancel] = magnetometer hard-iron calib (non-blocking, rotate slowly around all axes)\r\nbias mag [x|y|z <v>|reset] = magnetometer offset (LSB)\r\n> ",
+                            "\r\nCommands: help status sysinfo imu gps pos mag magtest dbg dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\ncalib gyro = still, any attitude; calib accel = still and level, Z up\r\ncalib mag [start|stop|cancel] = magnetometer hard-iron calib (non-blocking, rotate slowly around all axes)\r\nbias mag [x|y|z <v>|reset] = magnetometer offset (LSB)\r\n> ",
                         ),
                         Some(CliCmd::Status) => {
                             let a = ctrl.filter.attitude();
@@ -3137,7 +3151,14 @@ mod app {
                                 // #36：统一走集中判断（阻塞标定 + flash 擦除会把 400Hz 控制环冻结数秒, 仅地面允许）
                                 cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                             } else {
-                                cli_tx.push_str("\r\n[...] calibrating, keep still (~2.5s)\r\n");
+                                match sensor {
+                                    CalibSensor::Gyro => {
+                                        cli_tx.push_str("\r\n[...] gyro calib, keep still (~2.5s)\r\n");
+                                    }
+                                    CalibSensor::Accel => {
+                                        cli_tx.push_str("\r\n[...] accel calib, keep still and level (~2.5s)\r\n");
+                                    }
+                                }
                                 let r = match sensor {
                                     CalibSensor::Gyro => imu.calibrate_gyro(500, &mut *delay),
                                     CalibSensor::Accel => imu.calibrate_accel(500, &mut *delay),
@@ -3152,10 +3173,23 @@ mod app {
                                         let sv = ctx.shared.bias_bank.lock(|b| {
                                             b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
                                         });
+                                        // 零偏变了，加速度创新门可能把旧姿态锁住；
+                                        // 用新读数重新对准滤波器。
+                                        ctrl.filter.reset();
+                                        let mut sample = pacer_core::imu_types::ImuSample::default();
+                                        if imu.read(&mut sample).is_ok() {
+                                            ctrl.filter.init_with_accel(&sample);
+                                        }
                                         let mut s = String::<80>::new();
                                         let _ = write!(s, "[OK] calibrated{}\r\n> ",
                                             if sv { " (saved)" } else { " (flash save FAILED)" });
                                         cli_tx.push_str(s.as_str());
+                                    }
+                                    Err(IcmError::NotStill) => {
+                                        cli_tx.push_str("[ERR] calib failed (keep still)\r\n> ");
+                                    }
+                                    Err(IcmError::NotLevel) => {
+                                        cli_tx.push_str("[ERR] calib failed (place level, Z up)\r\n> ");
                                     }
                                     Err(_) => cli_tx.push_str("[ERR] calib failed (IMU read err)\r\n> "),
                                 }
