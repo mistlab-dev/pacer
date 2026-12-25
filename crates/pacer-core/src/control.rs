@@ -427,7 +427,11 @@ impl<M: Mixer> ControlLoop<M> {
                     self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
                 }
                 let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                motors = self.mix_compensated(out.throttle, out.roll, out.pitch, out.yaw, dt);
+                let out_thr = out.throttle;
+                let out_roll = out.roll;
+                let out_pitch = out.pitch;
+                let out_yaw = out.yaw;
+                motors = self.mix_compensated(out_thr, out_roll, out_pitch, out_yaw, dt);
             }
             FlightState::Landing => {
                 if self.alt_est.valid {
@@ -459,8 +463,12 @@ impl<M: Mixer> ControlLoop<M> {
                         } else {
                             self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                             let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                            let out_thr = out.throttle;
+                            let out_roll = out.roll;
+                            let out_pitch = out.pitch;
+                            let out_yaw = out.yaw;
                             motors =
-                                self.mix_compensated(out.throttle, out.roll, out.pitch, out.yaw, dt);
+                                self.mix_compensated(out_thr, out_roll, out_pitch, out_yaw, dt);
                         }
                     }
                 } else {
@@ -472,8 +480,12 @@ impl<M: Mixer> ControlLoop<M> {
                     let thr = self.flight.landing_step(dt);
                     self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                     let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                    let out_thr = out.throttle;
+                    let out_roll = out.roll;
+                    let out_pitch = out.pitch;
+                    let out_yaw = out.yaw;
                     motors =
-                        self.mix_compensated(out.throttle, out.roll, out.pitch, out.yaw, dt);
+                        self.mix_compensated(out_thr, out_roll, out_pitch, out_yaw, dt);
                 }
             }
             /* #15：失联等待——悬停保持。遥控恢复由 check_safety 交回
@@ -523,7 +535,11 @@ impl<M: Mixer> ControlLoop<M> {
                 }
                 self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                 let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                motors = self.mix_compensated(out.throttle, out.roll, out.pitch, out.yaw, dt);
+                let out_thr = out.throttle;
+                let out_roll = out.roll;
+                let out_pitch = out.pitch;
+                let out_yaw = out.yaw;
+                motors = self.mix_compensated(out_thr, out_roll, out_pitch, out_yaw, dt);
                 /* 返航不可行（无定位）时不发明新动作，继续等待。 */
                 if self.flight.lostlink_timer >= crate::config::CFG_LOSTLINK_WAIT_SEC
                     && input.pos.is_some()
@@ -578,8 +594,12 @@ impl<M: Mixer> ControlLoop<M> {
                             0.0,
                         );
                         let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                        let out_thr = out.throttle;
+                        let out_roll = out.roll;
+                        let out_pitch = out.pitch;
+                        let out_yaw = out.yaw;
                         motors = self
-                            .mix_compensated(out.throttle, out.roll, out.pitch, out.yaw, dt);
+                            .mix_compensated(out_thr, out_roll, out_pitch, out_yaw, dt);
                     }
                     None => {
                         /* 返航中定位丢失：位置闭环无法继续，但"没遥控
