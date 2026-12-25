@@ -129,10 +129,13 @@ impl QuadMixer {
          *            比例缩放 Roll/Pitch（方向不变），再整体平移油门。
          *
          * 小信号保护：三轴校正量均 ≤ DESAT_MIN_CORRECTION 时沿用逐路 clamp。
-         * 该工况下差动损失极小，而"整体平移油门"会在低油门刹车段把总推力
-         * 抬高（一路触底时四路同加），扰动定高环（失联等待 360s 工况实测
-         * 越 4m 量程后持续爬升）。超过该阈值则完整启用三步脱饱和。 */
-        const DESAT_MIN_CORRECTION: f32 = 0.05;
+         * 失联等待等无机动工况下校正量被噪声主导（P+D 尾部 ~0.1–0.15），
+         * 三步脱饱和在一路触底时把四路同加，平均推力高于逐路 clamp，
+         * 360s 定高实测被顶出量程后持续爬升（lostlink_wait_* 阻尼关 0/8）。
+         * 阈值取 0.18：噪声主导区（<0.18）保持既有逐路 clamp 行为，超过
+         * 则完整启用三步脱饱和（议题单测的最小校正量 0.2 > 0.18，口径
+         * 不受影响）。 */
+        const DESAT_MIN_CORRECTION: f32 = 0.18;
         let lo = self.cfg.throttle_min;
         let hi = self.cfg.throttle_max;
         let range = hi - lo;
