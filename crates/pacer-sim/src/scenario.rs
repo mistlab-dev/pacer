@@ -2178,6 +2178,103 @@ pub fn mag_quality() -> Report {
     }
 }
 
+/// #65：高油门 + 大 Roll/Pitch 扰动下的混控脱饱和验证。
+/// 解锁起飞进入飞行后，保持接近满油门（0.98）并叠加 30°/25° 双轴
+/// 大姿态指令与外力矩扰动，持续 4s；随后指令回中、扰动撤除，3s 内
+/// 必须扶平。考核分配层脱饱和是否保住 Roll/Pitch 差动（逐路 clamp
+/// 会在高油门下削掉差动导致姿态失控/触发 60° 倾斜保护）。
+pub fn mixer_desat_high_throttle() -> Report {
+    let mut r = Rig::new();
+    r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    let flying = r.last.state == FlightState::Flying;
+
+    // 高油门 + 大姿态指令 + 同向外力矩扰动（4s）
+    let high = RemoteCmd { throttle: 0.98, roll: 1.0, pitch: -0.8, yaw: 0.0 };
+    r.plant.dist_roll = 80.0;
+    r.plant.dist_pitch = -60.0;
+    let mut max_tilt = 0.0f32;
+    let mut emergency = false;
+    let mut tilt_stop = false;
+    let mut prev_motors = r.last.motors;
+    let n = (4.0 / DT).round() as u32;
+    for _ in 0..n {
+        let out = r.tick(high, true, bat_ok());
+        if out.state == FlightState::Emergency {
+            emergency = true;
+        }
+        if out.safety_ev == Some(SafetyEvent::TiltEmergency) {
+            tilt_stop = true;
+        }
+        // 倾斜保护停桨：上一拍还在转、本拍全停
+        if prev_motors[..4].iter().any(|&v| v > 0.0)
+            && out.motors[..out.num_motors.min(4)].iter().all(|&v| v == 0.0)
+        {
+            tilt_stop = true;
+        }
+        prev_motors = out.motors;
+        max_tilt = max_tilt.max(r.plant.roll.abs()).max(r.plant.pitch.abs());
+    }
+    r.plant.dist_roll = 0.0;
+    r.plant.dist_pitch = 0.0;
+
+    // 指令回中，3s 内扶平；记录首次进入 |roll|,|pitch| < 5° 的恢复时间
+    let center = RemoteCmd { throttle: 0.6, roll: 0.0, pitch: 0.0, yaw: 0.0 };
+    let t_return = r.t;
+    let mut recover_s = None;
+    let n = (3.0 / DT).round() as u32;
+    for k in 0..n {
+        let out = r.tick(center, true, bat_ok());
+        if out.state == FlightState::Emergency {
+            emergency = true;
+        }
+        if out.safety_ev == Some(SafetyEvent::TiltEmergency) {
+            tilt_stop = true;
+        }
+        if prev_motors[..4].iter().any(|&v| v > 0.0)
+            && out.motors[..out.num_motors.min(4)].iter().all(|&v| v == 0.0)
+        {
+            tilt_stop = true;
+        }
+        prev_motors = out.motors;
+        max_tilt = max_tilt.max(r.plant.roll.abs()).max(r.plant.pitch.abs());
+        if recover_s.is_none()
+            && r.plant.roll.abs() < 5.0
+            && r.plant.pitch.abs() < 5.0
+            && k > 0
+        {
+            recover_s = Some((k as f32 + 1.0) * DT);
+        }
+    }
+    let final_roll = r.plant.roll.abs();
+    let final_pitch = r.plant.pitch.abs();
+    let leveled = final_roll < 5.0 && final_pitch < 5.0;
+    let ok = flying
+        && !emergency
+        && !tilt_stop
+        && max_tilt < 45.0
+        && leveled
+        && recover_s.is_some();
+    Report {
+        name: "mixer_desat",
+        ok,
+        detail: format!(
+            "高油门0.98+30°/25°双轴指令与外力矩4s → 最大倾斜 {:.1}°(<45°), Emergency={}, 倾斜停桨={}, 回中后3s末 {:.2}/{:.2}°(<5°), 恢复用时 {}, 末态 {:?}",
+            max_tilt,
+            emergency,
+            tilt_stop,
+            final_roll,
+            final_pitch,
+            recover_s
+                .map(|s| format!("{:.2}s", s))
+                .unwrap_or_else(|| "未恢复".into()),
+            r.last.state
+        ),
+        frames: r.frames,
+    }
+}
+
 pub fn all() -> Vec<fn() -> Report> {
     vec![
         nominal,
@@ -2207,6 +2304,7 @@ pub fn all() -> Vec<fn() -> Report> {
         timing_input_stress,
         gps_boundary,
         pos_boundary,
+        mixer_desat_high_throttle,
     ]
 }
 
