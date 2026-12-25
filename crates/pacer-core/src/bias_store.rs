@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_nonfinite() {
-        let rec = BiasRecord::with_mag(Vec3::ZERO, Vec3::ZERO, Vec3::ONE);
+        let rec = BiasRecord::with_mag(Vec3::ZERO, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
         let mut buf = rec.encode();
         buf[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
         let crc = crc32(&buf[0..44]);
