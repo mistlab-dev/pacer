@@ -1358,7 +1358,7 @@ mod tests {
         let mut t = 0.0f32;
         // A 相：真实刹车段——est.vz 明确向上（判据以上），定高压油门
         let n_a = frames as usize + (1.6 / DT) as usize;
-        let mut tof_hold = 0.0f32;
+        let mut tof_hold;
         for _ in 0..n_a {
             t += DT;
             tof_hold = 2200.0 + vz_sim * t * 1000.0;
