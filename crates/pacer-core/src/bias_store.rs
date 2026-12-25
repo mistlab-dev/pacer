@@ -141,11 +141,7 @@ impl BiasRecord {
             gyro: Vec3::new(vals[0], vals[1], vals[2]),
             accel: Vec3::new(vals[3], vals[4], vals[5]),
             // flags bit0=0 时磁偏置按 0 处理
-            mag_offset: if mag_valid {
-                Vec3::new(mag[0], mag[1], mag[2])
-            } else {
-                Vec3::ZERO
-            },
+            mag_offset: if mag_valid { mag } else { Vec3::ZERO },
             mag_valid,
         })
     }
