@@ -30,6 +30,9 @@ jobs:
           rustflags: "-D warnings"
       - name: 单元测试与集成测试（不含固件）
         run: cargo test --workspace --exclude pacer-firmware
+      - name: 仿真诊断 mixer_desat -v（临时，诊断后删除）
+        if: always()
+        run: cargo run -p pacer-sim --release -- mixer_desat -v || true
       - name: 仿真全场景（任一场景不达标即失败）
         run: cargo run -p pacer-sim --release
 
