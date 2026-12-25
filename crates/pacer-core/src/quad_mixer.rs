@@ -8,7 +8,6 @@
 
 use crate::config::*;
 use crate::math_util::clampf;
-use core::cell::Cell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motor {
@@ -56,26 +55,7 @@ pub struct QuadMixer {
     pub cfg: MixerConfig,
     armed: bool,
     enabled: bool,
-    /// #65 二轮整改：低端上抬额度限幅器（Cell 保持 update(&self) 签名
-    /// 不变）。无状态悬停点窗口（clamp((hover−thr)·0.5, 0, MAX)）实测
-    /// 仍被棘轮打穿（CI 51760535267/51761989330/51763898369：lostlink
-    /// 有读数阻尼关峰 471m，爬升@2s）：thr<hover 时窗口 = (hover−thr)·0.5
-    /// > 0，上抬把定高环的油门下调抵消 → thr 更低 → 窗口更大 → 正反馈
-    /// 发散，ToF 出量程油门冻结后每拍仍净抬。额度制收敛性确定：瞬时/
-    /// 偶发触底（正常机动，含评审 6 组输入）完整上抬不受限；持续触底
-    /// （噪声主导）额度耗尽后稳态上抬压到每拍恢复量 0.003（与 thr 无
-    /// 关，正反馈环路被切断），救援下行脉冲 −0.02 不再被顶掉。不按校正
-    /// 量大小设阈值：任何饱和都完整走三步脱饱和。
-    desat_lift_credit: Cell<f32>,
 }
-
-/// 低端上抬额度初值/上限：须覆盖正常机动的单次深触底
-/// （如 (0.05, 0.12, 0.05, 0) 需要 d=0.17 的完整上抬，1e-4 差动断言）。
-pub const DESAT_LIFT_BUDGET: f32 = 0.25;
-/// 每拍（update 调用）恢复量：持续触底稳态上抬 = 0.003/拍 << 逐路
-/// clamp 的等效增益（d/4≈0.04），定高 PI 可压住；正常机动两次触底
-/// 间隔 ~0.2 s 即恢复满额度不受影响。
-pub const DESAT_LIFT_RECOVER_PER_TICK: f32 = 0.003;
 
 impl Default for QuadMixer {
     fn default() -> Self {
@@ -90,7 +70,6 @@ impl QuadMixer {
             cfg,
             armed: false,
             enabled: false,
-            desat_lift_credit: Cell::new(DESAT_LIFT_BUDGET),
         }
     }
 
@@ -149,22 +128,17 @@ impl QuadMixer {
          *   第 2 步：Roll/Pitch 跨度 > R → 令 yaw=0，以 rp 中点为中心同
          *            比例缩放 Roll/Pitch（方向不变），再整体平移油门。
          *
-         * 低端上抬额度限幅（二轮整改）：整体平移向下（高端饱和）完整
-         * 执行三步策略；整体平移向上（低端饱和）时，单次上抬量受「上抬
-         * 额度」约束——额度 DESAT_LIFT_BUDGET=0.25 初始满，上抬消耗、
-         * 每拍恢复 DESAT_LIFT_RECOVER_PER_TICK=0.003，上限封顶。限幅条件
-         * 与校正量大小无关（只要有一路超 [lo, hi] 就执行三步策略），只
-         * 在「持续低端上抬」这一时间维度生效：正常机动的瞬时/偶发触底
-         * 额度充足完整上抬；无机动失联等待下姿态校正噪声尾部（~0.1–0.15）
-         * 持续触底时额度耗尽，稳态上抬压到 0.003/拍——动机是低端整体
-         * 平移会把定高环的油门调节抵消（油门降 δ → 触底更深 → 平移 +δ
-         * 抵消 → 正反馈），救援下行脉冲（hover−0.02）被 LIFT_D 顶掉，
-         * 净爬升棘轮把 360s 有读数定高顶出 ToF 量程后锁定油门持续爬升
-         * （lostlink_wait_* 阻尼关 0/8；无状态悬停点窗口 cap 也被同一
-         * 棘轮打穿：thr<hover 时窗口>0 → thr 更低 → 窗口更大，CI 实测
-         * 峰 471m 不随 cap 收敛）。额度制稳态上抬与 thr 无关（0.003），
-         * 正反馈环路被切断，下行脉冲不再被顶掉；触底路残余由末尾
-         * clamp 收口（差动保留大部分）。 */
+         * 三轮整改（复验 8065101346）：删除低端上抬额度限幅器
+         * （desat_lift_credit / DESAT_LIFT_BUDGET / DESAT_LIFT_RECOVER_PER_TICK）。
+         * X 型混控下四路均值恒等于油门，保住 Roll/Pitch 差动时低端整体
+         * 上抬量 d = lo − thr + span/2 是每拍固定的量——任何「额度随拍数
+         * 耗尽后只部分上抬、再把触底路截到 lo」的机制都必然把差动削回
+         * 逐路 clamp（复验实测：连续调用第 2~6 拍起差动就掉到 0.366/
+         * 0.466）。复验允许的约束（不按校正量区分、不随拍数耗尽、限制
+         * 后差动仍完整）在分配层内与「四路均值 ≡ 油门」物理上不可同时
+         * 成立，故按复验第 2 条的替代路径：每一拍只要有一路超 [lo, hi]
+         * 都完整执行三步脱饱和，低端饱和也不例外；lostlink 场景的实测
+         * 数值在 PR 描述中如实对照 master 报告。 */
         let lo = self.cfg.throttle_min;
         let hi = self.cfg.throttle_max;
         let range = hi - lo;
@@ -224,32 +198,15 @@ impl QuadMixer {
                     m[i] = c + (rp[i] - c) * s;
                 }
             }
-            /* 第 2 步标记：缩放后跨度恰为 R，若 min < lo 则上抬 lo−min 必然
-             * 把 max 恰好送回 ≤ hi（跨度=R），该残余上抬不受限幅（不限制
-             * 就无法入区间；量级 = span_rp>R 时的固定残余 ~R/2）。 */
-            let step2 = span_of(&rp) > range;
             /* 整体平移油门入 [lo, hi]：跨度已 ≤ R，一次平移即可。
-             * 低端上抬消耗上抬额度（见上）；高端下移不限。 */
+             * 低端上抬与高端下移均完整执行（不部分上抬、不截断触底路，
+             * Roll/Pitch 差动完整保留）。 */
             let mn = m.iter().copied().fold(f32::INFINITY, f32::min);
             let mx = m.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             if mn < lo {
-                let d_full = lo - mn;
-                let credit = self.desat_lift_credit.get();
-                let d = if step2 {
-                    // 第 2 步残余上抬不限（缩放后跨度恰为 R，上抬 lo−mn
-                    // 必然把 max 送回 ≤ hi；不限制就无法入区间）
-                    d_full
-                } else if d_full < credit {
-                    self.desat_lift_credit.set(credit - d_full);
-                    d_full
-                } else {
-                    self.desat_lift_credit.set(0.0);
-                    credit
-                };
-                if d > 0.0 {
-                    for v in m.iter_mut() {
-                        *v += d;
-                    }
+                let d = lo - mn;
+                for v in m.iter_mut() {
+                    *v += d;
                 }
             } else if mx > hi {
                 let d = mx - hi;
@@ -258,13 +215,6 @@ impl QuadMixer {
                 }
             }
         }
-
-        /* 每拍恢复低端上抬额度（update 无 dt 参数，按调用拍恒量恢复）。
-         * 持续触底（噪声主导）稳态上抬 = 恢复量；正常机动两次触底间隔
-         * ~0.2 s 即恢复满额度不受影响。 */
-        let c = (self.desat_lift_credit.get() + DESAT_LIFT_RECOVER_PER_TICK)
-            .min(DESAT_LIFT_BUDGET);
-        self.desat_lift_credit.set(c);
 
         /* 仅消除极小浮点误差，不代替上面的脱饱和算法 */
         for v in m.iter_mut() {
@@ -468,8 +418,8 @@ mod tests {
         }
     }
 
-    /// #65 小信号保护：微小姿态校正下保留既有逐路 clamp 语义，
-    /// 避免低油门刹车段整体平移抬高总推力扰动定高环。
+    /// #65 小校正量同样走三步脱饱和（复验 8061596911：不允许按校正量
+    /// 大小绕过三步策略退回逐路 clamp）。
     #[test]
     fn desat_small_correction_still_desaturates() {
         let mut m = QuadMixer::default();
@@ -511,28 +461,35 @@ mod tests {
         assert!((roll - 0.48).abs() < 1e-4 && (pitch - 0.2).abs() < 1e-4);
     }
 
-    /// #65 二轮整改：低端上抬额度限幅器——持续触底（噪声主导工况）的
-    /// 稳态上抬被压到每拍恢复量，瞬时/偶发触底不受限。
+    /// #65 三轮整改：持续调用单测（复验 8065101346）——同一已解锁 mixer
+    /// 连续 400 拍（1s@400Hz）逐拍断言差动完整，低端饱和不随拍数退回
+    /// 逐路 clamp（额度限幅已删除，每拍完整三步脱饱和）。
     #[test]
-    fn desat_lift_credit_caps_sustained_low_end_lift() {
-        let mut m = QuadMixer::default();
-        m.arm();
-        // 同一输入持续触底（d=0.02/拍）：额度 0.25 约 125 拍耗尽
-        for _ in 0..400 {
-            let out = m.update(0.05, 0.02, 0.02, 0.02);
-            for v in out.motor {
-                assert!((CFG_MIXER_THROTTLE_MIN..=CFG_MIXER_THROTTLE_MAX).contains(&v));
+    fn desat_sustained_low_throttle_full_diff() {
+        let cases: [(&str, (f32, f32, f32, f32), f32, f32, f32); 3] = [
+            ("roll0.20", (0.08, 0.20, 0.0, 0.0), 0.80, 0.0, 0.0),
+            ("roll0.15", (0.08, 0.15, 0.0, 0.0), 0.60, 0.0, 0.0),
+            ("dualaxis", (0.05, 0.12, 0.05, 0.0), 0.48, 0.20, 0.0),
+        ];
+        for (name, input, er, ep, ey) in cases {
+            let mut m = QuadMixer::default();
+            m.arm();
+            for tick in 0..400 {
+                let (roll, pitch, yaw_diff) = diffs(&m.update(input.0, input.1, input.2, input.3).motor);
+                assert!(
+                    (roll - er).abs() < 1e-4,
+                    "{name} 第 {tick} 拍 Roll 差动被削: {roll} (期望 {er})"
+                );
+                assert!(
+                    (pitch - ep).abs() < 1e-4,
+                    "{name} 第 {tick} 拍 Pitch 差动被削: {pitch} (期望 {ep})"
+                );
+                assert!(
+                    (yaw_diff - ey).abs() < 1e-4,
+                    "{name} 第 {tick} 拍 Yaw 差动非零: {yaw_diff}"
+                );
             }
         }
-        // 额度耗尽后：触底路停在下限，未触底三路只随每拍恢复量上抬——
-        // RL = 0.11 + lift，lift ≈ 0.003 << 完整 0.02
-        let out = m.update(0.05, 0.02, 0.02, 0.02);
-        assert!((out.motor[0] - CFG_MIXER_THROTTLE_MIN).abs() < 1e-6);
-        assert!(
-            out.motor[2] < 0.11 + 0.02 - 0.01,
-            "持续触底上抬未被额度限住: RL={}",
-            out.motor[2]
-        );
     }
 
     #[test]

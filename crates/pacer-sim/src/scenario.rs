@@ -933,10 +933,6 @@ fn wait_case(
     // 等待 360s（c-wind 五/六审实验时长），逐拍跟踪峰/谷/落地时刻
     let secs = 360.0;
     let mut peak = wait_alt;
-    // 【#65 诊断临时】前 6s 逐 0.25s 采样：z/vz/thr/est valid/四路均值，
-    // 只进 detail 串，不影响判定；定位 lostlink_wait 回归根因后移除。
-    let mut diag = String::new();
-    let mut diag_next = 0.0f32;
     let mut valley = wait_alt;
     let mut landed_at: Option<u32> = None;
     let mut climbed = false;
@@ -957,16 +953,6 @@ fn wait_case(
         }
         prev_valid = r.ctrl.alt_est.valid;
         let alt = r.plant.altitude;
-        // 【#65 诊断临时】0.25s 采样前 6s：z/vz/thr/est/电机均值
-        let t_s = k as f32 * 0.0025;
-        if t_s <= 6.0 && t_s >= diag_next {
-            let mmean: f32 = r.last.motors.iter().take(4).sum::<f32>() / 4.0;
-            diag.push_str(&format!(
-                "t{:.2} z{:.2} vz{:+.2} thr{:.3} est{} m{:.3} ",
-                t_s, alt, r.plant.vz, r.last.throttle, r.ctrl.alt_est.valid, mmean
-            ));
-            diag_next += 0.25;
-        }
         if alt > peak {
             peak = alt;
         }
@@ -1043,7 +1029,7 @@ fn wait_case(
             climb_at.map(|k| format!("是@{}", t(k))).unwrap_or_else(|| "否".into()),
             still_waiting,
             if ok { "" } else { " FAIL" }
-        ) + &diag,
+        ),
         r.frames,
     )
 }
