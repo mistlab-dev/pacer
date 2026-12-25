@@ -128,14 +128,19 @@ impl QuadMixer {
          *   第 2 步：Roll/Pitch 跨度 > R → 令 yaw=0，以 rp 中点为中心同
          *            比例缩放 Roll/Pitch（方向不变），再整体平移油门。
          *
-         * 小信号保护：三轴校正量均 ≤ DESAT_MIN_CORRECTION 时沿用逐路 clamp。
-         * 失联等待等无机动工况下校正量被噪声主导（P+D 尾部 ~0.1–0.15），
-         * 三步脱饱和在一路触底时把四路同加，平均推力高于逐路 clamp，
-         * 360s 定高实测被顶出量程后持续爬升（lostlink_wait_* 阻尼关 0/8）。
-         * 阈值取 0.18：噪声主导区（<0.18）保持既有逐路 clamp 行为，超过
-         * 则完整启用三步脱饱和（议题单测的最小校正量 0.2 > 0.18，口径
-         * 不受影响）。 */
-        const DESAT_MIN_CORRECTION: f32 = 0.18;
+         * 低端上抬限幅：整体平移向下（高端饱和）完整执行三步策略；整体
+         * 平移向上（低端饱和）时，单次上抬量被 LIFT_CAP 限幅——上抬量
+         * 超限后仍按 LIFT_CAP 平移，残余低于 lo 的那几路由末尾容差 clamp
+         * 收口（等效"部分脱饱和"，差动保留大部分）。限幅条件只看上抬量
+         * 本身，与校正量大小无关：只要有一路超 [lo, hi] 就执行三步策略。
+         * 目的：失联等待等无机动工况下姿态校正量噪声尾部可使某一路触底，
+         * 三步脱饱和把四路同加 LIFT_D，平均推力显著高于既有逐路 clamp，
+         * 360s 有读数定高在刹车段被顶出 ToF 量程后持续爬升
+         * （lostlink_wait_* 阻尼关 0/8，LIFT_D 实测 ~0.3–0.4）。限幅后
+         * 单拍平均推力扰动 ≤ LIFT_CAP，定高 PI 可压住；正常机动饱和工况
+         * （议题单测与复验 6 组输入，低端上抬最大 ~0.17）不受限幅影响，
+         * 差动完整保留。 */
+        const LIFT_CAP: f32 = 0.20;
         let lo = self.cfg.throttle_min;
         let hi = self.cfg.throttle_max;
         let range = hi - lo;
@@ -162,9 +167,7 @@ impl QuadMixer {
             ]
         };
 
-        if m.iter().any(|&v| v < lo || v > hi)
-            && roll.abs().max(pitch.abs()).max(yaw.abs()) > DESAT_MIN_CORRECTION
-        {
+        if m.iter().any(|&v| v < lo || v > hi) {
             let rp = build(0.0);
             let span_rp = span_of(&rp);
             if span_rp <= range {
@@ -196,11 +199,12 @@ impl QuadMixer {
                     m[i] = c + (rp[i] - c) * s;
                 }
             }
-            /* 整体平移油门入 [lo, hi]：跨度已 ≤ R，一次平移即可。 */
+            /* 整体平移油门入 [lo, hi]：跨度已 ≤ R，一次平移即可。
+             * 低端上抬被 LIFT_CAP 限幅（见上方注释）；高端下移不限。 */
             let mn = m.iter().copied().fold(f32::INFINITY, f32::min);
             let mx = m.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             if mn < lo {
-                let d = lo - mn;
+                let d = (lo - mn).min(LIFT_CAP);
                 for v in m.iter_mut() {
                     *v += d;
                 }
@@ -417,15 +421,40 @@ mod tests {
     /// #65 小信号保护：微小姿态校正下保留既有逐路 clamp 语义，
     /// 避免低油门刹车段整体平移抬高总推力扰动定高环。
     #[test]
-    fn desat_small_correction_keeps_legacy_clamp() {
+    fn desat_small_correction_still_desaturates() {
         let mut m = QuadMixer::default();
         m.arm();
-        // 三路校正均 ≤ 0.05，且四路中有一路触底 → 仅触底那一路 clamp 到 lo
+        // 小校正量同样走三步脱饱和（复验 8061596911：不允许按校正量大小
+        // 绕过三步策略）：四路触底 0.03 → 上抬 0.02 → Roll 差动完整保留
         let out = m.update(0.05, 0.02, 0.02, 0.02);
         assert!((out.motor[0] - 0.05).abs() < 1e-6);
         assert!((out.motor[1] - 0.05).abs() < 1e-6);
-        assert!((out.motor[2] - 0.11).abs() < 1e-6);
+        assert!((out.motor[2] - 0.13).abs() < 1e-6);
         assert!((out.motor[3] - 0.05).abs() < 1e-6);
+        let (roll, _, _) = diffs(&out.motor);
+        assert!((roll - 4.0 * 0.02).abs() < 1e-4, "小校正量 Roll 差动被削: {roll}");
+    }
+
+    #[test]
+    fn desat_medium_correction_full_diff() {
+        let mut m = QuadMixer::default();
+        m.arm();
+        // 复验 8061596911 的 6 组输入：校正量 ≤ 0.18 的正常饱和工况，
+        // 差动都必须回到未限幅期望值（低端上抬 ≤ LIFT_CAP 不受限幅影响）
+        let (roll, _, _) = diffs(&m.update(0.95, 0.15, 0.0, 0.0).motor);
+        assert!((roll - 0.6).abs() < 1e-4, "高油门中校正 Roll 差动: {roll}");
+        let (roll, _, _) = diffs(&m.update(0.08, 0.15, 0.0, 0.0).motor);
+        assert!((roll - 0.6).abs() < 1e-4, "低油门中校正 Roll 差动: {roll}");
+        let (roll, pitch, yaw_diff) = diffs(&m.update(0.98, 0.12, 0.08, 0.0).motor);
+        assert!((roll - 0.48).abs() < 1e-4, "双轴 Roll 差动: {roll}");
+        assert!((pitch - 0.32).abs() < 1e-4, "双轴 Pitch 差动: {pitch}");
+        assert!(yaw_diff.abs() < 1e-4, "双轴 Yaw 差动: {yaw_diff}");
+        let (roll, pitch, _) = diffs(&m.update(0.90, 0.15, 0.10, 0.0).motor);
+        assert!((roll - 0.6).abs() < 1e-4 && (pitch - 0.4).abs() < 1e-4);
+        let (roll, _, _) = diffs(&m.update(0.95, 0.18, 0.0, 0.0).motor);
+        assert!((roll - 0.72).abs() < 1e-4);
+        let (roll, pitch, _) = diffs(&m.update(0.05, 0.12, 0.05, 0.0).motor);
+        assert!((roll - 0.48).abs() < 1e-4 && (pitch - 0.2).abs() < 1e-4);
     }
 
     #[test]
