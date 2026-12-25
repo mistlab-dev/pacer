@@ -130,22 +130,23 @@ impl QuadMixer {
          *
          * 低端上抬限幅：整体平移向下（高端饱和）完整执行三步策略；整体
          * 平移向上（低端饱和）时，单次上抬量按 LIFT_CAP = clamp(
-         * throttle_hover − throttle, 0, LIFT_CAP_MAX) 限幅——上抬量超限后
-         * 仍按限幅值平移，残余低于 lo 的那几路由末尾容差 clamp 收口
-         * （等效"部分脱饱和"，差动保留大部分）。限幅条件只看油门相对
-         * 悬停点的位置，与校正量大小无关：只要有一路超 [lo, hi] 就执行
-         * 三步策略。动机：失联等待定高的杀手是悬停点附近的低触底——
-         * 等待期悬停/救援脉冲（thr ≈ hover ± 0.02）下，姿态校正噪声尾部
-         * 使某一路触底，三步脱饱和把四路同加 LIFT_D，救援下行脉冲
-         * （−0.02）被 LIFT_D 顶掉，净爬升棘轮把 360s 有读数定高顶出 ToF
-         * 量程后锁定油门持续爬升（lostlink_wait_* 阻尼关 0/8，实测峰
-         * 471m/36m）；油门贴悬停时上抬窗口趋近 0，等待期行为与逐路
-         * clamp 一致。刹车段（thr ≈ lo）允许上抬至 LIFT_CAP_MAX=0.20，
-         * 平均推力扰动 ≤ (0.05+0.20−hover)·THRUST_ACCEL，定高 PI 可压住。
-         * 复验 6 组输入（thr 0.05–0.98，低端上抬最大 ~0.17 ≤ 0.20）差动
-         * 完整保留。 */
+         * (throttle_hover − throttle)·0.5, 0, LIFT_CAP_MAX) 限幅——上抬量
+         * 超限后仍按限幅值平移，残余低于 lo 的那几路由末尾容差 clamp
+         * 收口（等效"部分脱饱和"，差动保留大部分）。限幅条件只看油门
+         * 相对悬停点的位置，与校正量大小无关：只要有一路超 [lo, hi] 就
+         * 执行三步策略。动机：失联等待定高的杀手是悬停点附近的低触底
+         * 棘轮——等待期悬停/救援脉冲（thr ≈ hover ± 0.02）下，姿态校正
+         * 噪声尾部使某一路触底，三步脱饱和把四路同加 LIFT_D，救援下行
+         * 脉冲（hover−0.02）被 LIFT_D 顶掉（均值 ≥ hover，不再下沉），
+         * 净爬升棘轮把 360s 有读数定高顶出 ToF 量程后锁定油门持续爬升
+         * （lostlink_wait_* 阻尼关 0/8，实测峰 471m/36m）。0.5 系数保证
+         * 下行脉冲点半径内的上抬 < 脉冲偏移（thr = hover−0.02 时 cap
+         * = 0.01 < 0.02），下行脉冲仍能压低均值；油门贴悬停（thr ≥
+         * hover）时窗口为 0，等待期行为与逐路 clamp 一致。刹车段
+         * （thr ≈ lo）允许上抬至 LIFT_CAP_MAX=0.20，复验 6 组输入
+         * （thr 0.05–0.98，低端上抬最大 ~0.17 ≤ 0.20）差动完整保留。 */
         const LIFT_CAP_MAX: f32 = 0.20;
-        let lift_cap = (self.cfg.throttle_hover - throttle).clamp(0.0, LIFT_CAP_MAX);
+        let lift_cap = ((self.cfg.throttle_hover - throttle) * 0.5).clamp(0.0, LIFT_CAP_MAX);
         let lo = self.cfg.throttle_min;
         let hi = self.cfg.throttle_max;
         let range = hi - lo;
