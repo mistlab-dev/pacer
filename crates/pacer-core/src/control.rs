@@ -167,6 +167,18 @@ pub struct ControlLoop<M: Mixer = QuadMixer> {
     /// 0.50 在巡航油门 0.6 起失联的场景里切入即凭空降 0.1 注入
     /// 下坠扰动，而直接恒定 0.6 又会持续爬升（仿真实测 3.9m→26m）。
     rth_hover_thr: f32,
+    /// #65 四轮整改：混控等效推力均值相对油门指令的偏移（EMA，只含
+    /// 低端上抬 ≥0）。低端脱饱和时 QuadMixer 三步策略把四路整体上抬
+    /// 到入界，等效均值 > 油门指令——若定高环不知道这个抬升，其油门
+    /// 下调会被抬升逐拍抵消（增益恰为 −1 的正反馈），有读数定高工况
+    /// 刹车段锁不住 vz，顶出量程后无阻尼匀速漂移（复验 8065101346
+    /// 复测：完整三步 + lostlink 场景 0/8 峰 502.90m/36.31m）。此处
+    /// 按拍实测 mean(motor) − thr_cmd 并 EMA 平滑，下一拍混控油门扣
+    /// 回——差动不动（复验三条约束全满足），控制环被控对象恢复为
+    /// 真实平均推力。高端下移不反馈（无爬升风险，反馈会构成高端
+    /// 正反馈发散）；无饱和时 mean=thr_cmd，偏移≈0，行为与逐路
+    /// clamp 一致。
+    mix_lift_ema: f32,
 }
 
 impl Default for ControlLoop<QuadMixer> {
@@ -224,6 +236,7 @@ impl<M: Mixer> ControlLoop<M> {
             reacq_stabilize: false,
             wait_tof_meas_t: 0.0,
             rth_hover_thr: crate::config::CFG_HOVER_THROTTLE,
+            mix_lift_ema: 0.0,
         }
     }
 
@@ -416,8 +429,11 @@ impl<M: Mixer> ControlLoop<M> {
                     self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
                 }
                 let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
-                motors = m.motor;
+                let out_thr = out.throttle;
+                let out_roll = out.roll;
+                let out_pitch = out.pitch;
+                let out_yaw = out.yaw;
+                motors = self.mix_compensated(out_thr, out_roll, out_pitch, out_yaw, dt);
             }
             FlightState::Landing => {
                 if self.alt_est.valid {
@@ -449,8 +465,12 @@ impl<M: Mixer> ControlLoop<M> {
                         } else {
                             self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                             let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                            let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
-                            motors = m.motor;
+                            let out_thr = out.throttle;
+                            let out_roll = out.roll;
+                            let out_pitch = out.pitch;
+                            let out_yaw = out.yaw;
+                            motors =
+                                self.mix_compensated(out_thr, out_roll, out_pitch, out_yaw, dt);
                         }
                     }
                 } else {
@@ -462,8 +482,12 @@ impl<M: Mixer> ControlLoop<M> {
                     let thr = self.flight.landing_step(dt);
                     self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                     let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                    let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
-                    motors = m.motor;
+                    let out_thr = out.throttle;
+                    let out_roll = out.roll;
+                    let out_pitch = out.pitch;
+                    let out_yaw = out.yaw;
+                    motors =
+                        self.mix_compensated(out_thr, out_roll, out_pitch, out_yaw, dt);
                 }
             }
             /* #15：失联等待——悬停保持。遥控恢复由 check_safety 交回
@@ -513,49 +537,45 @@ impl<M: Mixer> ControlLoop<M> {
                 }
                 self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                 let mut out = self.att_ctrl.update(&att, &self.last_sample, dt).clone();
-                /* #65 四轮整改（复验 8066354573）：等待期定高刹车段的
-                 * 姿态修正缩放。机理：等待期唯一把油门压进低端饱和区间
-                 * 的是定高刹车（大下降速度时 PI 贴怠速下限），此时机身
-                 * 接近水平（逐拍核对 |roll|、|pitch| ≈ 0.02°），姿态环
-                 * 输出的大幅 Roll/Pitch 差动不是在纠正真实倾斜——是
-                 * P+D 噪声尾部。分配层三步脱饱和（#65）保差动时低端
-                 * 上抬把四路均值抬到 lo + span_rp/2，抵消刹车油门：CI
-                 * 实测刹车段均值 0.10–0.26（master 逐路 clamp 0.06–
-                 * 0.08），刹车段结束时剩余爬升速度 0.62/1.3 m/s 消不掉
-                 * （阻尼关），顶出 ToF 量程后持续爬升 36–502m。控制层
-                 * 按复验指定方式处理：刹车段（thr ≤ LOSTLINK_BRAKE_THR）
-                 * 把送进混控的 Roll/Pitch/Yaw 修正按同一比例缩小（方向
-                 * 不变），使 span ≤ R·SCALE、脱饱和上抬后均值
-                 * ≤ lo + R·SCALE/2 ≈ 0.08 = master 刹车段水平。缩放只在
-                 * 本分支的局部 `out` 上，不影响 att_ctrl 内部状态（积分/P
-                 * 记忆完整，刹车段结束的下一拍全量差动即可用）。判断
-                 * 只看「是否处于等待期定高刹车段」，与修正量大小无关；
-                 * 混控层保持完整三步脱饱和（任何削差动的限幅都已在
-                 * 三轮整改中删除并按复验要求不得加回）。正常飞行、降
-                 * 落、返航及等待期放平（机身明显倾斜、定高油门不在
-                 * 怠速区）不在此列，差动完整保留——lostlink_level、
-                 * mixer_desat 等场景行为不变。 */
+                /* #65 四轮整改（复验 8066354573 第 3 条 + 8066661128 第
+                 * 3 条）：等待期定高刹车段的姿态修正缩放。机理：等待期
+                 * 唯一把油门压进低端饱和区间的是定高刹车（大下降速度时
+                 * PI 贴怠速下限），此时机身接近水平（逐拍核对 |roll|、
+                 * |pitch| ≈ 0.02°），姿态环输出的大幅 Roll/Pitch 差动不
+                 * 是在纠正真实倾斜——是 P+D 噪声尾部。分配层三步脱饱和
+                 * （#65）保差动时低端上抬把四路均值抬到 lo + span/2，
+                 * 抵消刹车油门：CI 实测刹车段均值 0.10–0.26（master 逐
+                 * 路 clamp 0.06–0.08），刹车段结束时剩余爬升速度 0.62/
+                 * 1.3 m/s 消不掉（阻尼关），顶出 ToF 量程后持续爬升
+                 * 36–502m。控制层按复验指定方式处理：刹车段（thr ≤
+                 * LOSTLINK_BRAKE_THR）把送进混控的 Roll/Pitch 修正按同
+                 * 一比例缩小（方向不变，Yaw 不动），使 span_rp ≤
+                 * R·SCALE、脱饱和上抬后均值 ≤ lo + R·SCALE/2 ≈ 0.08 =
+                 * master 刹车段水平。缩放只在本分支的局部 `out` 上，不
+                 * 影响 att_ctrl 内部状态（积分/P 记忆完整，刹车段结束的
+                 * 下一拍全量差动即可用）。判断只看「是否处于等待期定高
+                 * 刹车段」，与修正量大小无关；混控层保持完整三步脱饱和
+                 * （任何削差动的限幅都已在三轮整改中删除并按复验要求不
+                 * 得加回）。正常飞行、降落、返航及等待期放平（机身明显
+                 * 倾斜、定高油门不在怠速区）不在此列，差动完整保留——
+                 * lostlink_level、mixer_desat 等场景行为不变。 */
                 if self.alt_est.valid
                     && out.throttle <= crate::config::LOSTLINK_BRAKE_THR
                 {
                     let r0 = clampf(out.roll, -1.0, 1.0);
                     let p0 = clampf(out.pitch, -1.0, 1.0);
-                    let y0 = clampf(out.yaw, -1.0, 1.0);
-                    /* span（三轴修正全部计入，与混控第 0/1 步口径一致）：
-                     * X 型四路去平移后的跨度 = 2·(|r|+|p|) + 2·|y| ≤ R */
-                    let span = 2.0 * (r0.abs() + p0.abs() + y0.abs());
-                    let s = if span > 0.0 {
+                    let span_rp = 2.0 * (r0.abs() + p0.abs());
+                    let s = if span_rp > 0.0 {
                         ((crate::config::CFG_MIXER_THROTTLE_MAX
                             - crate::config::CFG_MIXER_THROTTLE_MIN)
                             * crate::config::LOSTLINK_BRAKE_ATT_SCALE
-                            / span)
+                            / span_rp)
                             .min(1.0)
                     } else {
                         1.0
                     };
                     out.roll = r0 * s;
                     out.pitch = p0 * s;
-                    out.yaw = y0 * s;
                 }
                 let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
                 motors = m.motor;
@@ -613,8 +633,12 @@ impl<M: Mixer> ControlLoop<M> {
                             0.0,
                         );
                         let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                        let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
-                        motors = m.motor;
+                        let out_thr = out.throttle;
+                        let out_roll = out.roll;
+                        let out_pitch = out.pitch;
+                        let out_yaw = out.yaw;
+                        motors = self
+                            .mix_compensated(out_thr, out_roll, out_pitch, out_yaw, dt);
                     }
                     None => {
                         /* 返航中定位丢失：位置闭环无法继续，但"没遥控
@@ -774,6 +798,43 @@ impl<M: Mixer> ControlLoop<M> {
             crate::config::CFG_HOVER_THROTTLE_MIN,
             crate::config::CFG_HOVER_THROTTLE_MAX,
         )
+    }
+
+    /// #43：无定高时的自主悬停油门。见字段注释。
+    ///
+    /// #65 四轮整改：混控推力均值反馈补偿。QuadMixer 三步脱饱和在低端
+    /// 饱和时把四路整体上抬入界（X 型混控四路均值 ≡ 油门，保 Roll/Pitch
+    /// 差动时上抬量 d = lo − thr + span/2 每拍固定、不可回避——复验
+    /// 8065101346 实测确认）。若不补偿，定高速度环的下调被上抬逐拍抵消
+    /// （正反馈增益恰为 −1），刹车段 vz 压不住，顶出 ToF 量程后锁定油门
+    /// 无阻尼匀速漂移（CI 实测 0/8 峰 502.90m）。此处逐拍实测
+    /// mean(motor) − thr_cmd 并 EMA 平滑（τ≈0.04s：远快于定高速度环，
+    /// 又能滤掉逐拍抖动），混控前从油门指令里扣回——被控对象从「油门
+    /// 指令」恢复为「真实平均推力」。Roll/Pitch/Yaw 分量不动，差动与
+    /// 三步脱饱和行为不受影响（复验三条约束全满足）；无饱和时均值=指令，
+    /// 补偿自然回 0，行为与 master 逐路 clamp 一致。
+    fn mix_compensated(
+        &mut self,
+        thr: f32,
+        roll: f32,
+        pitch: f32,
+        yaw: f32,
+        dt: f32,
+    ) -> [f32; crate::mixer::MOTOR_CH_MAX] {
+        /* 上一拍实测偏移补偿到本拍油门（400Hz 下滞后一拍 ≈2.5ms，
+         * 远小于定高速度环时间尺度）。EMA τ=0.04s（16 拍）。
+         * 补偿量只取低端上抬（≥0）：高端下移只会压低推力、无爬升
+         * 风险，若也反馈会构成高端正反馈（thr_eff = thr − lift，
+         * lift<0 → 加油门 → 饱和更深 → lift 更负，CI 实测发散
+         * mixer_desat 114°/量程沿组 c<0 锁油门爬 20m）；低端方向
+         * thr_eff 被 mixer 油门钳位 [0,1] 兜底，有界收敛。 */
+        let thr_eff = thr - self.mix_lift_ema;
+        let m = self.mixer.mix(thr_eff, roll, pitch, yaw);
+        let mmean = (m.motor[0] + m.motor[1] + m.motor[2] + m.motor[3]) * 0.25;
+        let lift_t = (mmean - thr_eff).max(0.0);
+        let k = if dt > 0.0 { (dt / 0.04).min(1.0) } else { 1.0 };
+        self.mix_lift_ema += (lift_t - self.mix_lift_ema) * k;
+        m.motor
     }
 
     /// #43 六审：定油门读数（诊断/验收用）
