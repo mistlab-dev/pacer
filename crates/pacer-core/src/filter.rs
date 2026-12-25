@@ -1155,7 +1155,11 @@ impl Filter {
          * 重置——失败期间基准冻结、分歧持续暴露，分歧回落后自动放行。 */
         {
             let a_g = quat_to_attitude(&[w, x, y, z]);
-            let gz_debias = gz - self.kf_bias_dps.z;
+            // gz 已在 kalman_update 入口扣偏并转为 rad/s（deg2rad(g_raw.z
+            // − kf_bias_dps.z)），这里不能再减一次 bias（三轮整改：重复
+            // 扣偏把 bias °/s 从 rad/s 里再减一次，静止机体被算成 ~42°/s
+            // 假角速度，rate_diff 与 d_gyro 双双虚高导致恢复被拒）。
+            let gz_debias = gz;
             // 自检基准：完全不吸收磁修正的陀螺积分航向，拒绝期间照常累计。
             self.kf_gyro_yaw_int += gz_debias * dt;
             let gyro_yaw = self.kf_gyro_yaw_ref + rad2deg(self.kf_gyro_yaw_int);
@@ -1196,19 +1200,19 @@ impl Filter {
                         self.kf_mag_rate_t = 0.0;
                         self.kf_gz_win_int = 0.0;
                         // 1s 窗口结算是唯一恢复路径：窗口内磁航向变化率
-                        // 与陀螺一致（磁已稳定/干扰停止）才解除拒绝，并
-                        // 同步自检基准到当前姿态，避免恢复瞬间 d_gyro 仍
-                        // 被旧基准卡住而永久锁死；持续慢拖（diff 超门限）
+                        // 与陀螺一致（磁已稳定/干扰停止）即解除拒绝，并
+                        // 同步自检基准到当前姿态；持续慢拖（diff 超门限）
                         // 则继续拒绝封顶拖偏。
-                        // 窗口结算时先做慢拖分歧判定：若 d_gyro 仍超
-                        // 门限（磁持续被拖或恢复到新朝向但基准未同步），
-                        // 本窗口不解除拒绝；只有窗口率一致且分歧已回落
-                        // 才放行并同步基准 —— 提供明确恢复路径不锁死。
-                        let gyro_drift_deg = self.cfg.kf_mag_gyro_drift_deg;
-                        let drift_ok = gyro_drift_deg <= 0.0
-                            || !self.kf_mag_ref_valid
-                            || d_gyro <= gyro_drift_deg;
-                        self.kf_mag_rate_ok = rate_ok && drift_ok;
+                        // 三轮整改（评审 8061636311）：放行条件只看窗口率
+                        // 一致性，不再叠加 d_gyro ≤ 25° 分歧判据——落地
+                        // 磁恢复时估计 Yaw 与稳定磁航向本来就差 30°+，
+                        // 该差值要靠继续融合磁观测才能收小，把"还没追上"
+                        // 当拒绝理由会在第一个 1s 窗口结算时切断恢复
+                        // （Yaw 停在半路，落地段 RMSE 24.37° > 16.30°）。
+                        // 慢拖防护仍由变化率窗口承担：被拖的磁航向变化率
+                        // 与陀螺不一致，窗口结算照样拒绝。分歧判据保留为
+                        // 诊断量（kf_dgyro），不再参与放行。
+                        self.kf_mag_rate_ok = rate_ok;
                         self.kf_mag_consistency_reject = !self.kf_mag_rate_ok;
                         if self.kf_mag_rate_ok {
                             self.kf_gyro_yaw_ref = a_g.yaw;
@@ -3469,6 +3473,100 @@ mod tests {
             max_step <= 2.0 + 0.5,
             "对齐期间单拍 Yaw 步长应 ≤2.5°（对齐 2° + 转动传播 0.25°/拍），实际最大 {}°",
             max_step
+        );
+    }
+
+    /// 评审三轮整改回归（评论 8061636311 第 5 条）：磁质量门拒绝一段
+    /// 时间后恢复，恢复时估计 Yaw 与稳定磁航向相差超过 25° 的场景下，
+    /// 1 s 窗口结算不得以「分歧未回落」为由再次拒绝——分歧本来就要靠
+    /// 继续融合磁观测才能收小，把「还没追上」当拒绝理由会把恢复切断在
+    /// 第一个窗口结算（PX4 落地段 40.72 s 起 kf_mag_rate_ok=0，Yaw 停在
+    /// -12.6°，落地段 RMSE 24.37° > 16.30° 的根因）。慢拖防护仍由变化率
+    /// 窗口承担：恢复后磁航向稳定、窗口率一致，必须放行并继续收敛。
+    /// 场景：静止 90° 锚定/对齐 → 1.5 s 质量门拒绝（模长超限硬拒），期间
+    /// 机体真实 30°/s 转动而陀螺欠报（前 0.5 s 报 15°/s、后 1 s z 通道
+    /// 冻结报 0——标度误差/通道失效，物理常见），估计 Yaw 纯陀螺推演
+    /// 停在 ~97.5°，真实航向 135° → 恢复时分歧 ≥30° > 25°；磁恢复
+    /// （航向稳定 135°）后：①窗口结算只看变化率一致性，不再拒绝；
+    /// ②Yaw 继续收敛到磁航向。
+    #[test]
+    fn kalman_mag_resume_after_quality_gap_converges_despite_25deg_divergence() {
+        let dt = 1.0f32 / 400.0;
+        let yaw0 = 90.0f32;
+        let true_rate = 30.0f32; // 拒绝期间真实转速（°/s）
+        let reject_sec = 1.5f32;
+        let yaw1 = yaw0 + true_rate * reject_sec; // 135°
+        let mut f = Filter::new(kalman_cfg());
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: static_mag_at_yaw(yaw0),
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        // 阶段 1：静止 2 s 锚定/对齐（±1 LSB 抖动防 Stale 假拒）
+        for i in 0..8000u64 {
+            let j = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let m = static_mag_at_yaw(yaw0);
+            s.mag = Vec3::new(m.x + j, m.y, m.z);
+            s.timestamp_us = (i as f32 * 1e6 * dt) as u64;
+            f.update(&s, dt);
+        }
+        assert!(f.kf_mag_ref_valid(), "2 s 静止后磁参考应已锚定");
+        // 阶段 2：1.5 s 质量门拒绝（~283 µT > 220 µT 硬拒）+ 真实转动
+        // 30°/s、陀螺欠报（前 0.5 s 报 15°/s，后 1 s 报 0）。拒绝期间纯
+        // 陀螺推演，欠报量全部转为恢复分歧。
+        let mut est_yaw_end = 0.0f32;
+        for i in 0..(reject_sec * 4000.0) as u64 {
+            let t = 2.0 + i as f32 * dt;
+            let m = static_mag_at_yaw(yaw0);
+            s.mag = Vec3::new(m.x * 6.0, m.y * 6.0, m.z * 6.0);
+            s.gyro = if t < 2.5 {
+                Vec3::new(0.0, 0.0, 15.0)
+            } else {
+                Vec3::ZERO
+            };
+            s.timestamp_us = (t * 1e6) as u64;
+            let att = f.update(&s, dt);
+            est_yaw_end = att.yaw;
+        }
+        let div = wrap_yaw_deg(yaw1 - est_yaw_end).abs();
+        assert!(
+            div > 25.0 && div < 80.0,
+            "构造的恢复分歧应 ~30°+，实际 {}°（恢复前 est Yaw {}°）",
+            div,
+            est_yaw_end
+        );
+        // 阶段 3：磁恢复（航向稳定 135°，±1 LSB 抖动防 Stale），机体静止。
+        // 恢复后第一个 1 s 窗口结算约在 ~4.5 s。
+        let mut rejected_after_settle = false;
+        let mut max_err = 0.0f32;
+        for i in 0..16000u64 {
+            let t = 3.5 + i as f32 * dt;
+            let j = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let m = static_mag_at_yaw(yaw1);
+            s.mag = Vec3::new(m.x + j, m.y, m.z);
+            s.gyro = Vec3::ZERO;
+            s.timestamp_us = (t * 1e6) as u64;
+            let att = f.update(&s, dt);
+            // 结算后（恢复 1.5 s 边界余量）不得再进入一致性拒绝
+            if t > 5.0 && !f.kf_mag_rate_ok() {
+                rejected_after_settle = true;
+            }
+            if t > 6.5 {
+                let err = wrap_yaw_deg(att.yaw - yaw1).abs();
+                max_err = max_err.max(err);
+            }
+        }
+        assert!(
+            !rejected_after_settle,
+            "恢复后窗口率一致（磁航向稳定、机体静止），1 s 结算不得再次拒绝"
+        );
+        assert!(
+            max_err < 8.0,
+            "恢复分歧 ~30°+ 应靠继续融合磁观测收敛到 135°，实际峰值误差 {}°",
+            max_err
         );
     }
 }
