@@ -47,6 +47,43 @@ pub struct FilterConfig {
     pub kf_acc_noise_g: f32,
     /// Kalman：磁航向观测噪声标准差（度）。0 = 不用磁力计（纯 IMU）。
     pub kf_mag_noise_deg: f32,
+    /// Kalman：磁 innovation 门限（度）。单拍磁修正需求超过此角度整帧丢磁
+    /// 观测（纯陀螺积分），而不是把修正限幅后硬拉。限幅修正会形成
+    ///「漂开→大修正→过冲→反向修正」的低频极限环（倾斜时可见的姿态来回
+    /// 摇摆），丢帧则是 PX4 EKF2 `MAG_INNOV_GATE` / ArduPilot `magTestRatio`
+    /// 的共同做法。<=0 关闭（退回退化为无限幅硬修）。
+    pub kf_mag_innov_gate_deg: f32,
+    /// Kalman：重力方向 innovation 门限（度，â 与 ĝ_b 夹角）。超过则本拍
+    /// 不注入重力观测（PV 亦不更新）。对应 PX4 `ACC_INNOV_GATE`、
+    /// ArduPilot `_ahrs->get_accel_ef()` 一致性检查。<=0 关闭。
+    pub kf_acc_innov_gate_deg: f32,
+    /// 磁倾角一致性门限（度）：世界系磁参考倾角与当前 MARG 投影倾角之差
+    /// 超过此值时视为磁空间方向被干扰（铁磁/电机磁场改了方向而模长正常），
+    /// 整帧丢磁。ArduPilot EKF2 的 mag 倾角一致性检查同思想。
+    pub mag_dip_gate_deg: f32,
+    /// 磁观测水平分量门限（单位化磁向量的水平模平方）。低于此值 yaw 不可
+    /// 观（磁倾角太大），跳过。旧值 1e-4（水平模 1%）过宽，此时 1 维投影
+    /// dyaw = v·y/(v·v) 分母极小、方向极敏感 → 假修正。改为 0.02（水平模
+    /// ~14%，磁倾角 >82° 才拒）。
+    pub kf_mag_horiz_min2: f32,
+    /// Kalman：磁航向-陀螺一致性门限（度，陀螺积分航向 vs 磁航向）。
+    /// 超过则本拍丢磁；<=0 关闭。0 = 旧实现行为（无慢拖防线）。
+    pub kf_mag_gyro_drift_deg: f32,
+    /// （已废弃，不再生效）对齐期间磁航向漂移中止门限（度）。
+    /// 首帧取反回放实测：对齐窗口内磁航向不会回到原锁存目标 8° 以内，
+    /// 漂移暂停会把对齐卡住整段飞行——已移除漂移暂停，始终朝原锁存
+    /// 目标对齐，仅偏离超过 30°（KF_MAG_RELATCH_DEG）才重新锁存。
+    /// 字段保留以兼容现有构造点，读取无效果。
+    pub kf_mag_align_drift_deg: f32,
+    /// 磁注入单拍限幅（rad）；<=0 关闭（旧实现为 0.3 rad/拍，默认保持）。
+    pub kf_mag_inject_max_rad: f32,
+    /// 磁航向-陀螺转速一致性门限（°/s）：窗口（0.25s）磁航向变化率与
+    /// 陀螺 z 角速度（扣 bias 估计）之差超过此值 → 磁方向与机体转动不符
+    /// （电机磁场随油门转向/铁磁干扰），整帧丢磁（含锚定/对齐分支）。
+    /// 这是「模长正常、倾角正常、纯方向被干扰」场景的唯一可靠防线——
+    /// 模长门与倾角门对此天然免疫（水平旋转不改模长与倾角）。
+    /// ArduPilot mag consistency / PX4 mag-gyro 融合前提同思想。<=0 关闭。
+    pub kf_mag_rate_gate_dps: f32,
 }
 
 /// 自适应 beta：dev（加速度模相对 1g 的相对偏差）低于此值不做衰减
@@ -83,6 +120,27 @@ impl Default for FilterConfig {
             kf_bias_walk_dps: 0.5,
             kf_acc_noise_g: 0.1,
             kf_mag_noise_deg: 2.0,
+            // 磁 innovation 门限 30°：倾斜摇摆问题中「修正限幅硬拉」改为
+            // 丢帧（PX4 EKF2 MAG_INNOV_GATE 同思想，量级参 ArduPilot）。
+            // 陀螺积分 30° 需要数秒 bias 级漂移，正常融合不会触发。
+            kf_mag_innov_gate_deg: 30.0,
+            // 重力方向 innovation 门限 20°：超过视为线加速度/动态污染，
+            // 本拍纯陀螺（PX4 ACC_INNOV_GATE 默认对 ~0.8g 偏差量级）。
+            kf_acc_innov_gate_deg: 20.0,
+            // 磁倾角一致性门限 20°：方向被干扰但模长正常的铁磁干扰场景
+            //（ArduPilot mag dip 一致性检查同思想）。
+            mag_dip_gate_deg: 20.0,
+            // 磁观测水平分量最小平方（0.02 ≈ 水平模 14%，磁倾角 >82° 拒）
+            kf_mag_horiz_min2: 0.02,
+            // 磁航向-陀螺转速一致性门限 8°/s：窗口 1s 结算，悬停油门下
+            // 电机磁场旋转 10~15°/s 且与机体转动无关（真实机动两者恒等，
+            // 不误拒）。
+            kf_mag_rate_gate_dps: 8.0,
+            // 陀螺积分航向 vs 磁航向分歧门限 25°（已锚定后）；<=0 关闭
+            kf_mag_gyro_drift_deg: 25.0,
+            // （已废弃，不再生效）对齐漂移中止门限——已移除漂移暂停逻辑
+            kf_mag_align_drift_deg: 8.0,
+            kf_mag_inject_max_rad: 0.3,
         }
     }
 }
@@ -134,6 +192,28 @@ pub struct Filter {
     /// Kalman：进入限幅对齐那一拍锁存的单位化机体磁方向（mm），
     /// 锚定时按当前姿态 R(q) 转到世界系算 mw。
     kf_mag_align_sample_b: Vec3,
+    /// 磁航向-陀螺一致性窗口：上次窗口起点的磁航向（度）
+    kf_mag_rate_heading: f32,
+    /// 窗口计时（s）
+    kf_mag_rate_t: f32,
+    /// 窗口判定结果：true=磁航向变化率与陀螺一致（磁可信）
+    kf_mag_rate_ok: bool,
+    /// 陀螺积分航向基准：上次磁有效拍的估计 Yaw（度）
+    kf_gyro_yaw_ref: f32,
+    /// 自上次磁有效拍起的陀螺 z 累计积分（rad，扣 bias 估计）
+    kf_gyro_yaw_int: f32,
+    /// 变化率窗口内陀螺 z 累计积分（rad）
+    kf_gz_win_int: f32,
+    /// 诊断：最近 rate 窗口 diff（°/s）
+    kf_mag_rate_diff: f32,
+    /// 诊断：最近一次结算的 |磁航向 − 陀螺积分航向|（度）
+    kf_dgyro: f32,
+    /// 一致性判据上拍失败标记：下一拍磁有效时重置陀螺基准与变化率窗口，
+    /// 提供明确恢复路径（拒绝后不永久锁死）
+    kf_mag_consistency_reject: bool,
+    /// 磁质量门拒绝区间标记：拒绝期间持续累计陀螺积分但不累计变化率窗口，
+    /// 恢复第一拍按拒绝前的窗口起点结算，窗口不跨越拒绝区间
+    kf_mag_quality_gap: bool,
     /// 磁力计质量监视器 (#33)：不可信磁数据不进入姿态滤波
     mag_quality: MagQuality,
     /// 本拍磁样本是否降权可信 (#62)：ok() 且模长在软门限带
@@ -221,6 +301,16 @@ impl Filter {
             kf_mag_aligning: false,
             kf_mag_align_target_deg: 0.0,
             kf_mag_align_sample_b: Vec3::ZERO,
+            kf_mag_rate_heading: f32::NAN,
+            kf_mag_rate_t: 0.0,
+            kf_mag_rate_ok: true,
+            kf_gyro_yaw_ref: 0.0,
+            kf_gyro_yaw_int: 0.0,
+            kf_gz_win_int: 0.0,
+            kf_mag_rate_diff: 0.0,
+            kf_dgyro: 0.0,
+            kf_mag_consistency_reject: false,
+            kf_mag_quality_gap: false,
             mag_quality: MagQuality::new(MagQualityConfig::default()),
             mag_degraded: false,
         }
@@ -248,6 +338,16 @@ impl Filter {
         self.kf_mag_aligning = false;
         self.kf_mag_align_target_deg = 0.0;
         self.kf_mag_align_sample_b = Vec3::ZERO;
+        self.kf_mag_rate_heading = f32::NAN;
+        self.kf_mag_rate_t = 0.0;
+        self.kf_mag_rate_ok = true;
+        self.kf_gyro_yaw_ref = 0.0;
+        self.kf_gyro_yaw_int = 0.0;
+        self.kf_gz_win_int = 0.0;
+        self.kf_mag_rate_diff = 0.0;
+        self.kf_dgyro = 0.0;
+        self.kf_mag_consistency_reject = false;
+        self.kf_mag_quality_gap = false;
         self.mag_quality = MagQuality::new(MagQualityConfig::default());
         self.mag_degraded = false;
         self.att = Attitude::default();
@@ -332,6 +432,12 @@ impl Filter {
          * 由磁观测按模长放大观测噪声弱融合（见 kalman_update 磁观测段）。 */
         let mag_ok = self.mag_quality.push(sample.mag, dt);
         self.mag_degraded = self.mag_quality.degraded();
+        // 磁质量门拒绝：置 gap 标记。拒绝期间不进入磁一致性/观测分支，
+        // 但一致性检查与陀螺积分照常每拍执行（见 kalman_update 磁观测块
+        // 顶部）：gyro_yaw 基准必须计入拒绝期间的机体转动，否则恢复瞬间
+        // 拿旧基准比较会误判慢拖/快拖而锁死；变化率窗口不累计（窗口绝不
+        // 跨越拒绝区间）。
+        self.kf_mag_quality_gap = !mag_ok;
         let s_final = ImuSample { mag: if mag_ok { s_debias.mag } else { Vec3::ZERO }, ..s_debias };
 
         match self.cfg.kind {
@@ -349,6 +455,32 @@ impl Filter {
     /// 磁数据当前是否被允许参与磁融合（含重新融合窗口）
     pub fn mag_fused(&self) -> bool {
         self.mag_quality.ok()
+    }
+
+    /// 磁航向-陀螺一致性窗口判定结果（诊断用）：true=当前窗口磁航向
+    /// 变化率与陀螺一致
+    pub fn kf_mag_rate_ok(&self) -> bool {
+        self.kf_mag_rate_ok
+    }
+
+    /// 磁参考是否已锚定（诊断用）
+    pub fn kf_mag_ref_valid(&self) -> bool {
+        self.kf_mag_ref_valid
+    }
+
+    /// 是否在对齐流程中（诊断用）
+    pub fn kf_mag_aligning(&self) -> bool {
+        self.kf_mag_aligning
+    }
+
+    /// 最近一次 rate 窗口结算的 |磁航向变化率 − 陀螺 z|（诊断用）
+    pub fn kf_mag_rate_diff_dps(&self) -> f32 {
+        self.kf_mag_rate_diff
+    }
+
+    /// 最近一次结算的 |磁航向 − 陀螺积分航向|（诊断用）
+    pub fn kf_mag_dgyro_deg(&self) -> f32 {
+        self.kf_dgyro
     }
 
     /// 本拍磁样本是否降权可信 (#62)：模长在 (norm_max_ut, norm_soft_max_ut]
@@ -834,6 +966,27 @@ impl Filter {
             };
             let r_acc = self.cfg.kf_acc_noise_g * self.cfg.kf_acc_noise_g * r_scale;
 
+            /* 重力方向 innovation gate（PX4 ACC_INNOV_GATE 同思想）：
+             * â 与 ĝ_b 夹角超门限 → 本拍不注入重力观测（P 也不更新）。
+             * 只看 |a|-1g 的 R 膨胀防不住"模长≈1g 的假重力"——匀速平移/
+             * 离心/慢摆时线加速度模长接近 1g 但方向是假的，R 不膨胀、
+             * 全权重注入 →「修正→过冲→反向修正」低频极限环（倾斜摇摆
+             * 问题运动段的根因之一）。门限按 P 放大（协方差大时放宽，
+             * ArduPilot test-ratio 同思想）：scale = sqrt((P_trace/3+R)/R)，
+             * 上限 ×3 防长时间无有效观测后 gate 永久锁死。 */
+            let acc_gate_ok = if self.cfg.kf_acc_innov_gate_deg > 0.0 {
+                let inno_norm = sqrtf(
+                    inno[0] * inno[0] + inno[1] * inno[1] + inno[2] * inno[2],
+                );
+                let s_trace3 = (p[p_idx(0, 0)] + p[p_idx(1, 1)] + p[p_idx(2, 2)]) / 3.0
+                    + r_acc;
+                let scale = sqrtf(s_trace3 / r_acc).min(3.0);
+                inno_norm <= deg2rad(self.cfg.kf_acc_innov_gate_deg) * scale
+            } else {
+                true
+            };
+            if acc_gate_ok {
+
             // H = [ĝ_b]×（3x6，姿态块）
             let h_rows = [
                 [0.0f32, -g_bz, g_by, 0.0, 0.0, 0.0],
@@ -950,7 +1103,8 @@ impl Filter {
             );
 
             self.q = [w, x, y, z];
-        }
+            } // acc_gate_ok：gate 拒绝时本拍纯陀螺传播，P 不收缩
+        } // a_mod > 0.001
 
         /* ---- 更新 2：磁向量观测（可选，mag 已过质量门）----
          * 3 维磁向量观测（根治 1 维 dyaw 的假平衡自锁）：
@@ -973,10 +1127,108 @@ impl Filter {
          * bias 不直接注入——修正由 P 的姿态-bias 耦合块在重力观测里完成
          *（与 1 维版一致，直接注入会与限幅交互破坏 KF 自洽）。 */
         let m_mod = sqrtf(s.mag.x * s.mag.x + s.mag.y * s.mag.y + s.mag.z * s.mag.z);
+        /* ---- 磁航向-陀螺一致性检查（先于锚定/观测一切分支）----
+         * 两个互补判据，任一失败本拍丢磁（纯陀螺积分）：
+         *
+         * (1) 陀螺积分航向 vs 磁航向（防"慢拖"的根治 gate）：
+         * 瞬时 innovation gate 防不了"innovation 恒小但参考被拖走"：
+         * 磁被慢拖时每拍修正把 yaw 拉向被干扰航向，dyaw 稳定较小，
+         * gate 永不触发，最终整体拖偏 60°（探针实测 legacy=gate 数据
+         * 均为 RMSE 134°）。判据：gyro_yaw = 上次磁有效拍的 Yaw +
+         * ∫(gz−bias)，完全不吸收磁修正。磁可信时两者差 = 被修正的
+         * 误差，有界；磁被拖时 gyro_yaw 不动而磁航向跑，差持续增长
+         * 超门限 → 丢磁封顶累计拖偏（25° 门限，10°/s 拖 2.5s 触发）。
+         * 正常场景差恒 < 门限不误拒（PX4 yaw dead-reckoning 检查 /
+         * ArduPilot magTestRatio 长期统计同思想）。
+         *
+         * (2) 磁航向变化率 vs 陀螺 z 角速度（1s 窗口，防快拖）：
+         * 电机/铁磁干扰只改磁方向不改模长与倾角——模长门
+         * （mag_quality）与倾角 gate 对此天然免疫。窗口内磁航向变化
+         * 率与陀螺 z 不一致超门限 → 丢磁（ArduPilot mag consistency
+         * 同思想）。
+         *
+         * 拒绝/恢复语义（验收整改）：本段放在 m_mod 判断之外、每拍都执行
+         * ——磁被 mag_quality 拒绝时 s.mag 被置零，但陀螺积分与自检基准
+         * 仍须持续更新（否则拒绝期间分歧诊断值死锁、恢复瞬间 d_gyro 误判
+         * 永久锁死）。kf_gyro_yaw_int 在所有拍累计；变化率窗口不跨越
+         * 拒绝/失败区间（恢复第一拍重置窗口起点）；基准只在判定通过拍
+         * 重置——失败期间基准冻结、分歧持续暴露，分歧回落后自动放行。 */
+        {
+            let a_g = quat_to_attitude(&[w, x, y, z]);
+            // gz 已在 kalman_update 入口扣偏并转为 rad/s（deg2rad(g_raw.z
+            // − kf_bias_dps.z)），这里不能再减一次 bias（三轮整改：重复
+            // 扣偏把 bias °/s 从 rad/s 里再减一次，静止机体被算成 ~42°/s
+            // 假角速度，rate_diff 与 d_gyro 双双虚高导致恢复被拒）。
+            let gz_debias = gz;
+            // 自检基准：完全不吸收磁修正的陀螺积分航向，拒绝期间照常累计。
+            self.kf_gyro_yaw_int += gz_debias * dt;
+            let gyro_yaw = self.kf_gyro_yaw_ref + rad2deg(self.kf_gyro_yaw_int);
+            if self.kf_mag_quality_gap {
+                // 质量门拒绝拍：持续累计 gyro_yaw 自检积分（含拒绝期间
+                // 的机体转动），但不累计变化率窗口、不做一致性判定；
+                // 恢复第一拍重置窗口起点（绝不跨越拒绝区间结算）。
+                self.kf_mag_rate_ok = true;
+                self.kf_mag_consistency_reject = false;
+                self.kf_mag_rate_heading = f32::NAN;
+                self.kf_mag_rate_t = 0.0;
+                self.kf_gz_win_int = 0.0;
+                self.kf_dgyro = 0.0;
+            } else {
+                let heading_now = Self::mag_heading_deg(a_g.roll, a_g.pitch, s.mag);
+                let d_gyro = fabsf(wrap_angle_deg(heading_now - gyro_yaw));
+                self.kf_dgyro = d_gyro;
+                // 变化率窗口照常累计（拒绝区间已由 gap 分支跳过，
+                // 窗口绝不跨越拒绝区间）；拒绝期间持续累计
+                // kf_gyro_yaw_int 使自检基准跟随拒绝期间的机体转动。
+                if self.kf_mag_rate_heading.is_nan() {
+                    self.kf_mag_rate_heading = heading_now;
+                    self.kf_mag_rate_t = 0.0;
+                    self.kf_gz_win_int = 0.0;
+                } else {
+                    self.kf_mag_rate_t += dt;
+                    self.kf_gz_win_int += gz_debias * dt;
+                    if self.kf_mag_rate_t >= 1.0 {
+                        let rate = wrap_angle_deg(heading_now - self.kf_mag_rate_heading)
+                            / self.kf_mag_rate_t;
+                        let gz_rate = rad2deg(self.kf_gz_win_int) / self.kf_mag_rate_t;
+                        let diff = fabsf(rate - gz_rate);
+                        // 门限 <=0 = 关闭判定（恒放行）
+                        let rate_ok = self.cfg.kf_mag_rate_gate_dps <= 0.0
+                            || diff <= self.cfg.kf_mag_rate_gate_dps;
+                        self.kf_mag_rate_diff = diff;
+                        self.kf_mag_rate_heading = heading_now;
+                        self.kf_mag_rate_t = 0.0;
+                        self.kf_gz_win_int = 0.0;
+                        // 1s 窗口结算是唯一恢复路径：窗口内磁航向变化率
+                        // 与陀螺一致（磁已稳定/干扰停止）即解除拒绝，并
+                        // 同步自检基准到当前姿态；持续慢拖（diff 超门限）
+                        // 则继续拒绝封顶拖偏。
+                        // 三轮整改（评审 8061636311）：放行条件只看窗口率
+                        // 一致性，不再叠加 d_gyro ≤ 25° 分歧判据——落地
+                        // 磁恢复时估计 Yaw 与稳定磁航向本来就差 30°+，
+                        // 该差值要靠继续融合磁观测才能收小，把"还没追上"
+                        // 当拒绝理由会在第一个 1s 窗口结算时切断恢复
+                        // （Yaw 停在半路，落地段 RMSE 24.37° > 16.30°）。
+                        // 慢拖防护仍由变化率窗口承担：被拖的磁航向变化率
+                        // 与陀螺不一致，窗口结算照样拒绝。分歧判据保留为
+                        // 诊断量（kf_dgyro），不再参与放行。
+                        self.kf_mag_rate_ok = rate_ok;
+                        self.kf_mag_consistency_reject = !self.kf_mag_rate_ok;
+                        if self.kf_mag_rate_ok {
+                            self.kf_gyro_yaw_ref = a_g.yaw;
+                            self.kf_gyro_yaw_int = 0.0;
+                        }
+                    }
+                }
+                // 窗口内（未到结算拍）：维持上一窗口判定，不逐拍把
+                // d_gyro 超门限转成永久拒绝（否则慢拖恢复时窗口无法
+                // 结算而永久锁死）；1s 结算统一判定率与分歧。
+            }
+        }
+
         if self.cfg.kf_mag_noise_deg > 0.0 && m_mod > 0.001 {
             let inv_m = 1.0 / m_mod;
             let mm = Vec3::new(s.mag.x * inv_m, s.mag.y * inv_m, s.mag.z * inv_m);
-            // 首拍锚定后**完全冻结**（issue #61：锚定档位见下方分支注释）。
             // 关键教训（实测三次收敛失败换来的）：若每拍用 R(q)·mm 刷新
             // ref（无论 τ=0.5s 还是 300s），q 的 yaw 误差 δψ 会使 mw =
             // R(δψ)·ref_true 跟着误差转，ref 逐渐被污染 → innovation 趋零
@@ -984,7 +1236,14 @@ impl Filter {
             // ~17° 假平衡同性质）。地磁在世界系本就是常量（单次飞行内
             // 温漂/异常可忽略），锚定一次即可；磁异常由 mag_quality 门 +
             // |dyaw| > 60° 门控双重防护。 */
-            if !self.kf_mag_ref_valid {
+            /* 磁被 mag_quality 拒绝期间本段不执行，陀螺积分与变化率窗口
+             * 都停在拒绝前；恢复第一拍由上方一致性窗口按"上次磁有效拍
+             * 的 Yaw + 拒绝期间陀螺积分"重置基准与窗口起点，不跨越拒绝
+             * 区间比较。后续逻辑按 "一致性失败先跳过 → 未锚定（含 #62
+             * 降权不锚定）→ 观测" 顺序。 */
+            if !self.kf_mag_rate_ok {
+                // 跳过本拍全部磁观测逻辑
+            } else if !self.kf_mag_ref_valid {
                 /* 降权样本不得锚定世界磁参考（issue #62）：参考只能由
                  * 正常区样本锚定——运动段电机磁干扰不仅抬模长还把方向
                  * 带偏 10°~39°，若允许降权样本锚定，参考会锚在受干扰
@@ -1014,8 +1273,9 @@ impl Filter {
                  *   观测可修残余，故必须对齐到 ≤2° 才锚定。对齐期间
                  *   kf_mag_ref_valid 保持 false、不写 ref；磁样本失效/被
                  *   质量门拒绝时整个分支跳过 = 自动暂停，已对齐进度保留
-                 *   在姿态四元数里，恢复后继续朝原锁存目标；若恢复后的
-                 *   有效样本与锁存目标相差 >30°，则重新锁存目标与样本。
+                 *   在姿态四元数里，锁存目标与样本也一直保留；仅当磁航向
+                 *   相对锁存目标永久偏离 >KF_MAG_RELATCH_DEG（30°）才
+                 *   重新锁存目标与样本。
                  * 退化检查（与下方 |ref.z| ≥ 0.9 同口径）：锚定样本的磁水平
                  * 分量太小（磁倾角极大）→ yaw 不可观，本拍不锚定。 */
                 const KF_MAG_ANCHOR_SNAP_DEG: f32 = 10.0;
@@ -1034,7 +1294,9 @@ impl Filter {
                 }
                 if !self.kf_mag_aligning && fabsf(delta) <= KF_MAG_ANCHOR_SNAP_DEG {
                     /* 小差档：当前 Yaw 已定准，保持不变直接锚定
-                     *（master 86fdd69 做法；mw = R(q)·mm，body→world）。 */
+                     *（master 86fdd69 做法；mw = R(q)·mm，body→world）。
+                     * 注意 kf_mag_aligning 持续期间不会落入此档——对齐
+                     * 始终朝原锁存目标完成（仅 >30° 才重锁存）。 */
                     let mw_anchor = Vec3::new(
                         (1.0 - 2.0 * (y * y + z * z)) * mm.x
                             + 2.0 * (x * y - w * z) * mm.y
@@ -1049,28 +1311,39 @@ impl Filter {
                     if fabsf(mw_anchor.z) < 0.9 {
                         self.kf_mag_ref_w = mw_anchor;
                         self.kf_mag_ref_valid = true;
+                        // gyro drift gate 基准从锚定拍起算（锚定前差大合法）
+                        self.kf_gyro_yaw_ref = att_now.yaw;
+                        self.kf_gyro_yaw_int = 0.0;
                     }
                     // 本拍不做磁观测修正（锚定拍 innovation≈0；未锚定拍无参考）
                 } else {
                     /* 限幅对齐（首次进入或恢复后重锁存）：
                      * 锁定进入对齐那一拍的磁航向与该拍机体磁样本，之后
                      * 每拍只朝锁存目标靠近 ≤2°，不跟随当前磁样本漂移。 */
-                    if !self.kf_mag_aligning
-                        || fabsf(wrap_angle_deg(yaw_mag - self.kf_mag_align_target_deg))
-                            > KF_MAG_RELATCH_DEG
-                    {
+                    if !self.kf_mag_aligning {
                         self.kf_mag_aligning = true;
                         self.kf_mag_align_target_deg = yaw_mag;
                         self.kf_mag_align_sample_b = mm;
                     }
+                    /* 对齐期间：朝原锁存目标完成对齐（#67 锁存对齐方式）。
+                     * 仅当磁航向相对锁存目标永久偏离超过 KF_MAG_RELATCH_DEG
+                     *（30°，说明真实磁场/安装已变化）才重新锁存目标与样本；
+                     * 不再因中间漂移 >8° 暂停对齐（真实 PX4 首帧取反数据
+                     * 在对齐窗口内磁航向不会回到原目标 8° 以内，会卡住整段
+                     * 飞行都无法完成对齐）。 */
+                    let drift = fabsf(wrap_angle_deg(yaw_mag - self.kf_mag_align_target_deg));
+                    if drift > KF_MAG_RELATCH_DEG {
+                        self.kf_mag_align_target_deg = yaw_mag;
+                        self.kf_mag_align_sample_b = mm;
+                    }
                     let mut d_target = self.kf_mag_align_target_deg - att_now.yaw;
-                    while d_target > 180.0 {
-                        d_target -= 360.0;
-                    }
-                    while d_target < -180.0 {
-                        d_target += 360.0;
-                    }
-                    if fabsf(d_target) <= KF_MAG_ALIGN_STEP_DEG {
+                        while d_target > 180.0 {
+                            d_target -= 360.0;
+                        }
+                        while d_target < -180.0 {
+                            d_target += 360.0;
+                        }
+                        if fabsf(d_target) <= KF_MAG_ALIGN_STEP_DEG {
                         /* 对齐完成（残余 ≤2°）：用锁存的那一拍磁样本按当前
                          * 姿态（含已对齐的 Yaw）转到世界系算 mw 并冻结参考，
                          * 不用对齐结束那一拍已漂移的样本。
@@ -1094,6 +1367,9 @@ impl Filter {
                             self.kf_mag_ref_w = mw_anchor;
                             self.kf_mag_ref_valid = true;
                             self.kf_mag_aligning = false;
+                            // gyro drift gate 基准从锚定拍起算
+                            self.kf_gyro_yaw_ref = att_now.yaw;
+                            self.kf_gyro_yaw_int = 0.0;
                         }
                         // 本拍不做磁观测修正
                     } else {
@@ -1107,8 +1383,8 @@ impl Filter {
                         self.q = q_new;
                         self.comp_yaw = yaw_new;
                     }
+                } // 非降权：if self.mag_degraded else 结束
                 }
-                } // 降权样本不锚定参考（#62）：if self.mag_degraded else 结束
             } else if fabsf(self.kf_mag_ref_w.z) < 0.9 {
                 // m̂_pred = R(q)ᵀ·ref（world→body，Rᵀ 非对角项符号与 R 相反）。
                 // Rᵀ 第一行 = (1−2(y²+z²), 2(xy+wz), 2(xz−wy))。
@@ -1135,15 +1411,46 @@ impl Filter {
                 let v = [mp_y, -mp_x];
                 let v_norm2 = v[0] * v[0] + v[1] * v[1];
                 // 门控：磁水平分量太小（磁倾角过大）→ yaw 不可观，跳过
-                // （比 |ref.z|<0.9 更直接：直接看机体系预测的水平模）
-                if v_norm2 > 1e-4 {
+                // （比 |ref.z|<0.9 更直接：直接看机体系预测的水平模）。
+                // 旧值 1e-4（水平模 1%）过宽：v·v 极小时 dyaw 投影分母极小
+                // 且方向对 mp 分量符号极敏感 → 假修正把姿态拉摆。开源共识
+                // （PX4 EKF2 磁倾角 gate / ArduPilot dip 检查）水平不可观就
+                // 整帧丢，不硬修。0.02 ≈ 水平模 14%（磁倾角 >82° 拒）。
+                if v_norm2 > self.cfg.kf_mag_horiz_min2 {
                     let dyaw = (v[0] * inno[0] + v[1] * inno[1]) / v_norm2;
 
-                    // 门控：dyaw > 60° → 磁异常/反解区（180° 二义）→ 跳过
+                    /* 门控 1：磁倾角一致性（ArduPilot mag dip 一致性检查同
+                     * 思想）。干扰磁场（电机/铁磁）经常只改方向不改模长——
+                     * mag_quality 的模长门挡不住。用世界系预测磁向量 mw =
+                     * R(q)·mm 与冻结参考 ref_w 的倾角差判断：正常飞行中
+                     * R(q)·mm 应持续还原 ref_w（innovation 小），若两者
+                     * 倾角差持续超门限，说明磁空间方向已被干扰，整帧丢。
+                     * 倾角对 yaw 误差不敏感（yaw 旋转不改变与水平面夹角），
+                     * 专治"特定朝向才触发"的假修正。 */
+                    let dip_gate_ok = if self.cfg.mag_dip_gate_deg > 0.0 {
+                        let mw_z = 2.0 * (x * z - w * y) * mm.x
+                            + 2.0 * (y * z + w * x) * mm.y
+                            + (1.0 - 2.0 * (x * x + y * y)) * mm.z;
+                        let mw_horiz2 = 1.0 - mw_z * mw_z;
+                        // 机体磁近垂直（水平不可观）时倾角差无意义，放行
+                        // 给下方 horiz gate 处理
+                        if mw_horiz2 > 1e-4 && ref_w.z.abs() < 0.9 {
+                            let dip_pred = atan2f(-ref_w.z, sqrtf(ref_w.x * ref_w.x + ref_w.y * ref_w.y));
+                            let dip_meas = atan2f(-mw_z, sqrtf(mw_horiz2));
+                            let dip_err = rad2deg(fabsf(dip_meas - dip_pred));
+                            dip_err <= self.cfg.mag_dip_gate_deg
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    };
+
+                    // 门控 2：dyaw > 60° → 磁异常/反解区（180° 二义）→ 跳过
                     // 整拍。90°~180° 区磁水平 innovation 病态（反解处线性化
                     // 失效），不修；正常场景误差不会积累到此（上电磁航向
                     // 初始化给出绝对航向，飞行中误差由陀螺积分短时不超 60°）。
-                    let mag_ok_now = fabsf(dyaw) <= 60.0;
+                    let mag_ok_now = dip_gate_ok && fabsf(dyaw) <= 60.0;
                     // K 矩阵口径是 rad：dyaw 先转 rad（否则 1° 被当 1rad，
                     // 放大 57 倍——1 维版大坑）
                     let dyaw_rad = deg2rad(dyaw);
@@ -1181,6 +1488,26 @@ impl Filter {
                     // S = P₃₃ + R
                     let p33 = p[p_idx(2, 2)];
                     let s_v = p33 + r_v;
+                    /* 门控 3：innovation gate（PX4 EKF2 MAG_INNOV_GATE /
+                     * ArduPilot magTestRatio 同思想）——单拍磁修正需求
+                     * |dyaw| 超门限 → 本帧丢磁观测（纯陀螺积分），不修。
+                     * 旧实现对修正量 dthz 限幅 ±0.3 rad/拍硬拉：innovation
+                     * 持续大时每拍都修满限幅 → 修正方向恒定但真值在动，
+                     * 形成「漂开→大修正→过冲→反向修正」的低频极限环，
+                     * 表现为倾斜时姿态来回摇摆。丢帧让姿态先平滑漂移，
+                     * 等磁重新可信（P 涨、干扰移开）再自然收敛。
+                     * P33 大（长时间无磁）时 gate 按 sqrt 放大放宽，
+                     * 允许大不确定度下的大修正（ArduPilot test ratio 同
+                     * 思想：卡方门限随协方差缩放）。 */
+                    let gate_deg = if self.cfg.kf_mag_innov_gate_deg > 0.0 {
+                        // sqrt(S/σ_mag²)：P33=σ² 时门限 ×√2，P33 无界涨时
+                        // 门限同步放宽，避免长时间无磁后 gate 永久锁死
+                        self.cfg.kf_mag_innov_gate_deg
+                            * sqrtf(s_v / r_v).min(3.0)
+                    } else {
+                        f32::INFINITY
+                    };
+                    let mag_ok_now = mag_ok_now && fabsf(dyaw) <= gate_deg;
                     if mag_ok_now && s_v > 1e-12 && p33 > 0.0 {
                         // 分块 KF：磁观测只作用于姿态子块（前 3 维）。
                         // K/P 更新限制在姿态行——bias 行完全不参与。
@@ -1226,22 +1553,14 @@ impl Filter {
                             }
                         }
                         // bias 行列的 P 与 bias 状态完全不动（见上）。
-                        // 注入限幅：正常区 ±0.3 rad/拍（=120°/s 追踪上限，
-                        // 原有行为不动）。降权样本 (#62) **不加任何额外
-                        // 注入限制**——dthz 与正常区同式，弱融合只通过
-                        // R = (kf_mag_noise_deg · k)² 放大实现（#62 方案
-                        // 原文；k 上限实测调整见 rm2 段注释与 PR 描述）。
-                        // 历史实测（供复核）：注入环节加任何额外限制
-                        // （固定绝对限幅 0.001°/拍 = c809110、比例封顶
-                        // 0.001·|dyaw| = 1166c64）都会让修正速率与偏差
-                        // 失配——PX4 首帧取反 vs 正常首帧两路（初始差
-                        // ~4.6°）在降权融合期间被同速率拉偏，36–40 s
-                        // 相差 27.34°、落地段 Yaw RMSE 14.40°（比例封顶
-                        // 版），#61 两路收敛语义被破坏；纯 R 放大（本版）
-                        // 两路按同一 KF 增益收敛（实测见 PR）。单测
-                        // "20s 恒定 30° 干扰"拉偏实测与 k 上限调整依据
-                        // 见 rm2 段注释。
-                        let dthz = clampf(k_att[2] * dyaw_rad, -0.3, 0.3);
+                        // 注入限幅：正常区 ±kf_mag_inject_max_rad/拍（默认 0.3
+                        // rad = 120°/s 追踪上限，原有行为不动）。降权样本
+                        // (#62) 不加任何额外注入限制。
+                        let dthz = if self.cfg.kf_mag_inject_max_rad > 0.0 {
+                            clampf(k_att[2] * dyaw_rad, -self.cfg.kf_mag_inject_max_rad, self.cfg.kf_mag_inject_max_rad)
+                        } else {
+                            k_att[2] * dyaw_rad
+                        };
                         let dq3 = dthz * 0.5;
                         let nw2 = w - dq3 * z;
                         let nx2 = x - dq3 * y;
@@ -1251,6 +1570,10 @@ impl Filter {
                         if qn2 > 0.0001 {
                             let inv = 1.0 / qn2;
                             self.q = [nw2 * inv, nx2 * inv, ny2 * inv, nz2 * inv];
+                            // 已接受的磁修正同步更新陀螺基准（验收要求：
+                            // 不把已消费的修正重复算进 d_gyro 分歧）
+                            self.kf_gyro_yaw_ref = quat_to_attitude(&self.q).yaw;
+                            self.kf_gyro_yaw_int = 0.0;
                         }
                         // bias 不注入：磁观测对 bias 无直接信息（分块 KF 下
                         // P 的 bias 块也不动，状态与 P 自洽），bias 收敛由
@@ -3018,6 +3341,233 @@ mod tests {
                 max_rp_err
             );
         }
+    }
+
+    /// 评审整改回归 1：机体持续转动时变化率判据不得误拒。
+    /// 变化率窗口的陀螺积分累计（kf_gz_win_int）若缺失，窗口在拿磁航向
+    /// 变化率与 0 比较——机体一转动 rate ≈ 转速 ≫ 门限 8°/s，磁被整段
+    /// 误拒（PX4 正常落地段锁死 63.72° 的根因之一）。本测试锚定后以
+    /// 30°/s 匀速水平旋转 10 s，磁场跟随真实转动，理想陀螺 gz = 转速：
+    /// 每个窗口 rate 与 gz_rate 都应一致，全程不得进入一致性拒绝
+    ///（kf_mag_rate_ok 恒 true、mag_fused 不间断），且 yaw 跟随误差有界。
+    #[test]
+    fn kalman_mag_rate_gate_no_false_reject_while_rotating() {
+        let dt = 1.0f32 / 400.0;
+        let yaw_rate = 30.0f32; // °/s，超过 rate gate 门限 8°/s
+        let yaw_true = 90.0f32;
+        let mut f = Filter::new(kalman_cfg());
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: static_mag_at_yaw(yaw_true),
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        // 先静止 2 s：等质量门放行、完成锚定/对齐。
+        // 每拍 ±1 LSB 抖动防真实传感器噪声缺失触发 Stale 卡死拒收
+        //（stale_sec=2.0，恒定样本满 2 s 判 Stale——osc_probe 同款坑）。
+        for i in 0..4000 * 2u64 {
+            let j = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let m = static_mag_at_yaw(yaw_true);
+            s.mag = Vec3::new(m.x + j, m.y, m.z);
+            s.timestamp_us = (i as f32 * 1e6 * dt) as u64;
+            f.update(&s, dt);
+        }
+        assert!(f.kf_mag_ref_valid(), "2 s 静止后磁参考应已锚定");
+        assert!(f.mag_fused(), "静止后磁应参与融合");
+
+        // 再以 30°/s 匀速转动 10 s：磁航向跟随真值，陀螺理想
+        let mut max_err = 0.0f32;
+        let mut fused_gap = false;
+        for i in 0..4000 * 10u64 {
+            let t = 2.0 + i as f32 * dt;
+            let yaw_now = yaw_true + yaw_rate * (t - 2.0);
+            s.mag = static_mag_at_yaw(yaw_now);
+            s.gyro = Vec3::new(0.0, 0.0, yaw_rate);
+            s.timestamp_us = (t * 1e6) as u64;
+            let att = f.update(&s, dt);
+            if !f.kf_mag_rate_ok() {
+                fused_gap = true;
+            }
+            let err = wrap_yaw_deg(att.yaw - yaw_now).abs();
+            max_err = max_err.max(err);
+        }
+        assert!(
+            !fused_gap,
+            "真实转动（磁航向与陀螺一致）不得触发变化率误拒"
+        );
+        assert!(
+            max_err < 10.0,
+            "30°/s 匀速旋转中 yaw 跟随误差应 <10°，实际峰值 {}°",
+            max_err
+        );
+    }
+
+    /// 评审整改回归 2：首帧取反对齐期间磁航向相对锁存目标漂移超过 8°
+    /// 时，对齐仍须朝原锁存目标完成，不得被漂移监视暂停卡死。真实 PX4
+    /// 首帧取反数据中，对齐窗口内磁航向随机体转动持续离开锁存目标且
+    /// 不回到 8° 以内，旧「漂移 >8° 暂停」逻辑把对齐卡住整段飞行
+    ///（两路差恶化到 -53.46°）。
+    /// 场景：init 带偏 90°，1 s 质量门放行立即进入对齐锁存目标并开始
+    /// 以 100°/s 真实转动 0.2 s（累计 20°：>8° 触发旧暂停、<30° 不触发
+    /// 重锁存）。转动期间磁航向与陀螺一致（rate gate 不拒绝），但磁航向
+    /// 相对锁存目标漂移 >8°——旧逻辑对齐永不完成；新逻辑对齐照常推进。
+    #[test]
+    fn kalman_mag_align_completes_while_field_drifts_beyond_8deg() {
+        let dt = 1.0f32 / 400.0;
+        let yaw_true = 90.0f32;
+        let spin_rate = 100.0f32; // °/s 真实机体转动（0.2 s 共 20°）
+        let mut f = Filter::new(kalman_cfg());
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: static_mag_at_yaw(yaw_true + 90.0), // init 带偏 90°（取反场景同机制）
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        let mut max_step = 0.0f32;
+        let mut prev_yaw = f.attitude().yaw;
+        let mut aligning_started = false;
+        let mut align_done = false;
+        let mut done_t = 0.0f32;
+        for i in 0..4000 * 4u64 {
+            let t = i as f32 * dt;
+            // 0~1 s：磁稳定在真航向（等质量门放行）；1~1.2 s：机体真实
+            // 转动 100°/s（磁航向跟随、陀螺一致，磁航向离开锁存目标
+            // 最多 20°）；之后静止在新航向。
+            let spin = ((t - 1.0) * spin_rate).clamp(0.0, 20.0);
+            s.mag = static_mag_at_yaw(yaw_true + spin);
+            s.gyro = if t >= 1.0 && t < 1.2 {
+                Vec3::new(0.0, 0.0, spin_rate)
+            } else {
+                Vec3::ZERO
+            };
+            s.timestamp_us = (i as f32 * 1e6 * dt) as u64;
+            let att = f.update(&s, dt);
+            let step = wrap_yaw_deg(att.yaw - prev_yaw).abs();
+            max_step = max_step.max(step);
+            prev_yaw = att.yaw;
+            if f.kf_mag_aligning() {
+                aligning_started = true;
+            } else if aligning_started && !align_done {
+                align_done = true;
+                done_t = t;
+            }
+        }
+        assert!(
+            aligning_started,
+            "1 s 质量门放行后应进入对齐（首帧带偏 90°）"
+        );
+        assert!(
+            align_done,
+            "磁航向相对锁存目标漂移 20°（>8°、<30°）期间对齐不得被暂停卡死，应照常完成"
+        );
+        assert!(
+            done_t < 3.0,
+            "对齐应在放行后不久（~1.2 s 内）完成，实际 {} s",
+            done_t
+        );
+        assert!(
+            max_step <= 2.0 + 0.5,
+            "对齐期间单拍 Yaw 步长应 ≤2.5°（对齐 2° + 转动传播 0.25°/拍），实际最大 {}°",
+            max_step
+        );
+    }
+
+    /// 评审三轮整改回归（评论 8061636311 第 5 条）：磁质量门拒绝一段
+    /// 时间后恢复，恢复时估计 Yaw 与稳定磁航向相差超过 25° 的场景下，
+    /// 1 s 窗口结算不得以「分歧未回落」为由再次拒绝——分歧本来就要靠
+    /// 继续融合磁观测才能收小，把「还没追上」当拒绝理由会把恢复切断在
+    /// 第一个窗口结算（PX4 落地段 40.72 s 起 kf_mag_rate_ok=0，Yaw 停在
+    /// -12.6°，落地段 RMSE 24.37° > 16.30° 的根因）。慢拖防护仍由变化率
+    /// 窗口承担：恢复后磁航向稳定、窗口率一致，必须放行并继续收敛。
+    /// 场景：静止 90° 锚定/对齐 → 1.5 s 质量门拒绝（模长超限硬拒），期间
+    /// 机体真实 30°/s 转动而陀螺欠报（前 0.5 s 报 15°/s、后 1 s z 通道
+    /// 冻结报 0——标度误差/通道失效，物理常见），估计 Yaw 纯陀螺推演
+    /// 停在 ~97.5°，真实航向 135° → 恢复时分歧 ≥30° > 25°；磁恢复
+    /// （航向稳定 135°）后：①窗口结算只看变化率一致性，不再拒绝；
+    /// ②Yaw 继续收敛到磁航向。
+    #[test]
+    fn kalman_mag_resume_after_quality_gap_converges_despite_25deg_divergence() {
+        let dt = 1.0f32 / 400.0;
+        let yaw0 = 90.0f32;
+        let true_rate = 30.0f32; // 拒绝期间真实转速（°/s）
+        let reject_sec = 1.5f32;
+        let yaw1 = yaw0 + true_rate * reject_sec; // 135°
+        let mut f = Filter::new(kalman_cfg());
+        let mut s = ImuSample {
+            accel: Vec3::new(0.0, 0.0, G_STD),
+            gyro: Vec3::ZERO,
+            mag: static_mag_at_yaw(yaw0),
+            temperature: 25.0,
+            timestamp_us: 0,
+        };
+        f.init_with_accel(&s);
+        // 阶段 1：静止 2 s 锚定/对齐（±1 LSB 抖动防 Stale 假拒）
+        for i in 0..8000u64 {
+            let j = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let m = static_mag_at_yaw(yaw0);
+            s.mag = Vec3::new(m.x + j, m.y, m.z);
+            s.timestamp_us = (i as f32 * 1e6 * dt) as u64;
+            f.update(&s, dt);
+        }
+        assert!(f.kf_mag_ref_valid(), "2 s 静止后磁参考应已锚定");
+        // 阶段 2：1.5 s 质量门拒绝（~283 µT > 220 µT 硬拒）+ 真实转动
+        // 30°/s、陀螺欠报（前 0.5 s 报 15°/s，后 1 s 报 0）。拒绝期间纯
+        // 陀螺推演，欠报量全部转为恢复分歧。
+        let mut est_yaw_end = 0.0f32;
+        for i in 0..(reject_sec * 4000.0) as u64 {
+            let t = 2.0 + i as f32 * dt;
+            let m = static_mag_at_yaw(yaw0);
+            s.mag = Vec3::new(m.x * 6.0, m.y * 6.0, m.z * 6.0);
+            s.gyro = if t < 2.5 {
+                Vec3::new(0.0, 0.0, 15.0)
+            } else {
+                Vec3::ZERO
+            };
+            s.timestamp_us = (t * 1e6) as u64;
+            let att = f.update(&s, dt);
+            est_yaw_end = att.yaw;
+        }
+        let div = wrap_yaw_deg(yaw1 - est_yaw_end).abs();
+        assert!(
+            div > 25.0 && div < 80.0,
+            "构造的恢复分歧应 ~30°+，实际 {}°（恢复前 est Yaw {}°）",
+            div,
+            est_yaw_end
+        );
+        // 阶段 3：磁恢复（航向稳定 135°，±1 LSB 抖动防 Stale），机体静止。
+        // 恢复后第一个 1 s 窗口结算约在 ~4.5 s。
+        let mut rejected_after_settle = false;
+        let mut max_err = 0.0f32;
+        for i in 0..16000u64 {
+            let t = 3.5 + i as f32 * dt;
+            let j = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let m = static_mag_at_yaw(yaw1);
+            s.mag = Vec3::new(m.x + j, m.y, m.z);
+            s.gyro = Vec3::ZERO;
+            s.timestamp_us = (t * 1e6) as u64;
+            let att = f.update(&s, dt);
+            // 结算后（恢复 1.5 s 边界余量）不得再进入一致性拒绝
+            if t > 5.0 && !f.kf_mag_rate_ok() {
+                rejected_after_settle = true;
+            }
+            if t > 6.5 {
+                let err = wrap_yaw_deg(att.yaw - yaw1).abs();
+                max_err = max_err.max(err);
+            }
+        }
+        assert!(
+            !rejected_after_settle,
+            "恢复后窗口率一致（磁航向稳定、机体静止），1 s 结算不得再次拒绝"
+        );
+        assert!(
+            max_err < 8.0,
+            "恢复分歧 ~30°+ 应靠继续融合磁观测收敛到 135°，实际峰值误差 {}°",
+            max_err
+        );
     }
 }
 
