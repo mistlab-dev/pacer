@@ -1375,13 +1375,17 @@ mod tests {
             let _ = c.step(lost, DT);
         }
         // B 相：放平工况——25° 倾斜、ToF 冻结（est.vz 回落到判据以下）、
-        // 油门仍低（z 高于锁存目标，位置环继续要下沉）。
+        // 油门仍低（z 高于锁存目标，位置环继续要下沉）。accel.z 按 25°
+        // 静力学一致取 g·cos25° 再略减（倾斜期竖直推力分量不足、机身
+        // 微沉，est.vz ≤ 0 < 判据），保证 B 相 est.vz 明确低于刹车判据。
         let mut seen = false;
         let mut max_span = 0.0f32;
         for _ in 0..((1.5 / DT) as usize) {
             let mut s2 = level_sample();
-            // 倾斜 25°：accel.x = −g·sin25° ≈ −4.15（放平修正量大）
+            // 倾斜 25°：accel.x = −g·sin25° ≈ −4.15（放平修正量大），
+            // accel.z = g·cos25° ≈ 8.89 − 0.4（静力学一致 + 放平期微沉）
             s2.accel.x = -crate::altitude::G * 0.422_618_3;
+            s2.accel.z = crate::altitude::G * 0.906_307_8 - 0.4;
             let lost = TickInput {
                 sample: Some(s2),
                 rc: fly_pose(),
