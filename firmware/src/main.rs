@@ -32,6 +32,7 @@ use pacer_core::flight::{status_led_on, ArmRejectReason, ArmResult, FlightState}
 #[allow(unused_imports)]
 use pacer_core::battery::{voltage_to_status, BatteryStatus};
 use pacer_core::bias_store::{BiasRecord, BIAS_RECORD_SIZE};
+use pacer_core::mag_calib::MagHardIronCalib;
 use pacer_core::bootlog::{
     bootlog_encode, bootlog_full, bootlog_next_write_slot, bootlog_scan, fail_reason_name,
     hardfault_data, periph_name, stage_name, KIND_HARDFAULT, KIND_PANIC, KIND_PERIPH_FAIL,
@@ -86,7 +87,8 @@ const STATUS_EVERY: u32 = 400; // ~1s @400Hz
 const LED_TICK: u32 = config::CFG_CONTROL_HZ / 10; // 10Hz
 
 /* ---- IMU 零偏持久化 ----
- * 记录格式见 pacer-core::bias_store (magic + version + gyro/accel bias + CRC32, 36B)。
+ * 记录格式见 pacer-core::bias_store (magic + version + flags + gyro/accel/mag
+ * bias + CRC32, 48B; 旧 v1 记录 36B, 上电兼容解码)。
  * 存放位置: flash bank2 起始扇区 (0x0810_0000, H743 dual-bank 时);
  * 单 bank 配置则退回 bank1 末扇区 (0x081E_0000, memory.x 已把该扇区从链接分配中排除)。
  * 两个位置都远离程序区。上电读回 CRC 校验通过 → 跳过静态标定。
@@ -115,6 +117,8 @@ fn bias_flash_save(
 }
 
 /// 从 flash 读回零偏记录 (magic/version/CRC 校验, 失败返回 None)
+/// #63：按 v2 的 48 字节读；旧 v1 记录在扇区里只有 36 字节有效、
+/// 后面是擦除态 0xFF，decode 的 v1 分支只看前 36 字节，不受影响。
 fn bias_flash_load(
     bank: &stm32h7xx_hal::flash::LockedFlashBank,
     offset: usize,
@@ -1541,6 +1545,9 @@ mod app {
         delay: BusyDelay,
         bias_off: usize,
         bias_sec: u8,
+        /// #63：`calib mag` 非阻塞采集状态（None=未在采集）。
+        /// CLI start 置 Some，主循环每拍累计，stop/cancel 处理后回 None。
+        mag_calib: Option<MagHardIronCalib>,
     }
 
 
@@ -2029,6 +2036,10 @@ mod app {
         // 有效记录: 直接加载, 免去上电静置标定
         imu.set_gyro_bias(&rec.gyro);
         imu.set_accel_bias(&rec.accel);
+        // #63：v2 记录带磁偏置且有效时一并恢复（v1 记录 mag_valid=false，保持 0）
+        if rec.mag_valid {
+            imu.set_mag_offset(&rec.mag_offset);
+        }
         cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL LOADED\r\n");
     } else {
         // 无有效记录: 常规上电标定 (需静置 ~2.5s) 并立即落盘
@@ -2047,7 +2058,8 @@ mod app {
             };
             boot_fail_wait(PERIPH_IMU_CAL, 8, code, "");
         }
-        let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
+        // #63：带上当前磁偏置（新标定时通常为 0，保持口径一致）
+        let rec = BiasRecord::with_mag(imu.gyro_bias(), imu.accel_bias(), imu.mag_offset());
         let _ = bias_flash_save(&mut bias_bank, bias_off, bias_sec, &rec);
         cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
     }
@@ -2341,6 +2353,8 @@ mod app {
             delay,
             bias_off,
             bias_sec,
+            // #63：磁硬铁校准采集状态（CLI start 置 Some，主循环每拍累计）
+            mag_calib: None,
         },
     )
     }
@@ -2398,6 +2412,7 @@ mod app {
             delay,
             bias_off: bias_off_ref,
             bias_sec: bias_sec_ref,
+            mag_calib,
         } = ctx.local;
         // 标量状态取拷贝, 任务尾部写回; 其余资源直接用引用绑定
         let mut tick: u32 = *tick_ref;
@@ -2462,7 +2477,7 @@ mod app {
                     let line: &str = line.as_str();
                     match cli::parse(line) {
                         Some(CliCmd::Help) => cli_tx.push_str(
-                            "\r\nCommands: help status sysinfo imu gps pos mag magtest dbg dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\n> ",
+                            "\r\nCommands: help status sysinfo imu gps pos mag magtest dbg dump log pid set reset confirm mode motor telem scan bias calib config reboot\r\ncalib mag [start|stop|cancel] = magnetometer hard-iron calib (non-blocking, rotate slowly around all axes)\r\nbias mag [x|y|z <v>|reset] = magnetometer offset (LSB)\r\n> ",
                         ),
                         Some(CliCmd::Status) => {
                             let a = ctrl.filter.attitude();
@@ -3024,12 +3039,22 @@ mod app {
                                     // 查询
                                     let g = imu.gyro_bias();
                                     let a = imu.accel_bias();
-                                    let mut s = String::<160>::new();
-                                    let _ = write!(
-                                        s,
-                                        "\r\nIMU bias:\r\n  gyro : x={:.3} y={:.3} z={:.3}\r\n  accel: x={:.3} y={:.3} z={:.3}\r\n> ",
-                                        g.x, g.y, g.z, a.x, a.y, a.z
-                                    );
+                                    let mut s = String::<192>::new();
+                                    // #63：bias mag 查询单侧磁偏置；其他查询保持原格式
+                                    if sensor == Some(BiasSensor::Mag) {
+                                        let m = imu.mag_offset();
+                                        let _ = write!(
+                                            s,
+                                            "\r\nIMU bias mag: x={:.1} y={:.1} z={:.1} (LSB)\r\n> ",
+                                            m.x, m.y, m.z
+                                        );
+                                    } else {
+                                        let _ = write!(
+                                            s,
+                                            "\r\nIMU bias:\r\n  gyro : x={:.3} y={:.3} z={:.3}\r\n  accel: x={:.3} y={:.3} z={:.3}\r\n> ",
+                                            g.x, g.y, g.z, a.x, a.y, a.z
+                                        );
+                                    }
                                     cli_tx.push_str(s.as_str());
                                 }
                                 (Some(bs), Some(ax)) => {
@@ -3040,6 +3065,7 @@ mod app {
                                     let (label, cur) = match bs {
                                         BiasSensor::Gyro => ("gyro", imu.gyro_bias()),
                                         BiasSensor::Accel => ("accel", imu.accel_bias()),
+                                        BiasSensor::Mag => ("mag", imu.mag_offset()),
                                     };
                                     let mut nb = cur;
                                     match ax {
@@ -3050,10 +3076,16 @@ mod app {
                                     match bs {
                                         BiasSensor::Gyro => imu.set_gyro_bias(&nb),
                                         BiasSensor::Accel => imu.set_accel_bias(&nb),
+                                        BiasSensor::Mag => imu.set_mag_offset(&nb),
                                     }
                                     // 立即持久化 (flash 坏/写失败只影响下次上电, 不影响本次)
                                     // bias_bank 在 Shared（flash_worker 也要用），lock 访问
-                                    let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
+                                    // #63：带上当前磁偏置，避免写 gyro/accel 时把磁偏置抹掉
+                                    let rec = BiasRecord::with_mag(
+                                        imu.gyro_bias(),
+                                        imu.accel_bias(),
+                                        imu.mag_offset(),
+                                    );
                                     let sv = ctx.shared.bias_bank.lock(|b| {
                                         b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
                                     });
@@ -3080,7 +3112,12 @@ mod app {
                                 match r {
                                     Ok(()) => {
                                         // bias_bank 在 Shared（flash_worker 也要用），lock 访问
-                                        let rec = BiasRecord::new(imu.gyro_bias(), imu.accel_bias());
+                                        // #63：带上当前磁偏置，避免标定 gyro/accel 时把磁偏置抹掉
+                                        let rec = BiasRecord::with_mag(
+                                            imu.gyro_bias(),
+                                            imu.accel_bias(),
+                                            imu.mag_offset(),
+                                        );
                                         let sv = ctx.shared.bias_bank.lock(|b| {
                                             b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
                                         });
@@ -3090,6 +3127,112 @@ mod app {
                                         cli_tx.push_str(s.as_str());
                                     }
                                     Err(_) => cli_tx.push_str("[ERR] calib failed (IMU read err)\r\n> "),
+                                }
+                            }
+                        }
+                        Some(CliCmd::BiasMagReset) => {
+                            // #63：bias mag reset — 清除磁偏置（置 0、标记
+                            // 无效）并保存；保存记录保留当前 gyro/accel 零偏
+                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                                cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
+                            } else {
+                                imu.set_mag_offset(&pacer_core::imu_types::Vec3::ZERO);
+                                let rec = BiasRecord::with_mag(
+                                    imu.gyro_bias(),
+                                    imu.accel_bias(),
+                                    imu.mag_offset(),
+                                );
+                                let sv = ctx.shared.bias_bank.lock(|b| {
+                                    b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
+                                });
+                                let mut s = String::<80>::new();
+                                let _ = write!(s, "\r\n[OK] mag bias cleared{}\r\n> ",
+                                    if sv { " (saved)" } else { " (flash save FAILED)" });
+                                cli_tx.push_str(s.as_str());
+                            }
+                        }
+                        Some(CliCmd::CalibMag { action }) => {
+                            // #63：calib mag — 非阻塞采集（不在 CLI 处理里循环
+                            // 采样，400Hz 主循环每拍累计），开始/结束都经
+                            // maintenance_allowed() 门控
+                            match action {
+                                cli::MagCalibAction::Start => {
+                                    if maintenance_allowed(ctrl.flight.state).is_err() {
+                                        cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
+                                    } else if !imu_ok {
+                                        cli_tx.push_str("\r\n[ERR] no IMU\r\n> ");
+                                    } else if !imu.mag_present() {
+                                        cli_tx.push_str("\r\n[ERR] no magnetometer\r\n> ");
+                                    } else if mag_calib.is_some() {
+                                        cli_tx.push_str("\r\n[ERR] mag calib already running (stop or cancel first)\r\n> ");
+                                    } else {
+                                        *mag_calib = Some(MagHardIronCalib::new());
+                                        cli_tx.push_str("\r\n[OK] mag calib started, rotate slowly around all three axes\r\n> ");
+                                    }
+                                }
+                                cli::MagCalibAction::Stop => {
+                                    match mag_calib.take() {
+                                        None => {
+                                            cli_tx.push_str("\r\n[ERR] mag calib not running\r\n> ");
+                                        }
+                                        Some(c) => {
+                                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                                                cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
+                                            } else {
+                                                match c.finish() {
+                                                    Err(e) => {
+                                                        let reason = match e {
+                                                            pacer_core::mag_calib::MagCalibFail::TooShort => {
+                                                                "too short (<10s)"
+                                                            }
+                                                            pacer_core::mag_calib::MagCalibFail::TooFewSamples => {
+                                                                "too few samples (<1000)"
+                                                            }
+                                                            pacer_core::mag_calib::MagCalibFail::SpanTooSmall => {
+                                                                "axis span <200 LSB (rotate all three axes)"
+                                                            }
+                                                        };
+                                                        let mut s = String::<96>::new();
+                                                        let _ = write!(
+                                                            s,
+                                                            "\r\n[ERR] mag calib failed: {}\r\n> ",
+                                                            reason
+                                                        );
+                                                        cli_tx.push_str(s.as_str());
+                                                        // 失败保留原偏置（未 set_mag_offset）
+                                                    }
+                                                    Ok(off) => {
+                                                        imu.set_mag_offset(&off);
+                                                        // 保存含磁偏置的 v2 记录（带当前 gyro/accel 零偏）
+                                                        let rec = BiasRecord::with_mag(
+                                                            imu.gyro_bias(),
+                                                            imu.accel_bias(),
+                                                            imu.mag_offset(),
+                                                        );
+                                                        let sv = ctx.shared.bias_bank.lock(|b| {
+                                                            b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
+                                                        });
+                                                        let mut s = String::<96>::new();
+                                                        let _ = write!(
+                                                            s,
+                                                            "\r\n[OK] mag calib offset x={:.1} y={:.1} z={:.1}{}\r\n> ",
+                                                            off.x, off.y, off.z,
+                                                            if sv { " (saved)" } else { " (flash save FAILED)" }
+                                                        );
+                                                        cli_tx.push_str(s.as_str());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                cli::MagCalibAction::Cancel => {
+                                    // 放弃本次采集，不改已有偏置
+                                    if mag_calib.take().is_some() {
+                                        cli_tx.push_str("\r\n[OK] mag calib cancelled\r\n> ");
+                                    } else {
+                                        cli_tx.push_str("\r\n[ERR] mag calib not running\r\n> ");
+                                    }
                                 }
                             }
                         }
@@ -3307,6 +3450,24 @@ mod app {
                     cli_tx.push_str("PACER IMU STALE\r\n");
                 }
                 sample = Some(s);
+                // #63：磁硬铁校准采集——在控制拍已有的 imu.read() 结果上
+                // 累计**映射后、未减偏置**的三轴 min/max（read() 输出已减
+                // 偏置，映射后未减偏置值 = 输出 + mag_offset）与有效样本数
+                // （ST1 DRDY=1 且 ST2 HOFL=0）。非阻塞，CLI 仍可正常响应。
+                if let Some(c) = mag_calib.as_mut() {
+                    let (st1, st2) = imu.mag_st1_st2();
+                    let valid = st1 & 0x01 != 0 && st2 & 0x08 == 0;
+                    let off = imu.mag_offset();
+                    c.push(
+                        pacer_core::imu_types::Vec3::new(
+                            s.mag.x + off.x,
+                            s.mag.y + off.y,
+                            s.mag.z + off.z,
+                        ),
+                        valid,
+                        1.0 / config::CFG_CONTROL_HZ as f32,
+                    );
+                }
                 // #调试：融合姿态角自动上报（节流）。原始 accel/gyro/mag 不上串口，
                 // 避免 400Hz 原始帧把 115200 刷爆；角度取滤波输出而非原始样本。
                 // #53：$PDBG 调试帧开启时不再输出 ATT 行（R/P/Y 已含在

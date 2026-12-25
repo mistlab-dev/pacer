@@ -65,6 +65,12 @@ pub enum CliCmd {
     Calib {
         sensor: CalibSensor,
     },
+    /// #63：磁力计硬铁校准 (非阻塞采集，start/stop/cancel)
+    CalibMag {
+        action: MagCalibAction,
+    },
+    /// #63：`bias mag reset` — 清除磁偏置 (置 0、标记无效) 并保存
+    BiasMagReset,
     /// 运行时参数: None=查询全部, Some(None)=列出可写项, Some(Some(k,v))=设置
     Config {
         action: ConfigAction,
@@ -117,12 +123,25 @@ pub enum PosAction {
 pub enum BiasSensor {
     Gyro,
     Accel,
+    /// #63：磁硬铁偏置（`bias mag`）
+    Mag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalibSensor {
     Gyro,
     Accel,
+}
+
+/// #63：`calib mag` 子动作
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MagCalibAction {
+    /// `calib mag`（无参数）/ `calib mag start` — 开始采集
+    Start,
+    /// `calib mag stop` — 结束采集，判定并保存
+    Stop,
+    /// `calib mag cancel` — 放弃本次采集，不改已有偏置
+    Cancel,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -370,12 +389,25 @@ pub fn parse(line: &str) -> Option<CliCmd> {
                         axis: None,
                         value: 0.0,
                     }),
+                    // #63：bias mag 查询；reset 在 len==2 优先于查询歧义
+                    "mag" => Some(CliCmd::Bias {
+                        sensor: Some(BiasSensor::Mag),
+                        axis: None,
+                        value: 0.0,
+                    }),
+                    _ => None,
+                },
+                3 => match (argv[1], argv[2]) {
+                    // #63：bias mag reset — 清除磁偏置并保存
+                    ("mag", "reset") => Some(CliCmd::BiasMagReset),
                     _ => None,
                 },
                 4 => {
                     let sensor = match argv[1] {
                         "gyro" => BiasSensor::Gyro,
                         "accel" => BiasSensor::Accel,
+                        // #63：bias mag x|y|z <v> 手动设置单轴磁偏置
+                        "mag" => BiasSensor::Mag,
                         _ => return None,
                     };
                     let axis = match argv[2] {
@@ -405,6 +437,20 @@ pub fn parse(line: &str) -> Option<CliCmd> {
                 "accel" => Some(CliCmd::Calib {
                     sensor: CalibSensor::Accel,
                 }),
+                // #63：calib mag [start|stop|cancel]——非阻塞采集
+                "mag" => {
+                    let action = match argv.len() {
+                        2 => MagCalibAction::Start,
+                        3 => match argv[2] {
+                            "start" => MagCalibAction::Start,
+                            "stop" => MagCalibAction::Stop,
+                            "cancel" => MagCalibAction::Cancel,
+                            _ => return None,
+                        },
+                        _ => return None,
+                    };
+                    Some(CliCmd::CalibMag { action })
+                }
                 _ => None,
             }
         }
@@ -718,9 +764,23 @@ mod tests {
                 value: -0.12
             })
         );
-        assert!(parse("bias mag").is_none());
+        assert_eq!(
+            parse("bias mag z 12.5"),
+            Some(CliCmd::Bias {
+                sensor: Some(BiasSensor::Mag),
+                axis: Some(Axis::Yaw),
+                value: 12.5
+            })
+        );
+        // #63：bias mag reset
+        assert_eq!(parse("bias mag reset"), Some(CliCmd::BiasMagReset));
         assert!(parse("bias gyro x").is_none());
         assert!(parse("bias gyro x abc").is_none());
+        // #63：bias mag 非法形式
+        assert!(parse("bias mag w 1").is_none());
+        assert!(parse("bias mag x").is_none());
+        assert!(parse("bias mag foo").is_none());
+        assert!(parse("bias mag x 1 y 2").is_none());
 
         assert_eq!(
             parse("calib gyro"),
@@ -735,7 +795,34 @@ mod tests {
             })
         );
         assert!(parse("calib").is_none());
-        assert!(parse("calib mag").is_none());
+        // #63：calib mag [start|stop|cancel]
+        assert_eq!(
+            parse("calib mag"),
+            Some(CliCmd::CalibMag {
+                action: MagCalibAction::Start
+            })
+        );
+        assert_eq!(
+            parse("calib mag start"),
+            Some(CliCmd::CalibMag {
+                action: MagCalibAction::Start
+            })
+        );
+        assert_eq!(
+            parse("calib mag stop"),
+            Some(CliCmd::CalibMag {
+                action: MagCalibAction::Stop
+            })
+        );
+        assert_eq!(
+            parse("calib mag cancel"),
+            Some(CliCmd::CalibMag {
+                action: MagCalibAction::Cancel
+            })
+        );
+        assert!(parse("calib mag foo").is_none());
+        assert!(parse("calib mag stop extra").is_none());
+        assert!(parse("calib magfoo").is_none());
 
         assert_eq!(parse("config"), Some(CliCmd::Config { action: ConfigAction::Show }));
         assert_eq!(parse("config list"), Some(CliCmd::Config { action: ConfigAction::List }));
