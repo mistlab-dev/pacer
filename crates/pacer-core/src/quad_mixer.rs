@@ -129,18 +129,23 @@ impl QuadMixer {
          *            比例缩放 Roll/Pitch（方向不变），再整体平移油门。
          *
          * 低端上抬限幅：整体平移向下（高端饱和）完整执行三步策略；整体
-         * 平移向上（低端饱和）时，单次上抬量被 LIFT_CAP 限幅——上抬量
-         * 超限后仍按 LIFT_CAP 平移，残余低于 lo 的那几路由末尾容差 clamp
-         * 收口（等效"部分脱饱和"，差动保留大部分）。限幅条件只看上抬量
-         * 本身，与校正量大小无关：只要有一路超 [lo, hi] 就执行三步策略。
-         * 目的：失联等待等无机动工况下姿态校正量噪声尾部可使某一路触底，
-         * 三步脱饱和把四路同加 LIFT_D，平均推力显著高于既有逐路 clamp，
-         * 360s 有读数定高在刹车段被顶出 ToF 量程后持续爬升
-         * （lostlink_wait_* 阻尼关 0/8，LIFT_D 实测 ~0.3–0.4）。限幅后
-         * 单拍平均推力扰动 ≤ LIFT_CAP，定高 PI 可压住；正常机动饱和工况
-         * （议题单测与复验 6 组输入，低端上抬最大 ~0.17）不受限幅影响，
-         * 差动完整保留。 */
-        const LIFT_CAP: f32 = 0.20;
+         * 平移向上（低端饱和）时，单次上抬量按 LIFT_CAP = clamp(
+         * throttle_hover − throttle, 0, LIFT_CAP_MAX) 限幅——上抬量超限后
+         * 仍按限幅值平移，残余低于 lo 的那几路由末尾容差 clamp 收口
+         * （等效"部分脱饱和"，差动保留大部分）。限幅条件只看油门相对
+         * 悬停点的位置，与校正量大小无关：只要有一路超 [lo, hi] 就执行
+         * 三步策略。动机：失联等待定高的杀手是悬停点附近的低触底——
+         * 等待期悬停/救援脉冲（thr ≈ hover ± 0.02）下，姿态校正噪声尾部
+         * 使某一路触底，三步脱饱和把四路同加 LIFT_D，救援下行脉冲
+         * （−0.02）被 LIFT_D 顶掉，净爬升棘轮把 360s 有读数定高顶出 ToF
+         * 量程后锁定油门持续爬升（lostlink_wait_* 阻尼关 0/8，实测峰
+         * 471m/36m）；油门贴悬停时上抬窗口趋近 0，等待期行为与逐路
+         * clamp 一致。刹车段（thr ≈ lo）允许上抬至 LIFT_CAP_MAX=0.20，
+         * 平均推力扰动 ≤ (0.05+0.20−hover)·THRUST_ACCEL，定高 PI 可压住。
+         * 复验 6 组输入（thr 0.05–0.98，低端上抬最大 ~0.17 ≤ 0.20）差动
+         * 完整保留。 */
+        const LIFT_CAP_MAX: f32 = 0.20;
+        let lift_cap = (self.cfg.throttle_hover - throttle).clamp(0.0, LIFT_CAP_MAX);
         let lo = self.cfg.throttle_min;
         let hi = self.cfg.throttle_max;
         let range = hi - lo;
@@ -200,11 +205,12 @@ impl QuadMixer {
                 }
             }
             /* 整体平移油门入 [lo, hi]：跨度已 ≤ R，一次平移即可。
-             * 低端上抬被 LIFT_CAP 限幅（见上方注释）；高端下移不限。 */
+             * 低端上抬按 lift_cap 限幅（悬停点附近窗口趋 0，见上方注释）；
+             * 高端下移不限。 */
             let mn = m.iter().copied().fold(f32::INFINITY, f32::min);
             let mx = m.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             if mn < lo {
-                let d = (lo - mn).min(LIFT_CAP);
+                let d = (lo - mn).min(lift_cap);
                 for v in m.iter_mut() {
                     *v += d;
                 }
