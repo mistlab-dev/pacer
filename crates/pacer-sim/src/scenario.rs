@@ -2092,11 +2092,25 @@ pub fn mag_quality() -> Report {
     let interf_att_dev = (ri.last.attitude.roll.abs())
         .max(ri.last.attitude.pitch.abs());
 
-    // 未校准偏置：模长被顶出带外 → 不融合
+    // 未校准偏置：模长被顶出带外。#62 后模长 ~155 µT 落在软门限带
+    // (90,220] → Degraded 降权弱融合（不再硬拒收）：融合标记进行，但
+    // 参考未锚定前降权样本不锚定不注入（filter.rs #62 规则），Yaw 保持
+    // init 值不随时间增长。首帧 init 用偏置磁航向带偏 ~14.5° 属既有
+    // 行为（首帧磁航向初始化语义，#61 已有，不在本议题范围）。
     let mut rb = Rig::new();
     rb.plant.set_attitude(0.0, 0.0);
     rb.mag_mode = MagInject::Bias;
-    rb.run(2.0, fly_pose(), true, bat_ok());
+    let bias_yaw_drift;
+    {
+        rb.tick(fly_pose(), true, bat_ok());
+        let yaw0 = rb.last.attitude.yaw; // 首帧 init 后的基线（init 带偏属既有行为）
+        let mut max_abs_yaw = 0.0f32;
+        for _ in 0..799 {
+            rb.tick(fly_pose(), true, bat_ok());
+            max_abs_yaw = max_abs_yaw.max((rb.last.attitude.yaw - yaw0).abs());
+        }
+        bias_yaw_drift = max_abs_yaw;
+    }
     let fused_bias = rb.ctrl.filter.mag_fused();
     let bias_att_dev = (rb.last.attitude.roll.abs())
         .max(rb.last.attitude.pitch.abs());
@@ -2140,7 +2154,8 @@ pub fn mag_quality() -> Report {
         && roll_est < 2.0
         && pitch_est < 2.0
         && !fused_interf
-        && !fused_bias
+        && fused_bias
+        && bias_yaw_drift < 0.1
         && !fused_stuck
         && rejects_outlier > 0
         && !fused_outlier
@@ -2154,9 +2169,9 @@ pub fn mag_quality() -> Report {
         name: "mag_quality",
         ok,
         detail: format!(
-            "正常地磁融合={} yaw={:.1}° R/P估计 {:.2}/{:.2}° | 干扰融合={} 姿态偏差{:.2}° | 偏置融合={} 姿态偏差{:.2}° | 卡死融合={} 姿态偏差{:.2}° | 野值拒绝{}拍(重复野值下融合={}) | 恢复后重新融合={} 单拍最大yaw步长 {:.2}°",
+            "正常地磁融合={} yaw={:.1}° R/P估计 {:.2}/{:.2}° | 干扰融合={} 姿态偏差{:.2}° | 偏置降权融合={} yaw漂移{:.2}° | 卡死融合={} 姿态偏差{:.2}° | 野值拒绝{}拍(重复野值下融合={}) | 恢复后重新融合={} 单拍最大yaw步长 {:.2}°",
             fused_normal, yaw_normal, roll_est, pitch_est, fused_interf, interf_att_dev,
-            fused_bias, bias_att_dev, fused_stuck, stuck_att_dev,
+            fused_bias, bias_yaw_drift, fused_stuck, stuck_att_dev,
             rejects_outlier, fused_outlier, !refused, max_yaw_step
         ),
         frames: r.frames,

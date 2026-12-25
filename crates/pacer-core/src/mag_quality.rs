@@ -31,6 +31,9 @@ use crate::math_util::sqrtf;
 pub enum MagStatus {
     /// 质量可信，允许磁融合
     Ok,
+    /// 降权可信：模长在软门限带内（无卡死/突变），允许磁融合但
+    /// 观测噪声按模长放大（filter.rs 弱融合，issue #62）
+    Degraded,
     /// 本拍被拒：模长出带（含未校准偏置顶出带外 / 强干扰改模长）
     NormRange,
     /// 本拍被拒：相邻样本模长突变（电机电流阶跃/电源浪涌）
@@ -55,6 +58,13 @@ pub struct MagQualityConfig {
     /// （~25 µT）仍在带内（偏置用方向偏离另查）；再大基本是电机/电源
     /// 强干扰。
     pub norm_max_ut: f32,
+    /// 降权软门限上限（µT）。模长在 (norm_max_ut, norm_soft_max_ut] 且
+    /// 无卡死/突变时判 Degraded：允许进入磁融合但观测噪声按模长放大
+    /// （90 µT 时 k=1，220 µT 时 k=10，filter.rs）。取 220：PX4 真机
+    /// 回归运动段电机磁干扰模长 138~206 µT（issue #62），覆盖最大值
+    /// 留裕量；方向被干扰带偏的部分由弱融合低权重 + dyaw 门控兜住。
+    /// 超过 220 µT 属强异常尖峰，仍然硬拒收。
+    pub norm_soft_max_ut: f32,
     /// 相邻样本模长突变阈值（µT）。400Hz 下相邻两拍；电机 PWM 电流
     /// 阶跃在磁计上表现为毫秒级模长跳变（实测常见 >20 µT 级），正常
     /// 地磁 + 真实机动变化远小于此。留 15 µT 裕量。
@@ -77,6 +87,7 @@ impl Default for MagQualityConfig {
             ut_per_lsb: 0.15,
             norm_min_ut: 20.0,
             norm_max_ut: 90.0,
+            norm_soft_max_ut: 220.0,
             jump_ut: 15.0,
             stale_sec: 2.0,
             reacquire_sec: 1.0,
@@ -140,6 +151,13 @@ impl MagQuality {
         self.accepted
     }
 
+    /// 本拍是否为降权可信（Degraded）：模长在软门限带内且无卡死/突变。
+    /// 上层据此弱融合（观测噪声按模长放大）并禁止其锚定世界磁参考。
+    /// 仅在 ok()==true 且本拍瞬时应答为降权带时为 true。
+    pub fn degraded(&self) -> bool {
+        self.accepted && self.status == MagStatus::Degraded
+    }
+
     /// 累计被拒拍数（诊断可见）
     pub fn reject_count(&self) -> u32 {
         self.reject_count
@@ -200,17 +218,26 @@ impl MagQuality {
 
         let instant_ok =
             norm_ut >= self.cfg.norm_min_ut && norm_ut <= self.cfg.norm_max_ut;
+        // 降权带：(norm_max_ut, norm_soft_max_ut]，卡死/突变检查同样有效
+        //（强异常尖峰 > norm_soft_max_ut 或模长跳变仍硬拒收，issue #62）
+        let instant_degraded = !instant_ok
+            && norm_ut > self.cfg.norm_max_ut
+            && norm_ut <= self.cfg.norm_soft_max_ut;
 
-        let tick_ok = instant_ok && !stuck && !jumped;
+        let tick_ok = (instant_ok || instant_degraded) && !stuck && !jumped;
 
-        self.status = if !instant_ok {
-            MagStatus::NormRange
-        } else if stuck {
+        // status 判定顺序（与旧版一致：卡死/突变优先于质量档位——
+        // 卡死的正常模长数据必须仍然判 Stale 拒收，不能被 Ok 短路）
+        self.status = if stuck {
             MagStatus::Stale
         } else if jumped {
             MagStatus::Jump
-        } else {
+        } else if instant_ok {
             MagStatus::Ok
+        } else if instant_degraded {
+            MagStatus::Degraded
+        } else {
+            MagStatus::NormRange
         };
 
         if tick_ok {
@@ -277,15 +304,16 @@ mod tests {
         assert!(!q.push(mag, DT), "恢复第一拍不得直接跳过重融合窗口");
     }
 
-    /// 未校准偏置把模长顶出带外 → 拒绝融合
+    /// 未校准偏置把模长顶出带外 → 拒绝融合；强异常（> 软门限）仍硬拒收；
+    /// 软门限带内降权可信（Degraded，允许融合，#62）
     #[test]
     fn out_of_range_norm_rejected() {
         let mut q = MagQuality::new(MagQualityConfig::default());
-        // 1000 LSB ≈ 150 µT：远超强干扰带（正常 25~65 + 硬铁也到不了 90）
-        let mag = Vec3::new(1000.0, 0.0, 0.0);
+        // 2000 LSB ≈ 300 µT：超过软门限 220 µT，强异常尖峰仍硬拒收
+        let mag = Vec3::new(2000.0, 0.0, 0.0);
         for _ in 0..600 {
             let ok = q.push(mag, DT);
-            assert!(!ok, "超带模长不得进入磁融合");
+            assert!(!ok, "超软门限强异常不得进入磁融合");
         }
         assert_eq!(q.status(), MagStatus::NormRange);
         // 模长偏小（近零背景 + 负偏置抵消）
@@ -294,6 +322,59 @@ mod tests {
         for _ in 0..600 {
             assert!(!q2.push(mag_small, DT), "偏小模长不得进入磁融合");
         }
+    }
+
+    /// 软门限带（90, 220] µT 且无卡死/突变 → Degraded 降权可信（#62）：
+    /// 允许进入融合但本拍状态为降权（上层弱融合 + 禁止锚定磁参考）
+    #[test]
+    fn soft_band_norm_is_degraded() {
+        let mut q = MagQuality::new(MagQualityConfig::default());
+        // 1160 LSB ≈ 174 µT：PX4 回归运动段电机磁干扰模长均值，落在软门限带。
+        // 从上电起恒定喂入：前 reacquire_sec=1.0s（400 拍）走重融合窗口，
+        // 窗口满后 accepted，本拍状态 Degraded。
+        let mag = Vec3::new(1160.0, 0.0, 0.0);
+        for _ in 0..600 {
+            q.push(mag, DT);
+            assert_eq!(q.status(), MagStatus::Degraded, "恒定样本整段应为降权可信");
+        }
+        assert!(q.ok(), "reacquire 窗口满后应允许融合");
+        assert!(q.degraded(), "降权可信查询接口");
+        // 软门限边界下沿：91 µT 仍 Degraded；90 µT 恢复 Ok（k=1 正常区）
+        let mut q3 = MagQuality::new(MagQualityConfig::default());
+        let m91 = Vec3::new(607.0, 0.0, 0.0); // ≈91 µT
+        for _ in 0..600 {
+            q3.push(m91, DT);
+        }
+        assert_eq!(q3.status(), MagStatus::Degraded);
+        let mut q4 = MagQuality::new(MagQualityConfig::default());
+        let m90 = Vec3::new(600.0, 0.0, 0.0); // = 90 µT，正常区上沿
+        for _ in 0..600 {
+            q4.push(m90, DT);
+        }
+        assert_eq!(q4.status(), MagStatus::Ok);
+        assert!(!q4.degraded(), "正常区不得标降权");
+    }
+
+    /// 软门限带的卡死/突变检查保持不变：降权带内模长跳变 >15 µT 仍 Jump 拒收
+    #[test]
+    fn soft_band_still_checks_jump_and_stale() {
+        let mut q = MagQuality::new(MagQualityConfig::default());
+        let base = Vec3::new(300.0, 100.0, 200.0); // ~37 µT 正常区
+        for _ in 0..600 {
+            q.push(base, DT);
+        }
+        assert!(q.ok());
+        // 阶跃到 ~174 µT（软门限带内）：跳变 >15 µT 仍必须被拒（不能因
+        // "落在降权带"放行突变尖峰）
+        let spike = Vec3::new(1160.0, 0.0, 0.0);
+        assert!(!q.push(spike, DT), "软门限带内的模长阶跃仍须 Jump 拒收");
+        assert_eq!(q.status(), MagStatus::Jump);
+        // 干扰持续、不再跳变：reacquire_sec 后以 Degraded 平稳重新融合
+        for _ in 0..600 {
+            q.push(spike, DT);
+        }
+        assert!(q.ok(), "持续可信 1s 后应平稳重新融合");
+        assert_eq!(q.status(), MagStatus::Degraded);
     }
 
     /// 卡死：三轴长时间完全不变 → Stale，不进入磁融合
