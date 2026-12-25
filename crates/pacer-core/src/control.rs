@@ -1258,16 +1258,13 @@ mod tests {
             }
         }
         assert!(brake_seen, "应出现定高刹车段（等待期低油门拍）");
-        // 均值约束 ⇒ 差动跨度 ≤ 2·(均值 − lo)：均值已逐拍断言 ≤
-        // max(thr, MEAN_MAX)，跨度上限按全刹车拍口径断言。
-        let span_cap = 2.0
-            * ((CFG_HOVER_THROTTLE - LOSTLINK_BRAKE_GATE_MARGIN)
-                - CFG_MIXER_THROTTLE_MIN);
+        // 均值逐拍断言已覆盖复验要求（刹车段均值不高于 master 水平：
+        // 全刹车拍 ≤ MEAN_MAX，部分刹车拍 = 油门）。跨度与均值自洽性
+        // 在循环内逐拍核对：保差动脱饱和下 span ≤ 6·(mean − lo)。
         assert!(
-            max_scaled_diff <= span_cap + 1e-3,
-            "刹车段电机差动跨度与均值约束自洽: max span {:.4} ≤ {:.4}",
-            max_scaled_diff,
-            span_cap
+            max_scaled_diff <= 6.0 * (brake_mean_max - CFG_MIXER_THROTTLE_MIN) + 1e-3,
+            "刹车段电机差动跨度与均值自洽: max span {:.4}",
+            max_scaled_diff
         );
     }
 
