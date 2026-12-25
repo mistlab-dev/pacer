@@ -195,7 +195,8 @@ impl QuadMixer {
                 };
                 m = build(k * yaw);
             } else {
-                /* 第 2 步：yaw 完全放弃，Roll/Pitch 同比例缩放（力矩比不变）。 */
+                /* 第 2 步：yaw 完全放弃，Roll/Pitch 同比例缩放（力矩比不变）。
+                 * 缩放后跨度恰为 R，均值回到 thr；整体平移由下方统一处理。 */
                 let rp_min = rp.iter().copied().fold(f32::INFINITY, f32::min);
                 let rp_max = rp.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let c = 0.5 * (rp_max + rp_min);
@@ -204,13 +205,21 @@ impl QuadMixer {
                     m[i] = c + (rp[i] - c) * s;
                 }
             }
+            /* 第 2 步标记：缩放后跨度恰为 R，若 min < lo 则上抬 lo−min 必然
+             * 把 max 恰好送回 ≤ hi（跨度=R），该残余上抬不受限幅（不限制
+             * 就无法入区间；量级 = span_rp>R 时的固定残余 ~R/2）。 */
+            let step2 = span_of(&rp) > range;
             /* 整体平移油门入 [lo, hi]：跨度已 ≤ R，一次平移即可。
-             * 低端上抬按 lift_cap 限幅（悬停点附近窗口趋 0，见上方注释）；
-             * 高端下移不限。 */
+             * 低端上抬按 lift_cap 限幅（仅第 1 步；悬停点附近窗口趋 0，
+             * 见上方注释）；高端下移不限。 */
             let mn = m.iter().copied().fold(f32::INFINITY, f32::min);
             let mx = m.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             if mn < lo {
-                let d = (lo - mn).min(lift_cap);
+                let d = if step2 {
+                    lo - mn
+                } else {
+                    (lo - mn).min(lift_cap)
+                };
                 for v in m.iter_mut() {
                     *v += d;
                 }
