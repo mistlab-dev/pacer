@@ -126,7 +126,13 @@ impl QuadMixer {
          *   第 1 步：Roll/Pitch 差动跨度 ≤ R → 保住 Roll/Pitch，二分最大
          *            k∈[0,1] 削 yaw 使跨度 ≤ R，再整体平移油门；
          *   第 2 步：Roll/Pitch 跨度 > R → 令 yaw=0，以 rp 中点为中心同
-         *            比例缩放 Roll/Pitch（方向不变），再整体平移油门。 */
+         *            比例缩放 Roll/Pitch（方向不变），再整体平移油门。
+         *
+         * 小信号保护：三轴校正量均 ≤ DESAT_MIN_CORRECTION 时沿用逐路 clamp。
+         * 该工况下差动损失极小，而"整体平移油门"会在低油门刹车段把总推力
+         * 抬高（一路触底时四路同加），扰动定高环（失联等待 360s 工况实测
+         * 越 4m 量程后持续爬升）。超过该阈值则完整启用三步脱饱和。 */
+        const DESAT_MIN_CORRECTION: f32 = 0.05;
         let lo = self.cfg.throttle_min;
         let hi = self.cfg.throttle_max;
         let range = hi - lo;
@@ -153,7 +159,9 @@ impl QuadMixer {
             ]
         };
 
-        if m.iter().any(|&v| v < lo || v > hi) {
+        if m.iter().any(|&v| v < lo || v > hi)
+            && roll.abs().max(pitch.abs()).max(yaw.abs()) > DESAT_MIN_CORRECTION
+        {
             let rp = build(0.0);
             let span_rp = span_of(&rp);
             if span_rp <= range {
@@ -401,6 +409,20 @@ mod tests {
         for v in out.motor {
             assert!((CFG_MIXER_THROTTLE_MIN..=CFG_MIXER_THROTTLE_MAX).contains(&v));
         }
+    }
+
+    /// #65 小信号保护：微小姿态校正下保留既有逐路 clamp 语义，
+    /// 避免低油门刹车段整体平移抬高总推力扰动定高环。
+    #[test]
+    fn desat_small_correction_keeps_legacy_clamp() {
+        let mut m = QuadMixer::default();
+        m.arm();
+        // 三路校正均 ≤ 0.05，且四路中有一路触底 → 仅触底那一路 clamp 到 lo
+        let out = m.update(0.05, 0.02, 0.02, 0.02);
+        assert!((out.motor[0] - 0.05).abs() < 1e-6);
+        assert!((out.motor[1] - 0.05).abs() < 1e-6);
+        assert!((out.motor[2] - 0.11).abs() < 1e-6);
+        assert!((out.motor[3] - 0.05).abs() < 1e-6);
     }
 
     #[test]
