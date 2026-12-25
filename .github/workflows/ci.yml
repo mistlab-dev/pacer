@@ -32,6 +32,9 @@ jobs:
         run: cargo test --workspace --exclude pacer-firmware
       - name: 仿真全场景（任一场景不达标即失败）
         run: cargo run -p pacer-sim --release
+      - name: 【临时诊断】mixer_desat 逐拍表（下个提交删除）
+        if: always()
+        run: cargo run -p pacer-sim --release -- mixer_desat -v || true
 
   firmware:
     name: 固件 release 构建
