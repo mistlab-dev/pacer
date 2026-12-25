@@ -154,6 +154,31 @@ pub trait DelayUs {
     fn delay_us(&mut self, us: u32);
 }
 
+/// #63：AK09916 → 机体（加计/陀螺）坐标系的轴向映射。
+/// 每项为 (源轴下标, 符号)。ICM-20948 数据手册：磁力计 X 与加计 X
+/// 同向，Y、Z 反向 → 默认 `mx' = mx, my' = -my, mz' = -mz`。
+/// 以后若板卡上 ICM-20948 的安装方向与手册默认不同，只改本常量
+/// （允许换轴和改符号），不在滤波层另做旋转。
+pub const MAG_AXIS_MAP: [(usize, f32); 3] = [(0, 1.0), (1, -1.0), (2, -1.0)];
+
+/// 按下标取 Vec3 分量
+fn axis_of(v: Vec3, i: usize) -> f32 {
+    match i {
+        0 => v.x,
+        1 => v.y,
+        _ => v.z,
+    }
+}
+
+/// #63：把 AK09916 原始三轴（LSB）映射到机体坐标系（不加偏置）。
+pub fn map_mag_axes(raw: Vec3) -> Vec3 {
+    Vec3::new(
+        MAG_AXIS_MAP[0].1 * axis_of(raw, MAG_AXIS_MAP[0].0),
+        MAG_AXIS_MAP[1].1 * axis_of(raw, MAG_AXIS_MAP[1].0),
+        MAG_AXIS_MAP[2].1 * axis_of(raw, MAG_AXIS_MAP[2].0),
+    )
+}
+
 /// ICM20948 驱动
 ///
 /// 器件地址由 `I2cDev` 实现持有（固件里 `HalI2c` 已绑定 `CFG_IMU_I2C_ADDR`），
@@ -164,6 +189,10 @@ pub struct Icm20948<I2C> {
     gyro_scale: f32,
     gyro_bias: Vec3,
     accel_bias: Vec3,
+    /// #63：AK09916 硬铁偏置（LSB，定义在**映射后**的机体坐标系里）。
+    /// read() 输出 = map_mag_axes(原始) - mag_offset。
+    /// `mag_st1_st2()` 返回的仍是原始状态字节，不受映射/偏置影响。
+    mag_offset: Vec3,
     ready: bool,
     /// AK09916 是否在 init 时应答过 master（false = 磁力计缺席，
     /// 磁数据不可信，但六轴照常工作）
@@ -187,6 +216,7 @@ where
             gyro_scale: 0.0,
             gyro_bias: Vec3::ZERO,
             accel_bias: Vec3::ZERO,
+            mag_offset: Vec3::ZERO,
             ready: false,
             mag_present: false,
             last_mst_status: 0,
@@ -490,9 +520,17 @@ where
         if self.read_regs(R3_EXT_SENS_DATA, &mut mag).is_ok() {
             self.mag_st1 = mag[0];
             self.mag_st2 = mag[8];
-            out.mag.x = to_i16(mag[2], mag[1]) as f32; // HXH,HXL
-            out.mag.y = to_i16(mag[4], mag[3]) as f32; // HYH,HYL
-            out.mag.z = to_i16(mag[6], mag[5]) as f32; // HZH,HZL
+            // #63：先小端拼出 AK09916 原始三轴，经 map_mag_axes 映射到
+            // 机体坐标系，再减去硬铁偏置（偏置定义在映射后坐标系）。
+            let raw_mag = Vec3::new(
+                to_i16(mag[2], mag[1]) as f32, // HXH,HXL
+                to_i16(mag[4], mag[3]) as f32, // HYH,HYL
+                to_i16(mag[6], mag[5]) as f32, // HZH,HZL
+            );
+            let mapped = map_mag_axes(raw_mag);
+            out.mag.x = mapped.x - self.mag_offset.x;
+            out.mag.y = mapped.y - self.mag_offset.y;
+            out.mag.z = mapped.z - self.mag_offset.z;
         }
 
         Ok(())
@@ -557,6 +595,15 @@ where
     }
     pub fn accel_bias(&self) -> Vec3 {
         self.accel_bias
+    }
+
+    /// #63：设置磁硬铁偏置（LSB，机体坐标系，即映射后坐标系）
+    pub fn set_mag_offset(&mut self, offset: &Vec3) {
+        self.mag_offset = *offset;
+    }
+    /// #63：当前磁硬铁偏置（LSB，机体坐标系）
+    pub fn mag_offset(&self) -> Vec3 {
+        self.mag_offset
     }
 
     /// 对应 C `icm_self_test` — 读 WHO_AM_I 校验
@@ -1308,9 +1355,48 @@ mod tests {
         }
         let mut s = ImuSample::default();
         icm.read(&mut s).unwrap();
+        // #63：轴向映射后 my = -(-32768) = 32768, mz = -0x1234
+        // （y=-32768 在 i16 里溢出回自身，映射取反在 f32 域进行）
         assert_eq!(s.mag.x, 511.0);
-        assert_eq!(s.mag.y, -32768.0);
-        assert_eq!(s.mag.z, 0x1234 as f32);
+        assert_eq!(s.mag.y, 32768.0);
+        assert_eq!(s.mag.z, -(0x1234 as f32));
+        assert_eq!(icm.mag_st1_st2(), (0x01, 0));
+    }
+
+    /// #63：轴向映射纯函数
+    #[test]
+    fn map_mag_axes_maps_y_z_negative() {
+        let raw = Vec3::new(1.0, 2.0, 3.0);
+        let m = map_mag_axes(raw);
+        assert_eq!(m.x, 1.0);
+        assert_eq!(m.y, -2.0);
+        assert_eq!(m.z, -3.0);
+    }
+
+    /// #63：read() 输出 = 映射值 - 硬铁偏置
+    #[test]
+    fn mag_read_subtracts_offset_in_body_frame() {
+        let mock = mock_with_id();
+        let mut icm = Icm20948::new(mock);
+        icm.init(&mut NoDelay, 400, 8, 1000).unwrap();
+        {
+            let mut regs = icm.i2c.regs.borrow_mut();
+            regs.insert((0, R3_EXT_SENS_DATA), 0x01); // ST1: DRDY
+            regs.insert((0, R3_EXT_SENS_DATA + 1), 0xFF); // HXL
+            regs.insert((0, R3_EXT_SENS_DATA + 2), 0x01); // HXH → raw x=511
+            regs.insert((0, R3_EXT_SENS_DATA + 3), 0x14); // HYL
+            regs.insert((0, R3_EXT_SENS_DATA + 4), 0x00); // HYH → raw y=20
+            regs.insert((0, R3_EXT_SENS_DATA + 5), 0x1E); // HZL
+            regs.insert((0, R3_EXT_SENS_DATA + 6), 0x00); // HZH → raw z=30
+        }
+        // 偏置定义在映射后坐标系：mapped = (511, -20, -30)
+        icm.set_mag_offset(&Vec3::new(10.0, 20.0, 30.0));
+        let mut s = ImuSample::default();
+        icm.read(&mut s).unwrap();
+        assert_eq!(s.mag.x, 511.0 - 10.0);
+        assert_eq!(s.mag.y, -20.0 - 20.0);
+        assert_eq!(s.mag.z, -30.0 - 30.0);
+        // ST1/ST2 仍是原始状态字节
         assert_eq!(icm.mag_st1_st2(), (0x01, 0));
     }
 
