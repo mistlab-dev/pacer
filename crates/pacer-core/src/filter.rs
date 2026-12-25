@@ -1242,9 +1242,16 @@ impl Filter {
             self.kf_last_innov_rms = sqrtf(
                 (inno[0] * inno[0] + inno[1] * inno[1] + inno[2] * inno[2]) / 3.0,
             );
-
-            self.q = [w, x, y, z];
             } // acc_gate_ok：gate 拒绝时本拍纯陀螺传播，P 不收缩
+
+            /* q 写回必须在 gate 块之外：w/x/y/z 在块外已按陀螺传播、块内
+             * 又叠加了重力修正——写在块内会让 gate 拒绝拍把传播算好的
+             * 姿态丢弃（est 冻结），且 est 冻结后 â vs ĝ_b 夹角只增不减，
+             * gate 被永久拒绝形成死锁（mixer_desat 114° 回归根因，#72
+             * 重构时误挪入块内；正确语义即本注释上方宣称的「纯陀螺
+             * 传播」，见 kalman_tracks_rotation_while_tilted 与
+             * mixer_desat 场景）。 */
+            self.q = [w, x, y, z];
         } // a_mod > 0.001
 
         /* ---- 更新 2：磁向量观测（可选，mag 已过质量门）----
