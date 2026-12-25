@@ -772,6 +772,15 @@ mod tests {
                 value: 12.5
             })
         );
+        // #63：bias mag 查询（产品复验建议补直接断言）
+        assert_eq!(
+            parse("bias mag"),
+            Some(CliCmd::Bias {
+                sensor: Some(BiasSensor::Mag),
+                axis: None,
+                value: 0.0
+            })
+        );
         // #63：bias mag reset
         assert_eq!(parse("bias mag reset"), Some(CliCmd::BiasMagReset));
         assert!(parse("bias gyro x").is_none());
