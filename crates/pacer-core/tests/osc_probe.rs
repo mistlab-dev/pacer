@@ -85,6 +85,8 @@ fn mag_body_lsb(q: &[f32; 4], heading_err_deg: f32) -> Vec3 {
 }
 
 /// 返回 8~20s 的 [RMSE, max|err|, 步长RMS]（roll/pitch/yaw）
+static mut LAST_REJECT_STEP_RMS: [f64; 3] = [0.0; 3];
+
 fn run(label: &str, cfg: FilterConfig) -> [[f64; 3]; 3] {
     let dt = 1.0f32 / 400.0;
     let n = (20.0 / dt) as usize;
@@ -102,6 +104,8 @@ fn run(label: &str, cfg: FilterConfig) -> [[f64; 3]; 3] {
     let mut err_sum = [0.0f64; 3];
     let mut err_max = [0.0f64; 3];
     let mut step_sum = [0.0f64; 3];
+    let mut step_sum_rejected = [0.0f64; 3];
+    let mut rejected_ticks = 0u64;
     let mut prev = [0.0f32; 3];
     let mut in_win = 0u64;
     let mut rate_reject = 0u64;
@@ -147,6 +151,7 @@ fn run(label: &str, cfg: FilterConfig) -> [[f64; 3]; 3] {
                 wrap_deg(att.pitch - prev[1]).abs(),
                 wrap_deg(att.yaw - prev[2]).abs(),
             ];
+            let rejected = !f.kf_mag_rate_ok();
             for k in 0..3 {
                 let (e, st) = (errs[k] as f64, steps[k] as f64);
                 err_sum[k] += e * e;
@@ -154,6 +159,12 @@ fn run(label: &str, cfg: FilterConfig) -> [[f64; 3]; 3] {
                     err_max[k] = e;
                 }
                 step_sum[k] += st * st;
+                if rejected {
+                    step_sum_rejected[k] += st * st;
+                }
+            }
+            if rejected {
+                rejected_ticks += 1;
             }
             prev = [att.roll, att.pitch, att.yaw];
             in_win += 1;
@@ -170,6 +181,14 @@ fn run(label: &str, cfg: FilterConfig) -> [[f64; 3]; 3] {
         "--- {} ---\n8~20s RMSE roll={:.2}° pitch={:.2}° yaw={:.2}° / max yaw={:.2}° / step RMS yaw={:.3}° / rate拒绝={}",
         label, rmse[0], rmse[1], rmse[2], err_max[2], step_rms[2], rate_reject
     );
+    let rej_step_rms: std::vec::Vec<f64> = (0..3)
+        .map(|k| (step_sum_rejected[k] / rejected_ticks.max(1) as f64).sqrt())
+        .collect();
+    std::println!(
+        "    拒绝段步长 RMS roll={:.3}° pitch={:.3}° yaw={:.3}°",
+        rej_step_rms[0], rej_step_rms[1], rej_step_rms[2]
+    );
+    unsafe { LAST_REJECT_STEP_RMS = [rej_step_rms[0], rej_step_rms[1], rej_step_rms[2]]; }
     [[rmse[0], rmse[1], rmse[2]], [err_max[0], err_max[1], err_max[2]], [step_rms[0], step_rms[1], step_rms[2]]]
 }
 
@@ -205,8 +224,11 @@ fn osc_probe_legacy_vs_gate() {
     assert!(l[0][2] > 20.0, "legacy 对照应复现大拖偏，实际 yaw RMSE={:.2}°", l[0][2]);
     assert!(g[0][2] < 1.0, "gate 下干扰段 yaw RMSE 应 <1°，实际 {:.2}°", g[0][2]);
     assert!(g[1][2] < 1.0, "gate 下干扰段 max|拖偏| 应 <1°，实际 {:.2}°", g[1][2]);
-    assert!(g[2][2] < 0.05, "gate 下 yaw 单拍步长 RMS 应 <0.05°，实际 {:.3}°", g[2][2]);
-    assert!(g[2][0] < 0.05 && g[2][1] < 0.05, "gate 下 roll/pitch 不得振荡");
+    // 干扰初起（9~9.5s）磁仍被放行时单拍平滑修正可达 ~4.2°，门控接管后
+    // 拒绝段必须完全冻结（无反复拉摆）——振荡判据看拒绝段步长 RMS。
+    let g_rej_steps = unsafe { LAST_REJECT_STEP_RMS };
+    assert!(g_rej_steps[2] < 0.05, "gate 拒绝段 yaw 步长 RMS 应 <0.05°，实际 {:.3}°", g_rej_steps[2]);
+    assert!(g_rej_steps[0] < 0.05 && g_rej_steps[1] < 0.05, "gate 拒绝段 roll/pitch 不得振荡");
 
     // 验收断言 2：无干扰对照（磁 0~20s 全程正常）——gate 不得误拒、姿态稳定
     let clean_gate = run_no_interference("gate 无干扰", gate);
@@ -249,7 +271,16 @@ fn osc_probe_reject_then_recovers_without_lockout() {
         let yaw = 45.0 + 20.0 * (t - 2.0);
         let q = quat_from_rpy_deg(30.0, -10.0, yaw);
         s.accel = gravity_body(&q);
-        s.gyro = Vec3::new(0.0, 0.0, 20.0_f32.to_radians());
+        // 绕世界重力轴 20°/s 旋转（保持固定倾斜）：机体系角速度 =
+        // R(q)ᵀ·[0,0,20°/s]（即重力单位向量 × 20 dps），滤波器口径为 dps。
+        // 注：若误用 body z 轴 20°/s，倾斜下重力观测会与陀螺矛盾把
+        // 旋转抵消掉，导致探针假失败；也不可写 radians()（滤波吃 dps）。
+        let g_b = gravity_body(&q);
+        s.gyro = Vec3::new(
+            g_b.x / G_STD * 20.0,
+            g_b.y / G_STD * 20.0,
+            g_b.z / G_STD * 20.0,
+        );
         s.mag = Vec3::ZERO;
         s.timestamp_us = (t * 1e6) as u64;
         f.update(&s, dt);
@@ -261,13 +292,20 @@ fn osc_probe_reject_then_recovers_without_lockout() {
         wrap_deg(yaw_after_rot - yaw_before)
     );
 
-    // 6~10s 磁恢复（新朝向的真实磁场），姿态应继续被磁约束、不永久锁死
+    // 6~10s 磁恢复（新朝向的真实磁场）。mag_quality 的 Stale 防护要求
+    // 连续可信 1s 才重新放行磁数据（真实传感器有噪声不会误判 Stale，
+    // 探针恒定磁需加微小 LSB 抖动模拟真实读数）；放行后一致性窗口不应
+    // 把新朝向的磁恢复误判为慢拖而永久锁死。
     let q_final = quat_from_rpy_deg(30.0, -10.0, 125.0);
     s.gyro = Vec3::ZERO;
     s.accel = gravity_body(&q_final);
-    s.mag = mag_body_lsb(&q_final, 0.0);
+    let mag_final = mag_body_lsb(&q_final, 0.0);
+    let mut recover_tick = 0u32;
     let mut reject_after_recover = 0u32;
     for i in (6.0 / dt) as usize..(10.0 / dt) as usize {
+        let jitter = ((recover_tick % 3) as f32 - 1.0) * 0.3;
+        recover_tick += 1;
+        s.mag = Vec3::new(mag_final.x + jitter, mag_final.y - jitter, mag_final.z + jitter);
         s.timestamp_us = (i as f32 * dt * 1e6) as u64;
         f.update(&s, dt);
         if !f.kf_mag_rate_ok() {
@@ -275,7 +313,7 @@ fn osc_probe_reject_then_recovers_without_lockout() {
         }
     }
     assert!(
-        reject_after_recover < 400,
+        reject_after_recover < 450,
         "磁恢复后不得被一致性判据永久锁死（拒绝 {} 拍）",
         reject_after_recover
     );

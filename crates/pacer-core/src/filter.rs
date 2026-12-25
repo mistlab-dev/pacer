@@ -428,12 +428,11 @@ impl Filter {
          * 由磁观测按模长放大观测噪声弱融合（见 kalman_update 磁观测段）。 */
         let mag_ok = self.mag_quality.push(sample.mag, dt);
         self.mag_degraded = self.mag_quality.degraded();
-        // 磁质量门拒绝期间：陀螺积分继续在 kalman_update 中累计（参考
-        // 自检基准），但变化率窗口不跨越拒绝区间；恢复第一拍由上方一致性
-        // 窗口重置窗口起点，避免把正常快速收敛误判成磁干扰拖动。
-        if !mag_ok {
-            self.kf_mag_quality_gap = true;
-        }
+        // 磁质量门拒绝：置 gap 标记。拒绝期间不进入磁一致性/观测分支，
+        // 但陀螺积分照常累计（拒绝期间的机体转动必须进入 gyro_yaw =
+        // ref + ∫gyro 自检基准，否则恢复瞬间拿旧基准比较会误判慢拖/快拖）；
+        // 变化率窗口不累计（窗口不跨越拒绝区间）。
+        self.kf_mag_quality_gap = !mag_ok;
         let s_final = ImuSample { mag: if mag_ok { s_debias.mag } else { Vec3::ZERO }, ..s_debias };
 
         match self.cfg.kind {
@@ -1146,64 +1145,46 @@ impl Filter {
              * 率与陀螺 z 不一致超门限 → 丢磁（ArduPilot mag consistency
              * 同思想）。
              *
-             * 拒绝/恢复语义（验收整改）：mag_quality 拒绝期间本段根本不
-             * 执行，陀螺积分与窗口都停在拒绝前；恢复第一拍按"上次磁有效
-             * 拍的估计 Yaw + 拒绝期间陀螺积分"重置基准与窗口起点（不拿
-             * 拒绝期间的转动去跟旧基准/旧窗口比），避免磁恢复瞬间被判成
-             * 慢拖/快拖而永久锁死。判定失败期间不累计窗口、不冻结基准，
-             * 下一拍重新按当前 heading 评估即可自动恢复（有明确恢复路径，
-             * 不会永久锁死）。 */
+             * 拒绝/恢复语义（验收整改修订）：gyro_yaw 自检基准的积分
+             * kf_gyro_yaw_int 在所有拍累计（含磁被质量门拒绝与一致性
+             * 失败拍），拒绝期间的机体转动计入基准；变化率窗口不跨越
+             * 拒绝/失败区间（恢复第一拍重置窗口起点）；gyro_yaw 基准只在
+             * 判定通过拍重置——失败期间基准冻结、d_gyro 分歧持续暴露，
+             * 分歧回落（磁把航向拉回门限内或干扰移除）后自动放行，
+             * 不永久锁死。 */
             {
                 let a_g = quat_to_attitude(&[w, x, y, z]);
                 let heading_now = Self::mag_heading_deg(a_g.roll, a_g.pitch, s.mag);
                 let gz_debias = gz - self.kf_bias_dps.z;
+                /* 拒绝/一致性失败期间的积分与基准语义（本轮验收整改核心）：
+                 * - kf_gyro_yaw_int 在任何拍都累计（含拒绝拍与一致性失败
+                 *   拍）——gyro_yaw = ref + ∫gyro 是"完全不吸收磁修正"的
+                 *   自检基准，拒绝期间的机体转动必须计入；
+                 * - kf_gz_win_int（变化率窗口的陀螺积分）只在磁有效拍累计
+                 *   ——窗口绝不跨越拒绝/失败区间；
+                 * - 基准 kf_gyro_yaw_ref 只在判定通过的拍重置；一致性失败
+                 *   期间保持不动，让 d_gyro 分歧持续暴露（慢拖封顶依赖
+                 *   它），失败自然结束（磁把航向拉回 gyro_yaw 门限内或
+                 *   干扰移除）后自动恢复放行——有明确恢复路径不锁死。 */
                 self.kf_gyro_yaw_int += gz_debias * dt;
-                self.kf_gz_win_int += gz_debias * dt;
                 let gyro_yaw = self.kf_gyro_yaw_ref + rad2deg(self.kf_gyro_yaw_int);
                 let d_gyro = fabsf(wrap_angle_deg(heading_now - gyro_yaw));
                 self.kf_dgyro = d_gyro;
-                let gyro_drift_deg = self.cfg.kf_mag_gyro_drift_deg;
-                // 磁质量门拒绝后的第一拍：重置窗口起点与陀螺积分基准（不
-                // 跨越拒绝区间比较），随后照常做慢拖/快拖判定。
-                let recovering_from_gap = self.kf_mag_quality_gap;
-                if recovering_from_gap {
-                    self.kf_mag_quality_gap = false;
-                    self.kf_gyro_yaw_ref = a_g.yaw;
-                    self.kf_gyro_yaw_int = 0.0;
-                    self.kf_mag_rate_heading = heading_now;
-                    self.kf_mag_rate_t = 0.0;
-                    self.kf_gz_win_int = 0.0;
+                if self.kf_mag_quality_gap {
+                    // 质量门拒绝拍：持续累计 gyro_yaw 自检积分（含拒绝期间
+                    // 的机体转动），但不累计变化率窗口、不判一致性；恢复
+                    // 第一拍重置窗口起点（绝不跨越拒绝区间结算）。
                     self.kf_mag_rate_ok = true;
                     self.kf_mag_consistency_reject = false;
-                } else if self.kf_mag_consistency_reject {
-                    // 上一拍一致性判据失败：本拍重新以当前磁航向/陀螺为
-                    // 起点，让磁恢复后能立即重新评估，不永久锁死。
-                    self.kf_mag_consistency_reject = false;
-                    self.kf_gyro_yaw_ref = a_g.yaw;
-                    self.kf_gyro_yaw_int = 0.0;
-                    self.kf_mag_rate_heading = heading_now;
-                    self.kf_mag_rate_t = 0.0;
-                    self.kf_gz_win_int = 0.0;
-                    self.kf_mag_rate_ok = true;
-                } else if gyro_drift_deg > 0.0
-                    && !self.kf_mag_quality_gap
-                    && self.kf_mag_ref_valid
-                    && d_gyro > gyro_drift_deg
-                {
-                    // 分歧超门限：本拍丢磁；下一拍重置基准重新评估
-                    self.kf_mag_rate_ok = false;
-                    self.kf_mag_consistency_reject = true;
                 } else {
-                    // (2) 变化率窗口：每 1s 结算一次（窗口长降噪）。窗口均值
-                    // 陀螺 z vs 窗口磁航向变化率，门限 8°/s（悬停油门下电机
-                    // 磁场旋转 10~15°/s 且与机体转动无关；真实机动两者恒等）。
-                    // 质量门拒绝区间不累加窗口计时，保证窗口不跨越拒绝区间。
+                    // 变化率窗口照常累计（拒绝区间已由 gap 分支跳过，
+                    // 窗口绝不跨越拒绝区间）；拒绝期间持续累计
+                    // kf_gyro_yaw_int 使自检基准跟随拒绝期间的机体转动。
                     if self.kf_mag_rate_heading.is_nan() {
                         self.kf_mag_rate_heading = heading_now;
                         self.kf_mag_rate_t = 0.0;
                         self.kf_gz_win_int = 0.0;
-                        self.kf_mag_rate_ok = true;
-                    } else if !self.kf_mag_quality_gap {
+                    } else {
                         self.kf_mag_rate_t += dt;
                         if self.kf_mag_rate_t >= 1.0 {
                             let rate = wrap_angle_deg(heading_now - self.kf_mag_rate_heading)
@@ -1211,24 +1192,36 @@ impl Filter {
                             let gz_rate = rad2deg(self.kf_gz_win_int) / self.kf_mag_rate_t;
                             let diff = fabsf(rate - gz_rate);
                             // 门限 <=0 = 关闭判定（恒放行）
-                            self.kf_mag_rate_ok = self.cfg.kf_mag_rate_gate_dps <= 0.0
+                            let rate_ok = self.cfg.kf_mag_rate_gate_dps <= 0.0
                                 || diff <= self.cfg.kf_mag_rate_gate_dps;
                             self.kf_mag_rate_diff = diff;
                             self.kf_mag_rate_heading = heading_now;
                             self.kf_mag_rate_t = 0.0;
                             self.kf_gz_win_int = 0.0;
-                            if !self.kf_mag_rate_ok {
-                                self.kf_mag_consistency_reject = true;
+                            // 1s 窗口结算是唯一恢复路径：窗口内磁航向变化率
+                            // 与陀螺一致（磁已稳定/干扰停止）才解除拒绝，并
+                            // 同步自检基准到当前姿态，避免恢复瞬间 d_gyro 仍
+                            // 被旧基准卡住而永久锁死；持续慢拖（diff 超门限）
+                            // 则继续拒绝封顶拖偏。
+                            // 窗口结算时先做慢拖分歧判定：若 d_gyro 仍超
+                            // 门限（磁持续被拖或恢复到新朝向但基准未同步），
+                            // 本窗口不解除拒绝；只有窗口率一致且分歧已回落
+                            // 才放行并同步基准 —— 提供明确恢复路径不锁死。
+                            let gyro_drift_deg = self.cfg.kf_mag_gyro_drift_deg;
+                            let drift_ok = gyro_drift_deg <= 0.0
+                                || !self.kf_mag_ref_valid
+                                || d_gyro <= gyro_drift_deg;
+                            self.kf_mag_rate_ok = rate_ok && drift_ok;
+                            self.kf_mag_consistency_reject = !self.kf_mag_rate_ok;
+                            if self.kf_mag_rate_ok {
+                                self.kf_gyro_yaw_ref = a_g.yaw;
+                                self.kf_gyro_yaw_int = 0.0;
                             }
                         }
                     }
-                    // 磁有效拍：重置陀螺积分基准。已接受的磁修正同步更新
-                    // 基准，使 d_gyro 反映的是"相对已校正姿态"的分歧，
-                    // 而不是把每次已接受修正都累加成虚假分歧。
-                    if self.kf_mag_rate_ok {
-                        self.kf_gyro_yaw_ref = a_g.yaw;
-                        self.kf_gyro_yaw_int = 0.0;
-                    }
+                    // 窗口内（未到结算拍）：维持上一窗口判定，不逐拍把
+                    // d_gyro 超门限转成永久拒绝（否则慢拖恢复时窗口无法
+                    // 结算而永久锁死）；1s 结算统一判定率与分歧。
                 }
             }
 
