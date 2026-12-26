@@ -2223,10 +2223,6 @@ pub fn mixer_desat_high_throttle() -> Report {
     let center = RemoteCmd { throttle: 0.6, roll: 0.0, pitch: 0.0, yaw: 0.0 };
     let mut recover_s = None;
     let n = (3.0 / DT).round() as u32;
-    // 临时诊断（复验 8081382272 第 5 条）：逐 0.25s 对照估计姿态与
-    // 机体真值，判断回中后控制器是否按错误的估计误判已放平。纯观测，
-    // 不影响任何判定；拿到数字后即移除。
-    let mut diag = String::from(" 回中对照[t est_r est_p plant_r plant_p]:");
     for k in 0..n {
         let out = r.tick(center, true, bat_ok());
         if out.state == FlightState::Emergency {
@@ -2242,17 +2238,6 @@ pub fn mixer_desat_high_throttle() -> Report {
         }
         prev_motors = out.motors;
         max_tilt = max_tilt.max(r.plant.roll.abs()).max(r.plant.pitch.abs());
-        if (k % 100) == 0 {
-            let a = r.ctrl.filter.attitude();
-            diag.push_str(&format!(
-                " [{:.2} {:.2} {:.2} {:.2} {:.2}]",
-                k as f32 * DT,
-                a.roll,
-                a.pitch,
-                r.plant.roll,
-                r.plant.pitch
-            ));
-        }
         if recover_s.is_none()
             && r.plant.roll.abs() < 5.0
             && r.plant.pitch.abs() < 5.0
@@ -2270,23 +2255,21 @@ pub fn mixer_desat_high_throttle() -> Report {
         && max_tilt < 45.0
         && leveled
         && recover_s.is_some();
-    let mut detail = format!(
-        "高油门0.98+30°/25°双轴指令与外力矩4s → 最大倾斜 {:.1}°(<45°), Emergency={}, 倾斜停桨={}, 回中后3s末 {:.2}/{:.2}°(<5°), 恢复用时 {}, 末态 {:?}",
-        max_tilt,
-        emergency,
-        tilt_stop,
-        final_roll,
-        final_pitch,
-        recover_s
-            .map(|s| format!("{:.2}s", s))
-            .unwrap_or_else(|| "未恢复".into()),
-        r.last.state
-    );
-    detail.push_str(&diag);
     Report {
         name: "mixer_desat",
         ok,
-        detail,
+        detail: format!(
+            "高油门0.98+30°/25°双轴指令与外力矩4s → 最大倾斜 {:.1}°(<45°), Emergency={}, 倾斜停桨={}, 回中后3s末 {:.2}/{:.2}°(<5°), 恢复用时 {}, 末态 {:?}",
+            max_tilt,
+            emergency,
+            tilt_stop,
+            final_roll,
+            final_pitch,
+            recover_s
+                .map(|s| format!("{:.2}s", s))
+                .unwrap_or_else(|| "未恢复".into()),
+            r.last.state
+        ),
         frames: r.frames,
     }
 }

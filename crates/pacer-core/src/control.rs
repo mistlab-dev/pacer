@@ -416,6 +416,20 @@ impl<M: Mixer> ControlLoop<M> {
                     self.att_ctrl.set_input(eff_thr, rc.roll, rc.pitch, rc.yaw);
                 }
                 let out = self.att_ctrl.update(&att, &self.last_sample, dt);
+                /* #65 续：估计假平衡时的控制层陀螺刹车。摇杆回中且该轴
+                 * 原始陀螺仍测到明显转动（>12°/s）时，说明机体在漂而
+                 * 姿态环按滞后的估计误判已放平——用原始陀螺直接叠加
+                 * 反向刹车项把转动压住（0.08×°/s，限幅 ±1）。
+                 * 只在 Flying 生效；不影响其他飞行状态。 */
+                let mut out = out;
+                if rc.roll.abs() < 0.05 && rc.pitch.abs() < 0.05 {
+                    if self.last_sample.gyro.x.abs() > 12.0 {
+                        out.roll = clampf(out.roll - 0.08 * self.last_sample.gyro.x, -1.0, 1.0);
+                    }
+                    if self.last_sample.gyro.y.abs() > 12.0 {
+                        out.pitch = clampf(out.pitch - 0.08 * self.last_sample.gyro.y, -1.0, 1.0);
+                    }
+                }
                 let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
                 motors = m.motor;
             }
