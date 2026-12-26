@@ -421,7 +421,7 @@ impl<M: Mixer> ControlLoop<M> {
                  * 姿态环按滞后的估计误判已放平——用原始陀螺直接叠加
                  * 反向刹车项把转动压住（0.08×°/s，限幅 ±1）。
                  * 只在 Flying 生效；不影响其他飞行状态。 */
-                let mut out = out;
+                let mut out = out.clone();
                 if rc.roll.abs() < 0.05 && rc.pitch.abs() < 0.05 {
                     if self.last_sample.gyro.x.abs() > 12.0 {
                         out.roll = clampf(out.roll - 0.08 * self.last_sample.gyro.x, -1.0, 1.0);
