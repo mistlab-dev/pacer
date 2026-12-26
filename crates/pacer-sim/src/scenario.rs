@@ -2274,6 +2274,207 @@ pub fn mixer_desat_high_throttle() -> Report {
     }
 }
 
+/// #66 场景 (a)：开机前 1.2s 磁力计缺失（延迟上线），地面静止 20s。
+/// 验证 #61 的"首次锚定用磁航向重设 Yaw"：锚定前的估计 Yaw=0，若锚定
+/// 不先用磁航向重设 Yaw，ref 会锚在错误 Yaw 上把初始偏差永久锁死。
+/// 初始航向取 90°（非零，便于暴露"按 0° 锚定"的错）。
+pub fn mag_late_start() -> Report {
+    let mut r = Rig::new();
+    r.plant.set_attitude(0.0, 0.0);
+    r.plant.yaw = 90.0;
+    r.mag_mode = MagInject::Normal;
+    r.plant.mag_delay_s = 1.2;
+    // 地面静止 20s（飞控不解锁，只做姿态估计）
+    r.run(20.0, idle_pose(), true, bat_ok());
+
+    let yaw_est = r.last.attitude.yaw;
+    let yaw_true = r.plant.yaw;
+    let mut err = yaw_est - yaw_true;
+    while err > 180.0 {
+        err -= 360.0;
+    }
+    while err < -180.0 {
+        err += 360.0;
+    }
+    let fused = r.ctrl.filter.mag_fused();
+    let ok = err.abs() <= 2.0 && fused;
+    Report {
+        name: "mag_late_start",
+        ok,
+        detail: format!(
+            "前1.2s无磁+静止20s（真航向 {:.1}°）→ 估计 {:.1}°，Yaw 误差 {:.2}°(≤2°)，融合={}，拒绝{}拍",
+            yaw_true,
+            yaw_est,
+            err.abs(),
+            fused,
+            r.ctrl.filter.mag_reject_count()
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #66 场景 (b)：飞行中持续中度磁干扰后恢复。
+/// 先用正常磁场锚定世界磁参考（地面静止 ≥3s），再解锁起飞；飞行中注入
+/// 世界系恒定干扰使合成模长 ~174µT、倾斜补偿航向偏 ~30°（#62 的定义
+/// 区间：(90,220] µT 降权弱融合），持续 20s 后撤除，再飞 5s。
+/// 验证 #62：干扰期间样本 Degraded 且仍参与融合、航向被拉偏 ≤10°、
+/// 恢复后 5s 回到 ≤2°、全程不进 Emergency。
+pub fn mag_motor_interference() -> Report {
+    // 由"模长 174µT + 航向偏 30°"反推的世界系恒定干扰（见 plant.rs 注释）
+    const DIST_UT: f32 = 139.0;
+    const DIST_DIR_DEG: f32 = 38.27;
+
+    let mut r = Rig::new();
+    r.plant.set_attitude(0.0, 0.0);
+    r.plant.yaw = 90.0;
+    r.mag_mode = MagInject::Normal;
+    // 先正常运行 3s（地面静止）锚定参考 + 定准 Yaw
+    r.run(3.0, idle_pose(), true, bat_ok());
+    let yaw_true = r.plant.yaw;
+    let yaw_before = r.last.attitude.yaw;
+    let mut pre_err = yaw_before - yaw_true;
+    while pre_err > 180.0 {
+        pre_err -= 360.0;
+    }
+    while pre_err < -180.0 {
+        pre_err += 360.0;
+    }
+
+    r.arm_and_takeoff();
+    let flying = r.last.state == FlightState::Flying;
+
+    // 注入中度持续干扰（世界系恒定矢量，3600 拍 = 9s 观察起转后的稳定段）
+    r.plant.mag_dist_ut = DIST_UT;
+    r.plant.mag_dist_dir_deg = DIST_DIR_DEG;
+    let mut max_dev = 0.0f32;
+    let mut max_norm = 0.0f32;
+    let mut degraded_ticks = 0u32;
+    let mut emergency = false;
+    let mut fused_ticks = 0u32;
+    let n = (20.0 / DT).round() as u32;
+    for i in 0..n {
+        let out = r.tick(fly_pose(), true, bat_ok());
+        if out.state == FlightState::Emergency {
+            emergency = true;
+        }
+        if r.ctrl.filter.mag_degraded() {
+            degraded_ticks += 1;
+            if r.ctrl.filter.mag_fused() {
+                fused_ticks += 1;
+            }
+        }
+        // 干扰期间（全部拍，不只降权拍）的航向偏差
+        let mut dev = out.attitude.yaw - yaw_true;
+        while dev > 180.0 {
+            dev -= 360.0;
+        }
+        while dev < -180.0 {
+            dev += 360.0;
+        }
+        max_dev = max_dev.max(dev.abs());
+        // 干扰段实际磁场模长（每 4 拍采样一次，省开销）
+        if i % 4 == 0 {
+            let m = r.plant.mag_body_with_dist(DIST_UT, DIST_DIR_DEG);
+            let norm = (m.x * m.x + m.y * m.y + m.z * m.z).sqrt()
+                * crate::plant::MAG_UT_PER_LSB;
+            if i > n / 2 {
+                // 姿态接近悬停后取稳定段模长（起转瞬间姿态还在变）
+                max_norm = max_norm.max(norm);
+            }
+        }
+    }
+
+    // 撤除干扰，恢复真实地磁，再飞 5s
+    r.plant.mag_dist_ut = 0.0;
+    r.plant.mag_dist_dir_deg = 0.0;
+    let n = (5.0 / DT).round() as u32;
+    for _ in 0..n {
+        let out = r.tick(fly_pose(), true, bat_ok());
+        if out.state == FlightState::Emergency {
+            emergency = true;
+        }
+    }
+    let mut rec_err = r.last.attitude.yaw - yaw_true;
+    while rec_err > 180.0 {
+        rec_err -= 360.0;
+    }
+    while rec_err < -180.0 {
+        rec_err += 360.0;
+    }
+
+    let degraded_seen = degraded_ticks > 0;
+    let degraded_fused = fused_ticks > 0;
+    let ok = flying
+        && !emergency
+        && degraded_seen
+        && degraded_fused
+        && max_dev <= 10.0
+        && rec_err.abs() <= 2.0;
+    Report {
+        name: "mag_motor_interference",
+        ok,
+        detail: format!(
+            "真航向 {:.1}° 起飞前误差 {:.2}° → 干扰20s(模长 {:.1}µT/偏30°) 降权{}拍(融合{}拍) 期间最大偏差 {:.2}°(≤10°) → 撤除5s 末误差 {:.2}°(≤2°), Emergency={}",
+            yaw_true,
+            pre_err.abs(),
+            max_norm,
+            degraded_ticks,
+            fused_ticks,
+            max_dev,
+            rec_err.abs(),
+            emergency
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #66 场景 (c)：极端强磁尖峰拒收。
+/// 参考正确锚定并稳定后，每 10 拍注入一次模长 > 250µT 的尖峰，持续 10s。
+/// 尖峰拍应被模长门硬拒收（reject_count 增加），且不得污染航向与姿态。
+pub fn mag_spike_reject() -> Report {
+    let mut r = Rig::new();
+    r.plant.set_attitude(0.0, 0.0);
+    r.plant.yaw = 90.0;
+    r.mag_mode = MagInject::Normal;
+    // 先正常静止 3s：参考锚定、Yaw 定准
+    r.run(3.0, idle_pose(), true, bat_ok());
+    let yaw_true = r.plant.yaw;
+    let rejects_before = r.ctrl.filter.mag_reject_count();
+
+    // 每 10 拍一次、模长 > 250µT 的尖峰（260µT 沿机体 X 叠加在 ~47µT
+    // 地磁上：yaw=90° 时地磁机体 X 分量为 0，合成模长
+    // sqrt(260²+40²+25²) ≈ 264µT > 250µT），持续 10s
+    r.plant.mag_spike = Some((10, 260.0));
+    let mut max_dev = 0.0f32;
+    let mut max_rp = 0.0f32;
+    let n = (10.0 / DT).round() as u32;
+    for _ in 0..n {
+        let out = r.tick(idle_pose(), true, bat_ok());
+        let mut dev = out.attitude.yaw - yaw_true;
+        while dev > 180.0 {
+            dev -= 360.0;
+        }
+        while dev < -180.0 {
+            dev += 360.0;
+        }
+        max_dev = max_dev.max(dev.abs());
+        max_rp = max_rp.max(out.attitude.roll.abs()).max(out.attitude.pitch.abs());
+    }
+    let rejects_after = r.ctrl.filter.mag_reject_count();
+    let rejects = rejects_after.saturating_sub(rejects_before);
+
+    let ok = rejects > 0 && max_dev <= 2.0 && max_rp < 2.0;
+    Report {
+        name: "mag_spike_reject",
+        ok,
+        detail: format!(
+            "真航向 {:.1}° 尖峰10s(每10拍/260µT→合成~264µT>250µT) → 拒绝{}拍，期间最大 Yaw 偏差 {:.2}°(≤2°)，R/P 估计最大 {:.2}°(<2°)",
+            yaw_true, rejects, max_dev, max_rp
+        ),
+        frames: r.frames,
+    }
+}
+
 pub fn all() -> Vec<fn() -> Report> {
     vec![
         nominal,
@@ -2304,6 +2505,9 @@ pub fn all() -> Vec<fn() -> Report> {
         gps_boundary,
         pos_boundary,
         mixer_desat_high_throttle,
+        mag_late_start,
+        mag_motor_interference,
+        mag_spike_reject,
     ]
 }
 
