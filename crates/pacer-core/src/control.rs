@@ -1474,18 +1474,17 @@ mod tests {
             let _ = c.step(lost, DT);
         }
         // B 相：放平工况 + 向上余速——25° 倾斜（accel.x 静力学一致），
-        // ToF 继续恒速上移使 est.vz 保持判据以上（与刹车段同判据条
-        // 件），油门仍低。旧门控（只看 vz）会缩放；新门控（倾角 ≥
-        // 15°）不缩放。
+        // ToF 冻结在量程内偏上方（est.z 之上有恒定正残差，KF 的 K_VZ
+        // 把 est.vz 持续顶在判据以上——与五轮整改单测相反，这里正是
+        // 需要 vz > 判据的工况），定高持续要求下沉、油门保持低位。
+        // ToF 取 3.7m（< 4.0m 量程上限，不触救援资格失效）。
         let mut seen = false;
         let mut max_span = 0.0f32;
+        let tof_hold = 3700u16;
         for _ in 0..((2.5 / DT) as usize) {
-            t += DT;
-            tof_hold = 2200.0 + vz_sim * t * 1000.0;
             let mut s2 = level_sample();
-            // 倾斜 25°：accel.x = −g·sin25°（静力学一致），accel.z 按
-            // 25° 静力学 g·cos25° 再加刹车偏置（保持 est.vz 判据以上
-            // 的同时倾斜读数真实）
+            // 倾斜 25°：accel.x = −g·sin25°（静力学一致），accel.z =
+            // g·cos25° + a_bias（保持 est.vz 判据以上的同时倾斜读数真实）
             s2.accel.x = -crate::altitude::G * 0.422_618_3;
             s2.accel.z = crate::altitude::G * 0.906_307_8 + a_bias;
             let lost = TickInput {
@@ -1493,7 +1492,7 @@ mod tests {
                 rc: fly_pose(),
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
-                tof_mm: Some(tof_hold as u16),
+                tof_mm: Some(tof_hold),
                 pos: None,
             };
             let out = c.step(lost, DT);
