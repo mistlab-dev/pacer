@@ -521,7 +521,13 @@ impl<M: Mixer> ControlLoop<M> {
                  * （master 逐路 clamp 0.06–0.08），刹车段结束时剩余爬升
                  * 速度 0.62/1.3 m/s 消不掉（阻尼关），顶出 ToF 量程后
                  * 持续爬升 36–502m。控制层按复验指定方式处理：等待期
-                 * 定高油门低于悬停点−门限余量、**且 est.vz 高于刹车判
+                 * 定高油门低于悬停点−门限余量、**机身近水平
+                 * （LOSTLINK_BRAKE_TILT_MAX_DEG：六轮整改 8080678254
+                 * ——est.vz 判据仍盖住放平期的短暂向上余速，等待拍里
+                 * 实际缩放 169 拍、2s 后估计倾角 0.4° vs master 0.0°；
+                 * 真正的定高刹车段发生在机身近水平的平飞切入后，大
+                 * 倾角 + 大修正 = 放平中，修正完整保留）、**且 est.vz
+                 * 高于刹车判
                  * 据（五轮整改 8068535216：上一轮宽门限把等待放平的低
                  * 油门拍也盖住，lostlink_level 放平 2s 后 8.0°，master
                  * 0.0°——真正的定高刹车段特征是 est.vz 明确向上被压回，
@@ -540,6 +546,8 @@ impl<M: Mixer> ControlLoop<M> {
                  * 不在此列，差动完整保留——lostlink_level、mixer_desat
                  * 等场景行为不变。 */
                 if self.alt_est.valid
+                    && self.flight.tilt(att.roll, att.pitch)
+                        < crate::config::LOSTLINK_BRAKE_TILT_MAX_DEG
                     && out.throttle < crate::config::CFG_HOVER_THROTTLE - crate::config::LOSTLINK_BRAKE_GATE_MARGIN
                     && self.alt_est.vz > crate::config::LOSTLINK_BRAKE_VZ_MIN
                 {
@@ -1420,6 +1428,103 @@ mod tests {
         assert!(
             max_span > span_cap,
             "放平期低油门拍修正不被缩放（跨度 {:.4} > {:.4}）",
+            max_span,
+            span_cap
+        );
+    }
+
+    /// #65 六轮整改（复验 8080678254）：等待放平期间即使 est.vz 高于
+    /// 刹车判据、油门低于门限、且本拍会低端饱和，只要机身明显倾斜
+    /// （估计倾角 ≥ LOSTLINK_BRAKE_TILT_MAX_DEG）就保留完整 Roll/
+    /// Pitch 修正——est.vz > 0.30 会盖住放平期的短暂向上余速，仅凭
+    /// vz 判据时等待拍仍被缩放 169 拍（lostlink_level 2s 后 0.4° vs
+    /// master 0.0°）。构造：A 相真实刹车段（同上单测，机身水平）；
+    /// B 相 25° 倾斜 + ToF 恒速上移（est.vz 保持判据以上）+ 低油门
+    /// ——若缩放仍按 vz 单判据执行，这些拍的差动跨度会被压到
+    /// 2·(MEAN_MAX − lo) 以下；新门控下修正完整保留。
+    #[test]
+    fn lostlink_leveling_tilted_ignores_brake_scaling_even_with_upward_vz() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let frames = (crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32
+            / 1000.0
+            + 0.1)
+            / DT;
+        let a_bias = 2.0f32;
+        let vz_sim = 0.6f32;
+        let mut t = 0.0f32;
+        // A 相：真实刹车段——机身水平、est.vz 明确向上，定高锁高后
+        // 刹车（est.vz > 判据、油门贴怠速下限），保证等待态与定高
+        // 状态被真实建立。
+        let n_a = frames as usize + (1.6 / DT) as usize;
+        let mut tof_hold;
+        for _ in 0..n_a {
+            t += DT;
+            tof_hold = 2200.0 + vz_sim * t * 1000.0;
+            let mut s2 = level_sample();
+            s2.accel.z += a_bias;
+            let lost = TickInput {
+                sample: Some(s2),
+                rc: fly_pose(),
+                remote_valid: false,
+                battery_raw: Some(bat_ok()),
+                tof_mm: Some(tof_hold as u16),
+                pos: None,
+            };
+            let _ = c.step(lost, DT);
+        }
+        // B 相：放平工况 + 向上余速——25° 倾斜（accel.x 静力学一致），
+        // ToF 继续恒速上移使 est.vz 保持判据以上（与刹车段同判据条
+        // 件），油门仍低。旧门控（只看 vz）会缩放；新门控（倾角 ≥
+        // 15°）不缩放。
+        let mut seen = false;
+        let mut max_span = 0.0f32;
+        for _ in 0..((2.5 / DT) as usize) {
+            t += DT;
+            tof_hold = 2200.0 + vz_sim * t * 1000.0;
+            let mut s2 = level_sample();
+            // 倾斜 25°：accel.x = −g·sin25°（静力学一致），accel.z 按
+            // 25° 静力学 g·cos25° 再加刹车偏置（保持 est.vz 判据以上
+            // 的同时倾斜读数真实）
+            s2.accel.x = -crate::altitude::G * 0.422_618_3;
+            s2.accel.z = crate::altitude::G * 0.906_307_8 + a_bias;
+            let lost = TickInput {
+                sample: Some(s2),
+                rc: fly_pose(),
+                remote_valid: false,
+                battery_raw: Some(bat_ok()),
+                tof_mm: Some(tof_hold as u16),
+                pos: None,
+            };
+            let out = c.step(lost, DT);
+            if out.state == FlightState::LostLinkWait
+                && c.alt_est.vz > crate::config::LOSTLINK_BRAKE_VZ_MIN
+                && out.throttle < CFG_HOVER_THROTTLE - LOSTLINK_BRAKE_GATE_MARGIN
+                && {
+                    let a = c.filter.attitude();
+                    (a.roll * a.roll + a.pitch * a.pitch).sqrt()
+                        >= crate::config::LOSTLINK_BRAKE_TILT_MAX_DEG
+                }
+            {
+                seen = true;
+                let roll_diff =
+                    (out.motors[0] + out.motors[2]) - (out.motors[1] + out.motors[3]);
+                let pitch_diff =
+                    (out.motors[2] + out.motors[3]) - (out.motors[0] + out.motors[1]);
+                let span = roll_diff.abs() + pitch_diff.abs();
+                if span > max_span {
+                    max_span = span;
+                }
+            }
+        }
+        assert!(
+            seen,
+            "应有 est.vz > 刹车判据且机身倾斜的等待期低油门拍（放平+向上余速工况）"
+        );
+        let span_cap = 2.0 * (LOSTLINK_BRAKE_MEAN_MAX - CFG_MIXER_THROTTLE_MIN);
+        assert!(
+            max_span > span_cap,
+            "大倾角放平期修正不被刹车段缩放（est.vz 在判据以上仍保留完整修正，跨度 {:.4} > {:.4}）",
             max_span,
             span_cap
         );
