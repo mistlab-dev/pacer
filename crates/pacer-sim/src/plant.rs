@@ -76,6 +76,21 @@ pub struct Plant {
     pub a_horiz_y: f32,
     /// #33：磁环境注入模式（模拟数据，不代表真机已接磁计）
     pub mag_inj: MagInject,
+    /// #66：磁力计延迟上线（s）——仿真时间小于该值时 synth_mag 输出
+    /// 全零（磁计尚未上电/未回数据），默认 0 = 不给延迟。
+    /// 用于 mag_late_start 验证 #61 的"首次锚定用磁航向重设 Yaw"。
+    pub mag_delay_s: f32,
+    /// #66：世界系水平面内的恒定磁干扰矢量（µT）与相对世界地磁水平
+    /// 分量（北向 +X）的偏转角（度，逆时针/东偏为正）。默认 0 = 无干扰。
+    /// 用于生成 #62 所说的中度持续干扰（合成机体系模长 ~174 µT、倾斜
+    /// 补偿后磁航向偏 ~30°）：mag_dist_ut=139、mag_dist_dir_deg=38.27
+    /// 由这两个目标反推（见场景 mag_motor_interference 的 detail）。
+    pub mag_dist_ut: f32,
+    pub mag_dist_dir_deg: f32,
+    /// #66：强磁尖峰注入 (N 拍周期, 尖峰模长 µT)，默认 None。每 N 拍
+    /// 在机体 X 轴方向叠加一次该模长的矢量（合成后总模长 > 250 µT），
+    /// 用于 mag_spike_reject 验证模长超软门限的硬拒收。
+    pub mag_spike: Option<(u32, f32)>,
 }
 
 /// #33：磁环境注入模式。Normal=正常地磁（世界系 ~45µT，北向水平 +
@@ -118,10 +133,26 @@ impl Plant {
     /// 地磁世界矢量：水平北向 MAG_WORLD_X + 垂直向下 MAG_WORLD_Z
     /// （本仿真 z 轴向上，向下 = −z，故世界矢量 (X, 0, −Z)）。
     pub fn mag_body(&self) -> pacer_core::Vec3 {
+        self.mag_body_with_dist(0.0, 0.0)
+    }
+
+    /// #66：带世界系水平恒定干扰的机体磁通（LSB）。
+    /// `dist_ut`/`dist_dir_deg` 为 0 时与 `mag_body()` 完全等价（既有场景
+    /// 输出不变）。干扰在世界系叠加到地磁矢量上：世界磁 = (X + dx, dy, −Z)，
+    /// 其中 (dx, dy) = dist_ut·(cos θ, sin θ)（θ 相对北向水平分量方向）。
+    /// 同一合成矢量的模长与倾斜补偿航向对任意姿态一致，因此干扰下的
+    /// "模长 ~174 µT + 航向偏 ~30°"是两个世界系参数就能描述的确定几何。
+    pub fn mag_body_with_dist(&self, dist_ut: f32, dist_dir_deg: f32) -> pacer_core::Vec3 {
         if self.mag_inj == MagInject::Off {
             return pacer_core::Vec3::ZERO;
         }
         use pacer_core::math_util::deg2rad;
+        let (dx, dy) = if dist_ut != 0.0 {
+            let th = deg2rad(dist_dir_deg);
+            (dist_ut * th.cos(), dist_ut * th.sin())
+        } else {
+            (0.0, 0.0)
+        };
         let (r, p, y) = (
             deg2rad(self.roll),
             deg2rad(self.pitch),
@@ -130,13 +161,18 @@ impl Plant {
         let (sr, cr) = (r.sin(), r.cos());
         let (sp, cp) = (p.sin(), p.cos());
         let (sy, cy) = (y.sin(), y.cos());
-        // Rx(−r)·Ry(−p)·Rz(−y)·(X, 0, −Z)
-        let a = MAG_WORLD_X * cy * cp + MAG_WORLD_Z * sp;
-        let b = -MAG_WORLD_X * sy;
-        let c = MAG_WORLD_X * cy * sp - MAG_WORLD_Z * cp;
+        // Rx(−r)·Ry(−p)·Rz(−y)·(X + dx, dy, −Z)
+        // 先绕 z 转（yaw），再绕 y（pitch），最后绕 x（roll）：
+        // 与 synth_sample 的重力投影同一族（world→body 被动旋转）。
+        let xw = MAG_WORLD_X + dx;
+        let u1 = cy * xw + sy * dy;
+        let u2 = -sy * xw + cy * dy;
+        let c = -MAG_WORLD_Z;
+        let a = cp * u1 - sp * c;
+        let tt = sp * u1 + cp * c;
         let mx_b = a;
-        let my_b = b * cr + c * sr;
-        let mz_b = -b * sr + c * cr;
+        let my_b = u2 * cr + tt * sr;
+        let mz_b = -u2 * sr + tt * cr;
         // µT → LSB（AK09916 灵敏度，见 MAG_UT_PER_LSB 注释）
         pacer_core::Vec3::new(
             mx_b / MAG_UT_PER_LSB,
@@ -325,14 +361,30 @@ pub fn synth_mag(plant: &Plant, t_us: u64, noise: &mut Noise) -> pacer_core::Vec
     // 确定性 ±1 LSB 抖动（-1,0,1,0 循环）：不消耗共享 Noise 流，
     // 磁注入的开启/关闭不影响其他场景的噪声轨迹
     let jit = ((tick % 4) as i32) - 1;
+    // #66：磁力计延迟上线——仿真时间小于 mag_delay_s 时全零（磁计
+    // 尚未回数据，与 Off 的无数据流语义一致，不计拒绝）。
+    // 比较用 µs 整数（f32 在 4e7 µs 量级步长已到 4µs，整数更稳）。
+    if plant.mag_delay_s > 0.0 {
+        let delay_us = (plant.mag_delay_s * 1e6) as u64;
+        if t_us < delay_us {
+            return pacer_core::Vec3::ZERO;
+        }
+    }
     let base = plant.mag_body();
     match plant.mag_inj {
         MagInject::Off => pacer_core::Vec3::ZERO,
-        MagInject::Normal => pacer_core::Vec3::new(
-            base.x + jit as f32,
-            base.y - jit as f32,
-            base.z + jit as f32,
-        ),
+        // #66 处理顺序：mag_body → 叠加恒定干扰 → 叠加尖峰 → ±1 LSB 抖动
+        MagInject::Normal => {
+            let mut m = plant.mag_body_with_dist(plant.mag_dist_ut, plant.mag_dist_dir_deg);
+            if let Some((period, spike_ut)) = plant.mag_spike {
+                if period > 0 && tick % (period as u64) == 0 {
+                    // 机体 X 轴方向的强尖峰（µT → LSB）。合成模长 =
+                    // sqrt(地磁² + 尖峰² + 2·地磁·尖峰·cos) 远大于软门限
+                    m.x += spike_ut / MAG_UT_PER_LSB;
+                }
+            }
+            pacer_core::Vec3::new(m.x + jit as f32, m.y - jit as f32, m.z + jit as f32)
+        }
         MagInject::Interference => {
             // 电机/电源干扰：快变随机矢量叠加在真地磁上（LSB 级 ~±45µT
             // 摆动 + 模长扰动），特征是相邻拍大幅跳变
@@ -368,5 +420,203 @@ pub fn synth_mag(plant: &Plant, t_us: u64, noise: &mut Noise) -> pacer_core::Vec
                 )
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pacer_core::math_util::deg2rad;
+
+    /// 合成磁通模长（µT）
+    fn norm_ut(m: pacer_core::Vec3) -> f32 {
+        (m.x * m.x + m.y * m.y + m.z * m.z).sqrt() * MAG_UT_PER_LSB
+    }
+
+    /// 倾斜补偿罗盘航向（度），与 pacer-core filter::mag_heading_deg 同公式
+    fn heading_deg(roll: f32, pitch: f32, m: pacer_core::Vec3) -> f32 {
+        let (r, p) = (deg2rad(roll), deg2rad(pitch));
+        let (sr, cr) = (r.sin(), r.cos());
+        let (sp, cp) = (p.sin(), p.cos());
+        let mx2 = m.x * cp + m.y * sr * sp + m.z * cr * sp;
+        let my2 = m.y * cr - m.z * sr;
+        (-my2).atan2(mx2).to_degrees()
+    }
+
+    /// #66：默认参数下六种模式输出与改动前逐位一致。
+    /// "改动前" = 只用原有 mag_body()（无干扰/无尖峰）+ 原有抖动序列与
+    /// 各自模式的噪声特征，因此用同种子 Noise 两条流对照。
+    #[test]
+    fn default_params_keep_legacy_output() {
+        for mode in [
+            MagInject::Off,
+            MagInject::Normal,
+            MagInject::Interference,
+            MagInject::Bias,
+            MagInject::Stuck,
+            MagInject::Outlier,
+        ] {
+            for (yaw, roll, pitch) in [(0.0, 0.0, 0.0), (90.0, 0.0, 0.0), (135.0, 5.0, -4.0)] {
+                let mut plant = Plant::new();
+                plant.yaw = yaw;
+                plant.roll = roll;
+                plant.pitch = pitch;
+                plant.mag_inj = mode;
+                // 两条同种子噪声流：一条喂 synth_mag，一条算期望值
+                let mut n_got = Noise::new(0x5EED);
+                let mut n_exp = Noise::new(0x5EED);
+                let mut legacy_ok = true;
+                for tick in 0..400u64 {
+                    let t_us = tick * 2500;
+                    let got = synth_mag(&plant, t_us, &mut n_got);
+                    let jit = ((tick % 4) as i32) - 1;
+                    let base = plant.mag_body_with_dist(0.0, 0.0);
+                    let expected = match mode {
+                        MagInject::Off => pacer_core::Vec3::ZERO,
+                        MagInject::Normal => pacer_core::Vec3::new(
+                            base.x + jit as f32,
+                            base.y - jit as f32,
+                            base.z + jit as f32,
+                        ),
+                        MagInject::Interference => {
+                            let (jx, jy, jz) = (
+                                300.0 * n_exp.next_f32(),
+                                300.0 * n_exp.next_f32(),
+                                300.0 * n_exp.next_f32(),
+                            );
+                            pacer_core::Vec3::new(base.x + jx, base.y + jy, base.z + jz)
+                        }
+                        MagInject::Bias => pacer_core::Vec3::new(
+                            base.x + 500.0 + jit as f32,
+                            base.y - 200.0 - jit as f32,
+                            base.z + 300.0 + jit as f32,
+                        ),
+                        MagInject::Stuck => pacer_core::Vec3::new(100.0, 50.0, 150.0),
+                        MagInject::Outlier => {
+                            if tick % 50 == 0 {
+                                pacer_core::Vec3::new(2000.0, -1500.0, 800.0)
+                            } else {
+                                pacer_core::Vec3::new(
+                                    base.x + jit as f32,
+                                    base.y - jit as f32,
+                                    base.z + jit as f32,
+                                )
+                            }
+                        }
+                    };
+                    let eq =
+                        got.x == expected.x && got.y == expected.y && got.z == expected.z;
+                    legacy_ok &= eq;
+                }
+                assert!(
+                    legacy_ok,
+                    "默认参数下 {:?} 模式输出应与改动前一致（yaw={yaw} roll={roll} pitch={pitch}）",
+                    mode
+                );
+            }
+        }
+    }
+
+    /// #66：mag_delay_s 生效——延迟期内全零（与 Off 的无数据流语义一致），
+    /// 延迟结束后恢复正常地磁。
+    #[test]
+    fn mag_delay_blanks_until_elapsed() {
+        let mut plant = Plant::new();
+        plant.yaw = 90.0;
+        plant.mag_inj = MagInject::Normal;
+        plant.mag_delay_s = 1.2;
+        let mut n = Noise::new(7);
+        // 延迟期内（0 ~ 1.199s）：全零
+        for t_us in (0..1_200_000u64).step_by(2500) {
+            let m = synth_mag(&plant, t_us, &mut n);
+            assert_eq!(
+                (m.x, m.y, m.z),
+                (0.0, 0.0, 0.0),
+                "mag_delay_s=1.2 时 t={} µs 应输出全零",
+                t_us
+            );
+        }
+        // 延迟结束（≥1.2s）：恢复真实地磁（模长 ~47 µT）
+        let m = synth_mag(&plant, 1_200_000, &mut n);
+        let norm = norm_ut(m);
+        assert!(
+            (norm - 47.17).abs() < 1.0,
+            "延迟结束后应恢复正常地磁模长 ~47 µT，实际 {} µT",
+            norm
+        );
+        assert!(
+            heading_deg(0.0, 0.0, m) > 85.0 && heading_deg(0.0, 0.0, m) < 95.0,
+            "延迟结束后航向应约 90°，实际 {}°",
+            heading_deg(0.0, 0.0, m)
+        );
+    }
+
+    /// #66：默认 mag_delay_s=0 不产生延迟（第一拍就有数据）。
+    #[test]
+    fn mag_delay_default_zero_no_blank() {
+        let mut plant = Plant::new();
+        plant.mag_inj = MagInject::Normal;
+        let mut n = Noise::new(7);
+        let m = synth_mag(&plant, 0, &mut n);
+        assert!(norm_ut(m) > 40.0, "默认无延迟，首拍应有地磁数据");
+    }
+
+    /// #66：恒定干扰下模长与航向偏转落在设定范围（模长 ~174 µT、
+    /// 航向偏 ~30°），且对任意初始航向与小幅倾斜一致（世界系叠加）。
+    #[test]
+    fn mag_dist_gives_174ut_and_30deg_heading_offset() {
+        let mut plant = Plant::new();
+        plant.mag_inj = MagInject::Normal;
+        plant.mag_dist_ut = 139.0;
+        plant.mag_dist_dir_deg = 38.27;
+        let mut n = Noise::new(7);
+        for yaw in [0.0f32, 45.0, 90.0, 135.0, 180.0, -60.0] {
+            for (roll, pitch) in [(0.0f32, 0.0f32), (2.0, 0.0), (0.0, -2.0), (1.5, 1.0)] {
+                plant.yaw = yaw;
+                plant.roll = roll;
+                plant.pitch = pitch;
+                let m = synth_mag(&plant, 4000, &mut n);
+                let norm = norm_ut(m);
+                assert!(
+                    norm >= 165.0 && norm <= 185.0,
+                    "干扰段模长应在 165–185 µT（议题口径 174 µT），实际 {} µT",
+                    norm
+                );
+                let mut off = heading_deg(roll, pitch, m) - yaw;
+                while off > 180.0 {
+                    off -= 360.0;
+                }
+                while off < -180.0 {
+                    off += 360.0;
+                }
+                assert!(
+                    off.abs() >= 27.0 && off.abs() <= 33.0,
+                    "倾斜补偿航向偏转应约 30°，实际 {}°（yaw={yaw} roll={roll} pitch={pitch}）",
+                    off.abs()
+                );
+            }
+        }
+    }
+
+    /// #66：强磁尖峰按拍周期叠加，尖峰拍模长 > 250 µT，其余拍为正常地磁。
+    #[test]
+    fn mag_spike_only_on_period_ticks() {
+        let mut plant = Plant::new();
+        plant.yaw = 90.0;
+        plant.mag_inj = MagInject::Normal;
+        plant.mag_spike = Some((10, 260.0));
+        let mut n = Noise::new(7);
+        // tick = t_us/2500：tick%10==0 的拍为尖峰拍
+        let spike = synth_mag(&plant, 10 * 2500, &mut n);
+        assert!(
+            norm_ut(spike) > 250.0,
+            "尖峰拍模长应 > 250 µT，实际 {} µT",
+            norm_ut(spike)
+        );
+        let normal = synth_mag(&plant, 11 * 2500, &mut n);
+        assert!(
+            (norm_ut(normal) - 47.17).abs() < 1.0,
+            "非尖峰拍应为正常地磁 ~47 µT，实际 {} µT",
+            norm_ut(normal)
+        );
     }
 }
