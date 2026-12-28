@@ -74,11 +74,12 @@ impl Default for BaroHealthConfig {
 /// p = p0·(1 − L·h/T0)^k → h = T0/L·(1 − (p/p0)^(1/k))。
 /// 芯片无关：只依赖物理常数；p ≤ 0 或异常时返回 None。
 pub fn altitude_from_pressure(p_pa: f32) -> Option<f32> {
+    use crate::math_util::powf;
     if !(p_pa > 0.0) {
         return None;
     }
     let ratio = p_pa / ISA_P0_PA;
-    let h = ISA_T0_K / ISA_LAPSE_K_PER_M * (1.0 - ratio.powf(ISA_EXPONENT_INV));
+    let h = ISA_T0_K / ISA_LAPSE_K_PER_M * (1.0 - powf(ratio, ISA_EXPONENT_INV));
     Some(h)
 }
 

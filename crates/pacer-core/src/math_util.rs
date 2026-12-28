@@ -54,6 +54,12 @@ pub fn fabsf(x: f32) -> f32 {
 
 #[cfg(test)]
 #[inline]
+pub fn powf(x: f32, y: f32) -> f32 {
+    x.powf(y)
+}
+
+#[cfg(test)]
+#[inline]
 pub fn cosf(x: f32) -> f32 {
     x.cos()
 }
@@ -86,6 +92,13 @@ pub fn sqrtf(x: f32) -> f32 {
 #[inline]
 pub fn fabsf(x: f32) -> f32 {
     libm::fabsf(x)
+}
+
+/// #78：压高公式用（no_std 下 libm::powf；宿主测试用 std 方法）
+#[cfg(not(test))]
+#[inline]
+pub fn powf(x: f32, y: f32) -> f32 {
+    libm::powf(x, y)
 }
 
 #[cfg(not(test))]
