@@ -3758,18 +3758,14 @@ mod app {
                 pos.notify_loss();
             }
         }
-        // #24：位置保持开关——开且本拍有可用位置时 engage（锁定当前
-        // 位置为目标）；关或无可用位置交回（control 层在 pos=None 时
-        // 自动 disengage，与遥控接管同路径）。
-        if pos_hold_on && ctrl.flight.state == FlightState::Flying {
-            if let Some(pv) = pos.take(now_us) {
-                if ctrl.pos_hold.target.is_none() {
-                    ctrl.engage_pos_hold(pv.x, pv.y);
-                }
-            }
-        } else if ctrl.pos_hold.target.is_some() {
-            ctrl.disengage_pos_hold();
-        }
+        // #24/#76：位置保持开关——每拍处理走 pacer-core 共享逻辑
+        // （apply_pos_hold_switch，仿真同一实现）：Flying 中开且有可用
+        // 定位时锁定当前位置为目标、关则清目标（control 层在 pos=None
+        // 时自动 disengage，与遥控接管同路径）；**Rth 返航中保留回家
+        // 点目标不受手动开关影响**——旧实现 pos_hold_on=false（默认）
+        // 时每拍 disengage，把返航刚锁定的原点目标清掉，飞机显示返航
+        // 却飞不回去（#76 缺陷）。
+        ctrl.apply_pos_hold_switch(pos_hold_on, pos.take(now_us));
         let out = ctrl.step(
             TickInput {
                 sample,
