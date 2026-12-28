@@ -233,9 +233,14 @@ impl AltitudeEstimator {
                         self.valid = true;
                         self.source = AltSource::Baro;
                         self.baro_grace_s = 0.0;
-                    } else {
+                    } else if self.source != AltSource::Baro {
                         self.valid = false;
                     }
+                    /* 已处于气压主用且本拍无新气压帧时，不在此处提前置
+                     * invalid——统一交给下方 AltSource::Baro 分支按
+                     * baro_grace_s 宽限（0.3s）计时，超出宽限后再置
+                     * invalid；否则气压采样率低于控制拍的无新帧拍会被
+                     * 误判失效，0.3s 丢失宽限形同虚设。 */
                 }
             }
         }
