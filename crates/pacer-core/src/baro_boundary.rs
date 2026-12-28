@@ -188,6 +188,15 @@ impl BaroBoundary {
                 return;
             }
         };
+        // 有效性检查：每一帧（含第一帧——此前只在有 last_good 的跳变
+        // 检查里隐式判，第一帧 NaN/inf/≤0 会被存成参照，之后的正常
+        // 气压被一直当跳变拒绝）。无效帧立即丢弃：不更新 last_good /
+        // pending / frozen_s，下一帧正常气压成为基准正常输出。
+        if !pa.is_finite() || pa <= 0.0 {
+            self.last_status = BaroStatus::Unhealthy;
+            self.unhealthy_count = self.unhealthy_count.wrapping_add(1);
+            return;
+        }
         // 过期帧：采集时刻距当前太久，丢弃（防旧帧当新读数）
         let age_s = now_us.saturating_sub(sample_us) as f32 / 1e6;
         if age_s > self.cfg.max_age_s {
@@ -340,5 +349,62 @@ mod tests {
             }
         }
         assert_eq!(b.status(), BaroStatus::Unhealthy, "恒定读数 2s 应判卡死");
+    }
+
+    /// 复验二阻塞项：第一帧无效气压（inf/-inf/nan/0/负数）必须被
+    /// 挡下且不得存为参照——否则之后的正常气压会被一直当跳变拒绝。
+    /// 每种无效值：该帧 Unhealthy + take() None + 参照未污染；随后
+    /// 正常气压恢复 Fresh 并取回。
+    #[test]
+    fn invalid_first_frame_rejected_then_recovery() {
+        let bad = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.0,
+            -5.0,
+        ];
+        for (k, v) in bad.iter().enumerate() {
+            let mut b = BaroBoundary::new(true);
+            let t0 = (k as u64 + 1) * 1_000_000;
+            b.push(Some(*v), t0, t0);
+            assert_eq!(
+                b.status(),
+                BaroStatus::Unhealthy,
+                "第一帧无效气压应判 Unhealthy: {:?}",
+                v
+            );
+            assert_eq!(b.take(), None, "无效帧不得产生读数: {:?}", v);
+            assert_eq!(b.unhealthy_count(), 1, "无效帧应计数: {:?}", v);
+            // 参照未被污染：随后的正常气压直接 Fresh 并取回
+            let good = 101_325.0;
+            b.push(Some(good), t0 + 20_000, t0 + 20_000);
+            assert_eq!(
+                b.status(),
+                BaroStatus::Fresh,
+                "无效帧后正常气压应恢复 Fresh: {:?}",
+                v
+            );
+            assert_eq!(b.take(), Some(good), "正常气压应取回: {:?}", v);
+        }
+    }
+
+    /// 无效帧出现在帧流中间（已有参照）：同样被挡下，参照与
+    /// frozen_s 不动，下一帧正常气压恢复。
+    #[test]
+    fn invalid_midstream_frame_rejected() {
+        let mut b = BaroBoundary::new(true);
+        b.push(Some(101_318.0), 1000, 1000);
+        assert_eq!(b.take(), Some(101_318.0));
+        let count_before = b.unhealthy_count();
+        // 中途一帧 NaN（总线错读特征之一）
+        b.push(Some(f32::NAN), 2000, 2000);
+        assert_eq!(b.status(), BaroStatus::Unhealthy);
+        assert_eq!(b.take(), None);
+        assert_eq!(b.unhealthy_count(), count_before + 1);
+        // 参照仍是首帧：下一正常帧（与首帧差 < jump_m）恢复 Fresh
+        b.push(Some(101_318.0), 3000, 3000);
+        assert_eq!(b.status(), BaroStatus::Fresh);
+        assert_eq!(b.take(), Some(101_318.0));
     }
 }
