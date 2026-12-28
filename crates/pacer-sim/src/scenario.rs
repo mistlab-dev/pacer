@@ -2132,12 +2132,13 @@ pub fn baro_lostlink_hold_steady() -> Report {
         }
         r.tick(fly_pose(), true, bat_ok());
     }
-    // 锁定定高并稳定悬停 5s（垂直速度收敛到 ~0，进入等待时无残留
-    // 爬升速度——这是与原场景的关键差别）
+    // 8m 处显式锁高并稳定悬停 5s（垂直速度收敛到 ~0，进入等待时无
+    // 残留爬升速度——这是与原场景的关键差别）
     let engaged = r.ctrl.engage_alt_hold();
     r.run(5.0, fly_pose(), true, bat_ok());
     let stable_vz = r.ctrl.alt_est.vz.abs();
     let pre_err = (r.plant.altitude - r.ctrl.alt_hold.target).abs();
+    let hold_before = r.last.alt_hold_active;
     // 第二次失联：无定位等待 60s，全程连续供气压
     r.pos_on = false;
     r.rc_frame_period = None;
@@ -2172,6 +2173,7 @@ pub fn baro_lostlink_hold_steady() -> Report {
     let end_alt = r.plant.altitude;
     let end_hold = r.last.alt_hold_active;
     let ok = engaged
+        && hold_before
         && pre_err <= 0.5
         && entered_wait
         && hold_active
