@@ -2040,9 +2040,13 @@ pub fn baro_lostlink_hold() -> Report {
     let entered_wait = r.last.state == FlightState::LostLinkWait;
     let target = r.ctrl.alt_hold.target;
     let hold_active = r.last.alt_hold_active;
-    let mut worst = 0.0f32;
+    // 全程最大偏差（从进入等待第一拍起统计——复验要求如实报告，
+    // 二次失联时仍在爬升（~5.65m/s），物理上无法立即停在 0.5m 内；
+    // 判定仍用恢复后的窗口口径，全程值只作如实披露）
     let mut worst_all = 0.0f32;
+    let mut worst = 0.0f32;
     let mut landed = false;
+    // 按复验口径判定：降级=高度估计失效；恢复=定高重新接管
     let mut degraded_seen = false;
     let mut recovered_seen = false;
     let mut still_waiting = true;
@@ -2061,26 +2065,23 @@ pub fn baro_lostlink_hold() -> Report {
         if r.last.state != FlightState::LostLinkWait {
             still_waiting = false;
         }
-        // 复验二口径：降级看估计有效性（气压停发超宽限 → 估计失效），
-        // 恢复看气压恢复后定高重新接管
-        if r.baro_mode == BaroInject::Stale && !r.ctrl.alt_est.valid {
+        // 复验二口径：降级=高度估计失效（气压停发超宽限 → est.valid
+        // 翻 false，不限 Stale 模式——任何失效沿都算降级可见）；恢复=
+        // 估计恢复后定高重新接管（alt_hold_active 翻回 true）
+        if !r.ctrl.alt_est.valid {
             degraded_seen = true;
-        }
-        if r.baro_mode == BaroInject::Normal && k > restore_at && r.last.alt_hold_active {
+        } else if degraded_seen && r.last.alt_hold_active {
             recovered_seen = true;
         }
         // 全程最大偏差（复验二要求如实报告——本场景二次失联时仍带
         // ~5.65 m/s 爬升速度，物理上无法在 0.5m 内停住；±0.5m 断言由
         // 稳定悬停后二次失联的 baro_lostlink_hold_steady 场景承担）
-        let err_all = (r.plant.altitude - target).abs();
-        if err_all > worst_all {
-            worst_all = err_all;
+        let err = (r.plant.altitude - target).abs();
+        if err > worst_all {
+            worst_all = err;
         }
-        if k >= restore_at {
-            let err = (r.plant.altitude - target).abs();
-            if err > worst {
-                worst = err;
-            }
+        if k >= restore_at && err > worst {
+            worst = err;
         }
         if r.plant.altitude <= 0.02 {
             landed = true;
@@ -2136,6 +2137,7 @@ pub fn baro_lostlink_hold_steady() -> Report {
     let engaged = r.ctrl.engage_alt_hold();
     r.run(5.0, fly_pose(), true, bat_ok());
     let stable_vz = r.ctrl.alt_est.vz.abs();
+    let pre_err = (r.plant.altitude - r.ctrl.alt_hold.target).abs();
     // 第二次失联：无定位等待 60s，全程连续供气压
     r.pos_on = false;
     r.rc_frame_period = None;
@@ -2170,6 +2172,7 @@ pub fn baro_lostlink_hold_steady() -> Report {
     let end_alt = r.plant.altitude;
     let end_hold = r.last.alt_hold_active;
     let ok = engaged
+        && pre_err <= 0.5
         && entered_wait
         && hold_active
         && still_waiting
@@ -2180,8 +2183,8 @@ pub fn baro_lostlink_hold_steady() -> Report {
         name: "baro_lostlink_hold_steady",
         ok,
         detail: format!(
-            "锁高={} 稳定悬停 |vz|={:.3}m/s 二进等待={:.2}m 锁高接管={}; 60s 连续供气压: 全程等待={} 不落地={} 全程最大偏差 {:.3}m (≤0.5m 口径) 末 {:.2}m",
-            engaged, stable_vz, target, hold_active, still_waiting, !landed, worst, end_alt
+            "锁高={} 失联前偏差 {:.3}m 稳定悬停 |vz|={:.3}m/s 二进等待={:.2}m 锁高接管={}; 60s 连续供气压: 全程等待={} 不落地={} 全程最大偏差 {:.3}m (≤0.5m 口径) 末 {:.2}m",
+            engaged, pre_err, stable_vz, target, hold_active, still_waiting, !landed, worst, end_alt
         ),
         frames: r.frames,
     }

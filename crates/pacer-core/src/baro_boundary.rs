@@ -189,8 +189,8 @@ impl BaroBoundary {
             }
         };
         // 有效性检查：每一帧（含第一帧——此前只在有 last_good 的跳变
-        // 检查里隐式判，第一帧 NaN/inf/≤0 会被存成参照，之后的正常
-        // 气压被一直当跳变拒绝）。无效帧立即丢弃：不更新 last_good /
+        // 检查里隐式判，无效值一旦成为跳变/卡死参照，之后所有正常帧
+        // 都会被当成跳变拒绝）。无效帧立即丢弃：不更新 last_good /
         // pending / frozen_s，下一帧正常气压成为基准正常输出。
         if !pa.is_finite() || pa <= 0.0 {
             self.last_status = BaroStatus::Unhealthy;
@@ -386,6 +386,10 @@ mod tests {
                 v
             );
             assert_eq!(b.take(), Some(good), "正常气压应取回: {:?}", v);
+            // 再来一帧正常气压（差 < jump_m）仍通过：基准健康
+            b.push(Some(good - 5.0), t0 + 40_000, t0 + 40_000);
+            assert_eq!(b.status(), BaroStatus::Fresh, "bad={:?}", v);
+            assert_eq!(b.take(), Some(good - 5.0), "bad={:?}", v);
         }
     }
 
