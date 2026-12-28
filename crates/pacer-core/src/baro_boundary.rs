@@ -188,6 +188,15 @@ impl BaroBoundary {
                 return;
             }
         };
+        // 有效性检查（首帧也必须执行——无效值一旦成为跳变/卡死参照，
+        // 之后所有正常帧都会被当成跳变拒绝）：非有限（inf/nan）或
+        // ≤0 Pa 的帧直接丢弃，不进任何状态（last_good/pending/frozen_s
+        // 均不动），下一正常帧成为基准正常输出。
+        if !pa.is_finite() || pa <= 0.0 {
+            self.last_status = BaroStatus::Unhealthy;
+            self.unhealthy_count = self.unhealthy_count.wrapping_add(1);
+            return;
+        }
         // 过期帧：采集时刻距当前太久，丢弃（防旧帧当新读数）
         let age_s = now_us.saturating_sub(sample_us) as f32 / 1e6;
         if age_s > self.cfg.max_age_s {
@@ -340,5 +349,34 @@ mod tests {
             }
         }
         assert_eq!(b.status(), BaroStatus::Unhealthy, "恒定读数 2s 应判卡死");
+    }
+
+    /// 首帧无效气压（inf/-inf/nan/0/负数）：必须被丢弃——不得写入
+    /// last_good 成为跳变/卡死参照（否则之后所有正常帧都被当成
+    /// 跳变拒绝，直到重设安装状态）。该帧 Unhealthy + take() None，
+    /// 随后正常帧成为基准 Fresh 输出。
+    #[test]
+    fn first_frame_invalid_dropped_then_normal_recovers() {
+        let bad_firsts: [f32; 5] = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            0.0,
+            -5.0,
+        ];
+        for bad in bad_firsts {
+            let mut b = BaroBoundary::new(true);
+            b.push(Some(bad), 1000, 1000);
+            assert_eq!(b.status(), BaroStatus::Unhealthy, "bad={}", bad);
+            assert_eq!(b.take(), None, "bad={} 无效帧不得出读数", bad);
+            // 之后的正常气压成为基准：Fresh + 可取走（不被跳变误拒）
+            b.push(Some(101_318.0), 21_000, 21_000);
+            assert_eq!(b.status(), BaroStatus::Fresh, "bad={}", bad);
+            assert_eq!(b.take(), Some(101_318.0), "bad={}", bad);
+            // 再来一帧正常气压（差 < jump_m）仍通过：基准健康
+            b.push(Some(101_318.0 - 5.0), 41_000, 41_000);
+            assert_eq!(b.status(), BaroStatus::Fresh, "bad={}", bad);
+            assert_eq!(b.take(), Some(101_318.0 - 5.0), "bad={}", bad);
+        }
     }
 }

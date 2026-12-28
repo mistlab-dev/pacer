@@ -2040,8 +2040,13 @@ pub fn baro_lostlink_hold() -> Report {
     let entered_wait = r.last.state == FlightState::LostLinkWait;
     let target = r.ctrl.alt_hold.target;
     let hold_active = r.last.alt_hold_active;
+    // 全程最大偏差（从进入等待第一拍起统计——复验要求如实报告，
+    // 二次失联时仍在爬升（~5.65m/s），物理上无法立即停在 0.5m 内；
+    // 判定仍用恢复后的窗口口径，全程值只作如实披露）
+    let mut worst_all = 0.0f32;
     let mut worst = 0.0f32;
     let mut landed = false;
+    // 按复验口径判定：降级=高度估计失效；恢复=定高重新接管
     let mut degraded_seen = false;
     let mut recovered_seen = false;
     let mut still_waiting = true;
@@ -2060,16 +2065,17 @@ pub fn baro_lostlink_hold() -> Report {
         if r.last.state != FlightState::LostLinkWait {
             still_waiting = false;
         }
-        if r.baro_mode == BaroInject::Stale {
+        if !r.ctrl.alt_est.valid {
             degraded_seen = true;
-        } else if k > restore_at {
+        } else if degraded_seen && r.last.alt_hold_active {
             recovered_seen = true;
         }
-        if k >= restore_at {
-            let err = (r.plant.altitude - target).abs();
-            if err > worst {
-                worst = err;
-            }
+        let err = (r.plant.altitude - target).abs();
+        if err > worst_all {
+            worst_all = err;
+        }
+        if k >= restore_at && err > worst {
+            worst = err;
         }
         if r.plant.altitude <= 0.02 {
             landed = true;
@@ -2091,9 +2097,78 @@ pub fn baro_lostlink_hold() -> Report {
         name: "baro_lostlink_hold",
         ok,
         detail: format!(
-            "一进等待={} 回手动={} 二进等待={:.2}m 锁高 {:.2}m 定高接管={}; 60s 全程等待={} 不落地={}, 气压过期降级={} 恢复再接管={}; 恢复后最大偏差 {:.3}m (≤0.5m 口径) 末 {:.2}m",
+            "一进等待={} 回手动={} 二进等待={:.2}m 锁高 {:.2}m 定高接管={}; 60s 全程等待={} 不落地={}, 气压过期降级={} 恢复再接管={}; 恢复后最大偏差 {:.3}m (≤0.5m 口径) 全程最大偏差 {:.3}m 末 {:.2}m",
             first_wait, back_flying, target, target, hold_active,
-            still_waiting, !landed, degraded_seen, recovered_seen, worst, end_alt
+            still_waiting, !landed, degraded_seen, recovered_seen, worst, worst_all, end_alt
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #78 补充场景（复验建议）：稳定悬停后二次失联、连续供气压 60s，
+/// 全程（从进入等待第一拍起）偏差 ≤ 0.5m——与 baro_lostlink_hold
+/// 互补：该场景二次失联时机体仍在爬升（~5.65m/s），物理上无法立即
+/// 停在窗内，全程值只作如实披露；本场景先充分悬停锁高再失联，
+/// 复验本地实测同工况全程最大偏差 0.093m。
+pub fn baro_lostlink_hold_from_hover() -> Report {
+    let mut r = Rig::new();
+    r.baro_mode = BaroInject::Normal;
+    r.plant.v_damping_on = false;
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 爬到 ~8m（气压主用）
+    let mut n = (10.0 / DT) as u32;
+    for _ in 0..n {
+        if r.plant.altitude >= 8.0 {
+            break;
+        }
+        r.tick(fly_pose(), true, bat_ok());
+    }
+    // 充分悬停收敛（定高稳定后再失联，保证进入等待时已在窗内）
+    r.run(5.0, fly_pose(), true, bat_ok());
+    let pre_err = (r.plant.altitude - r.ctrl.alt_hold.target).abs();
+    // 第二次失联：气压持续有效 → 定高锁高保持 60s，全程统计偏差
+    r.pos_on = false;
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    let target = r.ctrl.alt_hold.target;
+    let mut worst_all = 0.0f32;
+    let mut landed = false;
+    let mut still_waiting = true;
+    n = (60.0 / DT) as u32;
+    for _ in 0..n {
+        r.tick(fly_pose(), false, bat_ok());
+        if r.last.state != FlightState::LostLinkWait {
+            still_waiting = false;
+        }
+        let err = (r.plant.altitude - target).abs();
+        if err > worst_all {
+            worst_all = err;
+        }
+        if r.plant.altitude <= 0.02 {
+            landed = true;
+        }
+    }
+    let end_alt = r.plant.altitude;
+    let end_hold = r.last.alt_hold_active;
+    let ok = pre_err <= 0.5
+        && entered_wait
+        && still_waiting
+        && !landed
+        && worst_all <= 0.5
+        && end_hold;
+    Report {
+        name: "baro_lostlink_hold_from_hover",
+        ok,
+        detail: format!(
+            "失联前偏差 {:.3}m 进入等待={} 60s 全程等待={} 不落地={}; 全程最大偏差 {:.3}m (≤0.5m 判定) 末 {:.2}m",
+            pre_err, entered_wait, still_waiting, !landed, worst_all, end_alt
         ),
         frames: r.frames,
     }
@@ -2954,6 +3029,7 @@ pub fn all() -> Vec<fn() -> Report> {
         mixer_desat_high_throttle,
         baro_alt_hold_8m,
         baro_lostlink_hold,
+        baro_lostlink_hold_from_hover,
         mag_late_start,
         mag_motor_interference,
         mag_spike_reject,
