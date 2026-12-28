@@ -145,6 +145,11 @@ pub struct Rig {
     /// （GPS 边界 fix/home → 位置边界 → 控制层）。
     pub pos_boundary: PosBoundary,
     pub pos_via_boundary: bool,
+    /// #76：位置保持开关（固件 CLI pos on/off 的每拍处理）。None=
+    /// 场景不建模该开关（既有场景直灌 engage_pos_hold，行为不变）；
+    /// Some(b)=每拍在 ctrl.step 前调用与固件同一的
+    /// ControlLoop::apply_pos_hold_switch（Rth 中保留回家点目标）。
+    pub pos_hold_switch: Option<bool>,
     /// #33：磁环境注入模式（透传给 plant.mag_inj；默认 Off=无磁数据流）
     pub mag_mode: MagInject,
     tick_count: u32,
@@ -184,6 +189,7 @@ impl Rig {
             gps_boundary: GpsBoundary::new(false),
             pos_boundary: PosBoundary::new(false),
             pos_via_boundary: false,
+            pos_hold_switch: None,
             mag_mode: MagInject::Off,
             tick_count: 0,
         }
@@ -394,6 +400,12 @@ impl Rig {
         } else {
             DT
         };
+        // #76：位置保持开关（固件同一实现）。场景建模该开关时每拍在
+        // ctrl.step 前调用共享逻辑（与固件每拍时序一致）；未建模
+        // （None）保持既有直灌行为不变。
+        if let Some(on) = self.pos_hold_switch {
+            self.ctrl.apply_pos_hold_switch(on, pos);
+        }
         let out = self.ctrl.step(
             TickInput {
                 sample,
@@ -1135,6 +1147,200 @@ pub fn lostlink_rth_gps_lost() -> Report {
         detail: format!(
             "进入 Rth={}, 定位丢失退回等待={}, 期间不降落={}, 定位恢复再入 Rth={}（最终 {:?}）",
             in_rth, fell_to_wait, stayed_waiting, reentered_rth, r.last.state
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #76：完整返航主链路——数据经过 NMEA → `GpsBoundary` →
+/// `PosBoundary`（与固件同一输入链路），手动定点开关默认关
+/// （pos_hold_switch=Some(false)，每拍走 pacer-core 共享逻辑）。
+/// 旧固件实现在开关默认关时每拍清位置目标，返航刚锁定的原点目标
+/// 被清掉——飞机显示返航却飞不回去（#76 缺陷）；共享逻辑在 Rth
+/// 状态保留目标。判定沿用 lostlink_rth 阈值：进入返航后 10s 内
+/// 回到距家 0.5m 以内。
+pub fn rth_boundary_full() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false); // 固件默认：手动定点关
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+
+    // 风推 +x，把飞机吹离起飞点（起飞点=家=局部坐标原点）
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    let drifted = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+    // 停发遥控帧 → LostLinkWait（新鲜度判定，与固件同源）
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+
+    // 等待超时且有定位 → Rth
+    let wait_need = pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2;
+    r.run(wait_need, fly_pose(), true, bat_ok());
+    let entered_rth = r.last.state == FlightState::Rth;
+    // #76 核心：返航中回家点目标必须保留（共享开关逻辑不得清掉）
+    let target_kept = r.ctrl.pos_hold.target.is_some();
+    let rth_start = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+    // 返航 10s：位置环跟踪原点，距家应收敛到 0.5m 内
+    r.run(10.0, fly_pose(), true, bat_ok());
+    let rth_end = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+    let ok = drifted > 0.3
+        && entered_wait
+        && entered_rth
+        && target_kept
+        && rth_end < 0.5;
+    Report {
+        name: "rth_boundary_full",
+        ok,
+        detail: format!(
+            "边界链路 漂移{:.2}m → LostLinkWait={} → Rth={} 目标保留={} (起点{:.2}m) → 10s后距家{:.2}m (<0.5){}",
+            drifted, entered_wait, entered_rth, target_kept, rth_start, rth_end,
+            if ok { "" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #76：返航全程覆盖（边界链路）——返航中定位丢失退回失联等待
+/// （不降落）；定位恢复后继续返航并回到回家点；遥控恢复后交回手动。
+pub fn rth_boundary_gps_lost_recover() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false);
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    // 停发遥控帧 → 等待 → 超时返航
+    r.rc_frame_period = None;
+    r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let in_rth = r.last.state == FlightState::Rth;
+
+    // 返航中定位丢失（GPS 断流，位置边界按真实帧龄过期）→ 退回等待
+    r.gps_mode = GpsInject::Silence;
+    r.run(2.0, fly_pose(), true, bat_ok());
+    let fell_to_wait = r.last.state == FlightState::LostLinkWait;
+    // 继续跑 3s：绝不能背着飞手自动降落
+    r.run(3.0, fly_pose(), true, bat_ok());
+    let stayed_waiting = r.last.state == FlightState::LostLinkWait;
+    let no_landing = r.last.state != FlightState::Landing
+        && r.last.state != FlightState::Emergency;
+
+    // 定位恢复 → 继续返航并回到家点
+    r.gps_mode = GpsInject::Normal;
+    r.run(10.0, fly_pose(), true, bat_ok());
+    let back_in_rth = r.last.state == FlightState::Rth;
+    let home_err = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+    // 遥控恢复 → 交回手动 Flying（飞手随时接管）
+    r.rc_frame_period = Some(0.02);
+    r.rc_next_frame_t = r.t;
+    r.run(0.2, fly_pose(), true, bat_ok());
+    let back_to_flying = r.last.state == FlightState::Flying;
+
+    let ok = in_rth
+        && fell_to_wait
+        && stayed_waiting
+        && no_landing
+        && back_in_rth
+        && home_err < 0.5
+        && back_to_flying;
+    Report {
+        name: "rth_gps_lost_recover",
+        ok,
+        detail: format!(
+            "进入Rth={} 断流退回等待={} 等待不降落={} 恢复再入Rth={} 回家{:.2}m(<0.5) 遥控恢复回Flying={}",
+            in_rth, fell_to_wait, stayed_waiting && no_landing, back_in_rth, home_err, back_to_flying
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #76：正常飞行时手动定点开关（共享逻辑）——默认关不自动锁定；
+/// 开=下一拍有可用定位时锁定当前位置；关=清目标；飞手推杆超死区
+/// 接管为手动、回中后定点在新位置重新生效。行为与修改前固件一致。
+pub fn pos_hold_switch_flying() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false); // 默认关
+    r.arm_and_takeoff();
+    // 位置环输出目标角，姿态环必须切 Angle 模式（Rate/acro 下
+    // ControlLoop 自动视为飞手接管）
+    r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 默认关：不得自动锁定定点
+    let off_no_target = r.ctrl.pos_hold.target.is_none();
+
+    // 开关打开 → 下一拍有可用定位时锁定当前位置
+    r.pos_hold_switch = Some(true);
+    r.run(0.1, fly_pose(), true, bat_ok());
+    let engaged = r.ctrl.pos_hold.target.is_some();
+    let holding = r.last.pos_hold_active;
+
+    // 开关关闭 → 下一拍清目标，交回遥控
+    r.pos_hold_switch = Some(false);
+    let out = r.tick(fly_pose(), true, bat_ok());
+    let disengaged = r.ctrl.pos_hold.target.is_none() && !out.pos_hold_active;
+
+    // 重新打开 → 再锁定；飞手推杆（roll 0.5 > 死区 0.20）接管为手动
+    r.pos_hold_switch = Some(true);
+    r.run(0.1, fly_pose(), true, bat_ok());
+    let re_engaged = r.ctrl.pos_hold.target.is_some();
+    let stick = RemoteCmd { throttle: 0.6, roll: 0.5, pitch: 0.0, yaw: 0.0 };
+    let out = r.tick(stick, true, bat_ok());
+    let pilot_took_over = !out.pos_hold_active;
+    // 持续推杆 0.5s：全程手动（共享逻辑不与飞手抢杆）
+    let mut all_manual = true;
+    for _ in 0..200 {
+        let out = r.tick(stick, true, bat_ok());
+        if out.pos_hold_active {
+            all_manual = false;
+        }
+    }
+    // 杆量回中 → 定点在新位置重新生效
+    let out = r.tick(fly_pose(), true, bat_ok());
+    let relocked_after_center = out.pos_hold_active && r.ctrl.pos_hold.target.is_some();
+
+    let ok = off_no_target
+        && engaged
+        && holding
+        && disengaged
+        && re_engaged
+        && pilot_took_over
+        && all_manual
+        && relocked_after_center;
+    Report {
+        name: "pos_hold_switch",
+        ok,
+        detail: format!(
+            "默认关不锁定={} 开=锁定{}保持{} 关=交回{} 重开={} 推杆接管={} 全程手动={} 回中重锁={}",
+            off_no_target, engaged, holding, disengaged, re_engaged,
+            pilot_took_over, all_manual, relocked_after_center
         ),
         frames: r.frames,
     }
@@ -2498,6 +2704,9 @@ pub fn all() -> Vec<fn() -> Report> {
         pos_hold_wind_reject,
         lostlink_rth,
         lostlink_rth_gps_lost,
+        rth_boundary_full,
+        rth_boundary_gps_lost_recover,
+        pos_hold_switch_flying,
         lostlink_wait_tilt_emergency,
         lostlink_wait_levels_out,
         remote_freshness,

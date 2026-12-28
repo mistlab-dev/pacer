@@ -243,6 +243,44 @@ impl<M: Mixer> ControlLoop<M> {
         self.pos_hold.disengage();
     }
 
+    /// #76：位置保持开关的每拍处理（固件与仿真共用同一实现）。
+    ///
+    /// `pos_hold_on` 是手动定点开关（固件 CLI pos on/off，默认关）；
+    /// `pos` 是本拍可用定位（None = 无定位源/无新数据/不健康）。
+    ///
+    /// 语义：
+    /// - Flying：开关开且有可用定位时锁定当前位置为目标（目标已存在
+    ///   则不重锁）；开关关则清目标——正常飞行的手动定点开启/关闭/
+    ///   飞手接管（control 层推杆超死区交回）行为与原固件逐位一致。
+    /// - Rth：**保留回家点目标，不受手动定点开关影响**。旧固件实现
+    ///   在 `pos_hold_on=false`（默认）时每拍 disengage，把返航刚锁定
+    ///   的原点目标清掉——飞机显示返航却飞不回去（#76 缺陷）。
+    /// - 其余状态（Armed/LostLinkWait/Landing/Emergency/Disarmed）：
+    ///   手动定点不生效，残留目标清掉（与原固件行为一致；转 Rth 的
+    ///   目标由 control 层在 step() 内锁定，不依赖本函数）。
+    pub fn apply_pos_hold_switch(&mut self, pos_hold_on: bool, pos: Option<PosVel>) {
+        match self.flight.state {
+            /* 返航中：回家点目标必须保留（#76） */
+            FlightState::Rth => {}
+            FlightState::Flying => {
+                if pos_hold_on {
+                    if self.pos_hold.target.is_none() {
+                        if let Some(pv) = pos {
+                            self.pos_hold.engage(pv.x, pv.y);
+                        }
+                    }
+                } else if self.pos_hold.target.is_some() {
+                    self.pos_hold.disengage();
+                }
+            }
+            _ => {
+                if self.pos_hold.target.is_some() {
+                    self.pos_hold.disengage();
+                }
+            }
+        }
+    }
+
     pub fn state(&self) -> FlightState {
         self.flight.state
     }
@@ -1912,6 +1950,83 @@ mod tests {
         // 定位恢复 → 下一拍即可再入 Rth（等待计时已垫到门槛）
         let out2 = c.step(TickInput { pos: Some(pos), ..lost }, DT);
         assert_eq!(out2.state, FlightState::Rth, "定位恢复应自动再入 Rth");
+    }
+
+    /// #76：返航中手动定点开关（默认关）不得清掉回家点目标——
+    /// 旧固件实现每拍 disengage 把 Rth 目标清掉的缺陷回归。
+    #[test]
+    fn pos_hold_switch_keeps_target_in_rth() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let pos = crate::position::PosVel { x: 2.0, y: 0.0, vx: 0.0, vy: 0.0 };
+        let lost = TickInput {
+            sample: Some(level_sample()),
+            rc: fly_pose(),
+            remote_valid: false,
+            battery_raw: Some(bat_ok()),
+            tof_mm: None,
+            pos: Some(pos),
+        };
+        let frames =
+            ((crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0
+                + crate::config::CFG_LOSTLINK_WAIT_SEC
+                + 0.1) / DT) as usize;
+        for _ in 0..frames {
+            let _ = c.step(lost, DT);
+        }
+        assert_eq!(c.state(), FlightState::Rth);
+        assert!(c.pos_hold.target.is_some(), "进入 Rth 应已锁定原点目标");
+        // 开关关（固件默认）+ 有定位：Rth 中目标必须保留
+        c.apply_pos_hold_switch(false, Some(pos));
+        assert!(
+            c.pos_hold.target.is_some(),
+            "返航中手动定点开关不得清掉回家点目标"
+        );
+        // 开关开同样不影响返航目标
+        c.apply_pos_hold_switch(true, Some(pos));
+        assert!(c.pos_hold.target.is_some());
+    }
+
+    /// #76：Flying 中开关语义与原固件一致——关=清目标；开=有定位时
+    /// 锁定当前位置（目标已存在不重锁）；开但无定位不锁定。
+    #[test]
+    fn pos_hold_switch_flying_semantics() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        assert_eq!(c.state(), FlightState::Flying);
+        let pos = crate::position::PosVel { x: 1.0, y: 2.0, vx: 0.0, vy: 0.0 };
+
+        // 开关关：目标为空，什么都不做
+        c.apply_pos_hold_switch(false, Some(pos));
+        assert!(!c.pos_hold.target.is_some(), "默认关不得自动锁定定点");
+
+        // 开关开 + 有定位：锁定当前位置
+        c.apply_pos_hold_switch(true, Some(pos));
+        assert_eq!(c.pos_hold.target, Some((1.0, 2.0)));
+
+        // 开关开 + 目标已存在：不重锁（保留原目标）
+        let pos2 = crate::position::PosVel { x: 5.0, y: 5.0, vx: 0.0, vy: 0.0 };
+        c.apply_pos_hold_switch(true, Some(pos2));
+        assert_eq!(c.pos_hold.target, Some((1.0, 2.0)), "目标已存在不得重锁");
+
+        // 开关开 + 无定位：保留现有目标（交回由 control 层 pos=None 路径处理）
+        c.apply_pos_hold_switch(true, None);
+        assert_eq!(c.pos_hold.target, Some((1.0, 2.0)));
+
+        // 开关关：清目标
+        c.apply_pos_hold_switch(false, Some(pos));
+        assert!(!c.pos_hold.target.is_some(), "开关关应清掉定点目标");
+    }
+
+    /// #76：非 Flying/非 Rth 状态（等待/上锁等）手动定点不生效，
+    /// 残留目标清掉——与原固件「非 Flying 即 disengage」一致。
+    #[test]
+    fn pos_hold_switch_clears_target_outside_flying() {
+        let mut c = ControlLoop::new();
+        // Disarmed 状态直接构造目标
+        c.pos_hold.engage(1.0, 1.0);
+        c.apply_pos_hold_switch(true, None);
+        assert!(!c.pos_hold.target.is_some(), "未解锁状态不得保留定点目标");
     }
 
     #[test]
