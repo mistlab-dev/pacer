@@ -74,12 +74,12 @@ impl Default for BaroHealthConfig {
 /// p = p0·(1 − L·h/T0)^k → h = T0/L·(1 − (p/p0)^(1/k))。
 /// 芯片无关：只依赖物理常数；p ≤ 0 或异常时返回 None。
 pub fn altitude_from_pressure(p_pa: f32) -> Option<f32> {
-    use crate::math_util::powf;
-    if !(p_pa > 0.0) {
+    if !p_pa.is_finite() || p_pa <= 0.0 {
         return None;
     }
     let ratio = p_pa / ISA_P0_PA;
-    let h = ISA_T0_K / ISA_LAPSE_K_PER_M * (1.0 - powf(ratio, ISA_EXPONENT_INV));
+    // no_std：f32 没有 powf 方法，用 libm 的 C 实现
+    let h = ISA_T0_K / ISA_LAPSE_K_PER_M * (1.0 - libm::powf(ratio, ISA_EXPONENT_INV));
     Some(h)
 }
 
@@ -264,6 +264,10 @@ mod tests {
     fn invalid_pressure_rejected() {
         assert!(altitude_from_pressure(0.0).is_none());
         assert!(altitude_from_pressure(-5.0).is_none());
+        // 非有限输入（inf/nan）必须被入口校验挡下，不得穿透到压高公式
+        assert!(altitude_from_pressure(f32::INFINITY).is_none());
+        assert!(altitude_from_pressure(f32::NEG_INFINITY).is_none());
+        assert!(altitude_from_pressure(f32::NAN).is_none());
     }
 
     /// 未装传感器：push/take 恒 None，状态 NotInstalled

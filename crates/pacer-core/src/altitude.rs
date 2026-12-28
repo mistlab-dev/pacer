@@ -228,12 +228,16 @@ impl AltitudeEstimator {
                 if self.since_tof > TOF_TIMEOUT_S {
                     /* ToF 失效：气压可用 → 气压接管（切换沿用当前估计
                      * 高度锁存对齐偏移，估计连续；丢失宽限计时清零）；
-                     * 否则按既有语义 invalid（退悬停油门路径不变）。 */
+                     * 否则按既有语义 invalid（退悬停油门路径不变）。
+                     * 已处于气压主用且本拍无新气压帧时不在此处提前置
+                     * invalid——统一交给下方气压分支按 baro_grace_s
+                     * 丢失宽限判定（提前清零会让宽限失效，气压采样
+                     * 率低于控制拍的无帧拍被误判失效）。 */
                     if self.baro.rel_m.is_some() {
                         self.valid = true;
                         self.source = AltSource::Baro;
                         self.baro_grace_s = 0.0;
-                    } else {
+                    } else if self.source != AltSource::Baro {
                         self.valid = false;
                     }
                 }
