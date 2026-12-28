@@ -36,6 +36,30 @@ pub const HOVER_EMA_TAU_S: f32 = 2.0;
 const K_Z: f32 = 8.0;
 const K_VZ: f32 = 6.0;
 
+/// 气压相对高度源状态（与芯片无关——上层把边界过滤后的
+/// **ISA 绝对高度**（m，由气压经压高公式换算）喂进来；地面基准
+/// 锚定与相对高度换算在本估计器内完成，见
+/// [`AltitudeEstimator::update_baro`]）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BaroRel {
+    /// 地面基准气压对应的 ISA 绝对高度（m）；None = 尚未在地面锚定。
+    /// 相对高度 = 本拍 ISA 高度 − 基准。只在地面静止（grounded 且
+    /// |a_vert| 低于判据）时锚定/重锚定——起飞后基准不再变动。
+    pub ref_asl: Option<f32>,
+    /// 本拍气压相对高度（相对地面，m）；None = 无新数据/不健康/过期
+    pub rel_m: Option<f32>,
+}
+
+/// #78：当前主用高度源（诊断/分支可见；默认 Tof 与现网一致）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AltSource {
+    /// ToF 主用（低空优先，既有行为）
+    #[default]
+    Tof,
+    /// 气压主用（ToF 超量程/失效后接管）
+    Baro,
+}
+
 /// 高度 / 垂直速度估计
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AltitudeEstimator {
@@ -51,6 +75,12 @@ pub struct AltitudeEstimator {
     pub since_tof: f32,
     /// 累计野值帧数
     pub outliers: u32,
+    /// #78：气压相对高度源状态（默认关闭时恒空转，行为不变）
+    pub baro: BaroRel,
+    /// #78：当前主用高度源
+    pub source: AltSource,
+    /// #78：气压主用期丢失宽限计时（s）：气压帧抖动性丢失不打断定高
+    baro_grace_s: f32,
 }
 
 impl AltitudeEstimator {
@@ -82,6 +112,47 @@ impl AltitudeEstimator {
     /// * `tof_mm` —— 本拍测距，`None` 表示没读到
     /// * `a_vert` —— 竖直线加速度（用 [`vertical_accel`] 算）
     pub fn update(&mut self, tof_mm: Option<u16>, a_vert: f32, dt: f32) {
+        self.update_impl(tof_mm, None, false, a_vert, dt);
+    }
+
+    /// #78：带气压源的推进一拍。
+    ///
+    /// * `tof_mm` —— 同 [`update`]
+    /// * `baro_asl_m` —— 本拍气压的 ISA 绝对高度（m，由边界过滤后的
+    ///   气压 Pa 经 `baro_boundary::altitude_from_pressure` 换算；None =
+    ///   未装/无新数据/不健康/过期，边界已挡下，不假装有读数）
+    /// * `grounded` —— 机体在地面静止（未解锁/已解锁未起飞）：基准
+    ///   气压只在此状态锚定
+    /// * `a_vert` —— 同 [`update`]
+    ///
+    /// 优先级（#78 正文）：低空且 ToF 有效优先 ToF；ToF 超量程或失效
+    /// 时切气压（地面锚定的基准气压即两源口径的"对齐偏移"——气压
+    /// 零点对齐到地面；切换沿估计高度经 K_Z 有限增益收敛，无跳变）；
+    /// ToF 恢复后同样平滑切回。全部高度源失效时 valid=false（控制层
+    /// 按既有口径退悬停油门，不降落）。不供气压（None）时行为与
+    /// [`update`] 逐位一致。
+    pub fn update_baro(
+        &mut self,
+        tof_mm: Option<u16>,
+        baro_asl_m: Option<f32>,
+        grounded: bool,
+        a_vert: f32,
+        dt: f32,
+    ) {
+        self.update_impl(tof_mm, baro_asl_m, grounded, a_vert, dt);
+    }
+
+    fn update_impl(
+        &mut self,
+        tof_mm: Option<u16>,
+        baro_asl_m: Option<f32>,
+        grounded: bool,
+        a_vert: f32,
+        dt: f32,
+    ) {
+        /* #78：估计器是纯逻辑——气压分支只由"是否供数"驱动（不接
+         * 气压计恒 None，全部短路）；"气压功能默认关闭"由供数侧
+         * 把关（固件接线处受 config::CFG_BARO_ENABLED 控制）。 */
         /* 预测：加速度积分。
          * a_vert 先限幅：振动毛刺直通二次积分会把 vz 打飞。
          * ToF 失效（超时）后加速度不再可信（z 也没法修正），vz 向 0 衰减，
@@ -96,7 +167,34 @@ impl AltitudeEstimator {
         }
         self.z += self.vz * dt;
 
-        /* 修正：ToF 观测 */
+        /* #78 第 2 步：地面静止时锚定基准气压。
+         * grounded（未起飞）且 |a_vert| 低于判据（真静止，不在起降
+         * 冲击中）时，用当前气压帧的 ISA 绝对高度做基准——之后相对
+         * 高度 = ISA(本拍) − 基准。起飞后基准不再变动（空中锚定会把
+         * 零点钉在当前高度，相对高度整体偏移）。 */
+        if grounded && a_vert.abs() < crate::config::CFG_BARO_REF_ANCHOR_A_MAX {
+            if let Some(asl) = baro_asl_m {
+                self.baro.ref_asl = Some(asl);
+            }
+        }
+
+        /* #78：气压帧有效性维护：本拍 ISA 高度 − 基准 = 相对高度
+         * （未锚定基准时无相对高度可用——没有参照就没有"相对"）；
+         * 无新数据时 rel 置 None（主用气压时按丢失宽限降级）。 */
+        let baro_rel = match (baro_asl_m, self.baro.ref_asl) {
+            (Some(asl), Some(ref_asl)) => Some(asl - ref_asl),
+            _ => None,
+        };
+        self.baro.rel_m = baro_rel;
+
+        /* 修正：ToF 观测（气压供数时野值门限放宽，见
+         * CFG_BARO_TOF_OUTLIER_EXTRA_M 注释——气压期间估计高度由气压
+         * 锚定，切回 ToF 的差 = 气压累计漂移，放宽不产生跳变）。 */
+        let outlier_lim = if self.baro.ref_asl.is_some() {
+            TOF_OUTLIER_M + crate::config::CFG_BARO_TOF_OUTLIER_EXTRA_M
+        } else {
+            TOF_OUTLIER_M
+        };
         match tof_mm {
             Some(mm) if (TOF_MIN_MM..=TOF_MAX_MM).contains(&mm) => {
                 let meas = mm as f32 / 1000.0;
@@ -106,12 +204,20 @@ impl AltitudeEstimator {
                     self.initialized = true;
                     self.valid = true;
                     self.since_tof = 0.0;
-                } else if (meas - self.z).abs() <= TOF_OUTLIER_M {
+                    /* #78：ToF 对齐即低空锁高——气压主用结束，切回
+                     * ToF（下次切气压重新收敛） */
+                    self.source = AltSource::Tof;
+                } else if (meas - self.z).abs() <= outlier_lim {
                     let err = meas - self.z;
                     self.z += K_Z * err * dt;
                     self.vz += K_VZ * err * dt;
                     self.since_tof = 0.0;
                     self.valid = true;
+                    /* ToF 读数有效即主用 ToF（低空优先；气压主用中
+                     * ToF 恢复 → 平滑切回：K_Z 有限增益收敛无跳变） */
+                    if self.source == AltSource::Baro {
+                        self.source = AltSource::Tof;
+                    }
                 } else {
                     /* 野值：不参与修正，但也不算"丢帧"——传感器还在，只是这帧不可信 */
                     self.outliers = self.outliers.wrapping_add(1);
@@ -120,24 +226,64 @@ impl AltitudeEstimator {
             _ => {
                 self.since_tof += dt;
                 if self.since_tof > TOF_TIMEOUT_S {
+                    /* ToF 失效：气压可用 → 气压接管（切换沿用当前估计
+                     * 高度锁存对齐偏移，估计连续；丢失宽限计时清零）；
+                     * 否则按既有语义 invalid（退悬停油门路径不变）。 */
+                    if self.baro.rel_m.is_some() {
+                        self.valid = true;
+                        self.source = AltSource::Baro;
+                        self.baro_grace_s = 0.0;
+                    } else {
+                        self.valid = false;
+                    }
+                }
+            }
+        }
+
+        /* #78 第 3 步：气压主用时的气压修正。
+         * 目标 = 气压相对高度（对地口径，与 ToF 同族——地面锚定基准
+         * 气压即"对齐偏移"的体现：气压零点对齐到地面）。切换沿估计
+         * 高度与气压读数的差是瞬态误差（ToF 滞后/气压漂移），K_Z 有
+         * 限增益收敛（每拍 K_Z·err·dt，无跳变）；不锁存切换沿偏移
+         * ——锁存会把切换沿的瞬态误差永久固化成系统差。气压也丢了
+         * （rel_m=None 且 ToF 已超时）：0.3s 丢失宽限（同 ToF 超时语
+         * 义，抖动性丢帧不打断定高）后判全源失效 → valid=false，控制
+         * 层退悬停油门。 */
+        if self.source == AltSource::Baro {
+            if let Some(rel) = self.baro.rel_m {
+                let err = rel - self.z;
+                self.z += K_Z * err * dt;
+                self.vz += K_VZ * err * dt;
+                self.valid = true;
+                self.baro_grace_s = 0.0;
+            } else {
+                self.baro_grace_s += dt;
+                if self.baro_grace_s > TOF_TIMEOUT_S {
                     self.valid = false;
                 }
             }
         }
 
-        /* 防跑飞 */
+        /* 防跑飞：气压供数（基准已锚定）时上限用显式配置值
+         * （CFG_BARO_ALT_MAX_M，默认 60m——20m 截断会把气压高度的
+         * 正确读数也截掉，#78 第 5 点）；不供气压时维持既有 20m
+         * （行为逐位不变）。 */
+        let z_max = if self.baro.ref_asl.is_some() {
+            crate::config::CFG_BARO_ALT_MAX_M
+        } else {
+            20.0
+        };
         if self.z < 0.0 {
             self.z = 0.0;
             if self.vz < 0.0 {
                 self.vz = 0.0;
             }
         }
-        if self.z > 20.0 {
-            self.z = 20.0;
+        if self.z > z_max {
+            self.z = z_max;
         }
     }
 }
-
 /// 高度保持：位置 P → 目标垂直速度，速度 PI → 油门
 ///
 /// 为什么串两级：直接"高度误差 → 油门"的单环，带宽一提就振荡——估计器的 z 自带
@@ -661,5 +807,170 @@ mod tests {
             "锚定后静止漂移应 <0.1 m/s: {}",
             bv.vz
         );
+    }
+
+    /* ==================== #78 气压高度 ==================== */
+
+    /// 气压模式下超过 20m 的高度不被截在 20m，且受 CFG_BARO_ALT_MAX_M
+    /// 上限约束（验收标准第 1 条后半）。
+    #[test]
+    fn baro_mode_altitude_above_20m_not_truncated_but_capped() {
+        let mut e = AltitudeEstimator::new();
+        let dt = 0.0025;
+        // 地面锚定基准气压（ISA 海平面）
+        let asl0 = 0.0f32;
+        e.update_baro(None, Some(asl0), true, 0.0, dt);
+        assert!(e.baro.ref_asl.is_some(), "地面应锚定基准气压");
+        // 35m 高度（> 20m 旧截断值）：喂气压 + 无 ToF
+        for _ in 0..400 {
+            e.update_baro(None, Some(35.0), false, 0.0, dt);
+        }
+        assert!(
+            (e.z - 35.0).abs() < 0.5,
+            "气压模式 35m 不应被截在 20m，实际 {}",
+            e.z
+        );
+        assert_eq!(e.source, AltSource::Baro, "ToF 失效后应由气压主用");
+        // 超过配置上限（默认 60m）仍受约束：喂 80m
+        for _ in 0..800 {
+            e.update_baro(None, Some(80.0), false, 0.0, dt);
+        }
+        assert!(
+            (e.z - crate::config::CFG_BARO_ALT_MAX_M).abs() < 0.1,
+            "超过 CFG_BARO_ALT_MAX_M 应被截在上限 {}，实际 {}",
+            crate::config::CFG_BARO_ALT_MAX_M,
+            e.z
+        );
+    }
+
+    /// 不供气压（None）时行为与现网逐位一致：20m 截断保留、气压
+    /// 分支全部短路（valid=false 路径不变）。
+    #[test]
+    fn no_baro_feed_keeps_legacy_behavior() {
+        let mut e = AltitudeEstimator::new();
+        let dt = 0.0025;
+        // ToF 锁高 1m 后撤读数，喂气压=None：估计应失效（现网语义）
+        e.update(Some(1000), 0.0, dt);
+        assert!(e.initialized && e.valid);
+        for _ in 0..200 {
+            e.update_baro(None, None, false, 0.0, dt);
+        }
+        assert!(!e.valid, "不供气压时 ToF 超时应照旧判失效");
+        // 20m 截断保留：盲积分推高后截在 20
+        e.update(Some(1000), 0.0, dt);
+        for _ in 0..4000 {
+            e.update_baro(None, None, false, 8.0, dt);
+        }
+        assert!(
+            (e.z - 20.0).abs() < 0.2,
+            "无气压时 20m 截断应保留，实际 {}",
+            e.z
+        );
+    }
+
+    /// ToF→气压→ToF 双向切换：估计高度无跳变（每拍变化受 K_Z 有限
+    /// 增益约束，验收口径 ≤0.3m），且收敛到气压口径的对地高度。
+    #[test]
+    fn source_switch_is_continuous_no_jump() {
+        let mut e = AltitudeEstimator::new();
+        let dt = 0.0025;
+        // 地面锚定 + ToF 锁高 2m
+        e.update_baro(Some(2000), Some(0.0), true, 0.0, dt);
+        for _ in 0..400 {
+            e.update_baro(Some(2000), Some(0.0), false, 0.0, dt);
+        }
+        assert!((e.z - 2.0).abs() < 0.05, "ToF 锁高 2m，实际 {}", e.z);
+        // 切气压：ToF 撤读数，气压给出 2.5m（模拟气压-真值小漂移）
+        let mut max_step = 0.0f32;
+        let mut prev_z = e.z;
+        for _ in 0..800 {
+            e.update_baro(None, Some(2.5), false, 0.0, dt);
+            let step = (e.z - prev_z).abs();
+            if step > max_step {
+                max_step = step;
+            }
+            prev_z = e.z;
+        }
+        assert!(
+            max_step <= 0.3,
+            "ToF→气压切换每拍跳变应 ≤0.3m，最大 {}",
+            max_step
+        );
+        assert!(
+            (e.z - 2.5).abs() < 0.2,
+            "气压主用应收敛到气压对地高度 2.5m，实际 {}",
+            e.z
+        );
+        // 切回 ToF：ToF 给 2.2m（气压期间漂了 0.3m），同样无跳变
+        max_step = 0.0;
+        for _ in 0..800 {
+            e.update_baro(Some(2200), Some(2.5), false, 0.0, dt);
+            let step = (e.z - prev_z).abs();
+            if step > max_step {
+                max_step = step;
+            }
+            prev_z = e.z;
+        }
+        assert!(
+            max_step <= 0.3,
+            "气压→ToF 切换每拍跳变应 ≤0.3m，最大 {}",
+            max_step
+        );
+        assert_eq!(e.source, AltSource::Tof, "ToF 恢复应切回 ToF 主用");
+        assert!(
+            (e.z - 2.2).abs() < 0.2,
+            "切回后应收敛到 ToF 高度 2.2m，实际 {}",
+            e.z
+        );
+    }
+
+    /// 气压数据异常（None）时正确降级：还有有效 ToF 时继续用 ToF；
+    /// 气压主用中气压丢失超宽限 → 全源失效（valid=false）。
+    #[test]
+    fn baro_dropout_degrades_correctly() {
+        let mut e = AltitudeEstimator::new();
+        let dt = 0.0025;
+        // 地面锚定（供气压 + ToF 锁高 1.5m 同拍完成基准锚定）
+        e.update_baro(Some(1500), Some(0.0), true, 0.0, dt);
+        // ToF 有效时气压 None → 照常用 ToF（气压数据异常不干扰 ToF）
+        for _ in 0..400 {
+            e.update_baro(Some(1500), None, false, 0.0, dt);
+        }
+        assert!(e.valid && e.source == AltSource::Tof);
+        // ToF 撤 + 气压供数 → 气压主用
+        for _ in 0..200 {
+            e.update_baro(None, Some(1.5), false, 0.0, dt);
+        }
+        assert_eq!(e.source, AltSource::Baro, "ToF 失效应切气压");
+        assert!(e.valid);
+        // 气压也丢：宽限 0.3s 内仍 valid，超过判全源失效
+        for _ in 0..100 {
+            e.update_baro(None, None, false, 0.0, dt);
+        }
+        assert!(e.valid, "0.25s 丢失宽限内应保持有效（抖动不打断定高）");
+        for _ in 0..40 {
+            e.update_baro(None, None, false, 0.0, dt);
+        }
+        assert!(!e.valid, "气压丢失超宽限应判全源失效（退悬停油门）");
+    }
+
+    /// 基准气压只在地面锚定：空中不再变动（空中锚定会把相对高度
+    /// 零点钉在当前高度）。
+    #[test]
+    fn baro_ref_anchored_only_on_ground() {
+        let mut e = AltitudeEstimator::new();
+        let dt = 0.0025;
+        e.update_baro(None, Some(0.0), true, 0.0, dt);
+        let ref0 = e.baro.ref_asl.unwrap();
+        // 空中：气压漂到 +5m（天气变化），grounded=false 不应重锚定
+        for _ in 0..100 {
+            e.update_baro(None, Some(5.0), false, 0.0, dt);
+        }
+        assert_eq!(e.baro.ref_asl.unwrap(), ref0, "空中不得重锚定基准");
+        // 相对高度如实反映漂移：估计应收敛到 5m 而不是 0
+        for _ in 0..800 {
+            e.update_baro(None, Some(5.0), false, 0.0, dt);
+        }
+        assert!((e.z - 5.0).abs() < 0.3, "气压漂移应如实进入估计，实际 {}", e.z);
     }
 }

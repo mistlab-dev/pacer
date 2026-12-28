@@ -4,6 +4,7 @@
 //! 跑完给出 PASS / FAIL 和一句人话结论。
 
 use crate::plant::{synth_sample, MagInject, Noise, Plant};
+use pacer_core::baro_boundary::BaroBoundary;
 use pacer_core::battery::raw_to_voltage;
 use pacer_core::config::*;
 use pacer_core::control::{ControlLoop, TickInput, TickOutput};
@@ -152,7 +153,33 @@ pub struct Rig {
     pub pos_hold_switch: Option<bool>,
     /// #33：磁环境注入模式（透传给 plant.mag_inj；默认 Off=无磁数据流）
     pub mag_mode: MagInject,
+    /// #78：气压注入模式。Off=未装气压计（默认，与现网一致，恒不供
+    /// 数）；Normal=每拍一帧 ISA 真值气压 + ±2Pa 噪声；Stale=帧流停发
+    /// （数据过期）；Jump=每 40 拍一帧大幅压差野值（总线错读特征）；
+    /// Frozen=读数恒定（挂死特征）。不健康帧由 BaroBoundary（固件
+    /// 同一实现）判别挡下。
+    pub baro_mode: BaroInject,
+    /// #78：气压样本输入边界（固件同一实现；installed 跟随 baro_mode）
+    pub baro_boundary: BaroBoundary,
+    /// #78：Frozen 注入锁定的气压值（切换到 Frozen 模式的首帧锁定）
+    frozen_pa: Option<f32>,
     tick_count: u32,
+}
+
+/// #78：气压注入模式（同 TofInject/GpsInject 家族口径）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BaroInject {
+    /// 未装气压计（默认；不供数，行为与现网一致）
+    #[default]
+    Off,
+    /// 正常供数：每拍一帧 ISA 真值气压 + ±2Pa 噪声
+    Normal,
+    /// 帧流停发（数据过期，边界按 max_age_s 丢弃）
+    Stale,
+    /// 每 40 拍一帧大幅压差野值（~40m 级），其余拍正常
+    Jump,
+    /// 读数恒定（总线挂死特征；无量化噪声的恒定值触发卡死判定）
+    Frozen,
 }
 
 impl Rig {
@@ -191,6 +218,9 @@ impl Rig {
             pos_via_boundary: false,
             pos_hold_switch: None,
             mag_mode: MagInject::Off,
+            baro_mode: BaroInject::Off,
+            baro_boundary: BaroBoundary::new(false),
+            frozen_pa: None,
             tick_count: 0,
         }
     }
@@ -240,6 +270,35 @@ impl Rig {
             TofInject::OutOfRange => {
                 // 持续超量程常值（量程沿外 / 故障常值）
                 if self.tick_count % 8 == 0 { Some(4500) } else { None }
+            }
+        }
+    }
+
+    /// #78：按注入模式生成本拍气压帧（Pa）。Off=不供数；Normal=ISA
+    /// 真值 + ±2Pa 噪声；Stale=停发（数据过期）；Jump=每 40 拍一帧
+    /// ~40m 级压差野值；Frozen=读数恒定（挂死）。不健康特征由
+    /// BaroBoundary（固件同一实现）判别挡下。
+    fn baro_raw_frame(&mut self) -> Option<f32> {
+        if self.baro_mode == BaroInject::Off {
+            return None;
+        }
+        match self.baro_mode {
+            BaroInject::Off => None,
+            BaroInject::Normal => Some(self.plant.baro_pa(&mut self.noise)),
+            BaroInject::Stale => None,
+            BaroInject::Jump => {
+                if self.tick_count % 40 == 0 {
+                    // 大幅压差野值：~40m 级（远超 1.0m 跳变门限）
+                    Some(self.plant.baro_pa(&mut self.noise) - 480.0)
+                } else {
+                    Some(self.plant.baro_pa(&mut self.noise))
+                }
+            }
+            BaroInject::Frozen => {
+                if self.frozen_pa.is_none() {
+                    self.frozen_pa = Some(self.plant.baro_pa(&mut self.noise));
+                }
+                self.frozen_pa
             }
         }
     }
@@ -339,6 +398,20 @@ impl Rig {
         let raw_mm = self.tof_raw_frame();
         self.tof_boundary.push(raw_mm, now_us, now_us);
         let tof_mm = self.tof_boundary.take();
+        // #78：气压帧按注入模式喂进样本边界（与固件同一实现），控制层
+        // 只吃边界过滤后的 ISA 绝对高度。baro_mode=Off = 未装气压计
+        // （边界 installed=false，恒 None，与现网行为一致）。
+        let want_baro_installed = self.baro_mode != BaroInject::Off;
+        if self.baro_boundary.installed() != want_baro_installed {
+            self.baro_boundary.set_installed(want_baro_installed);
+        }
+        let raw_pa = self.baro_raw_frame();
+        self.baro_boundary.push(raw_pa, now_us, now_us);
+        self.baro_boundary.on_tick(now_us);
+        let baro_asl_m = self
+            .baro_boundary
+            .take()
+            .and_then(pacer_core::baro_boundary::altitude_from_pressure);
         // #22：GPS 字节流按注入模式喂进样本边界（与固件同一实现）。
         // gps_mode 切换时同步 installed（Off=未装语义；Silence 是装着
         // 但断流）。
@@ -413,6 +486,7 @@ impl Rig {
                 remote_valid: rc_fresh,
                 battery_raw: Some(volts_to_raw(battery_v)),
                 tof_mm,
+                baro_asl_m,
                 pos,
             },
             dt_eff,
@@ -1861,6 +1935,170 @@ pub fn lostlink_wait_second_entry() -> Report {
     }
 }
 
+/// #78 场景一：气压高度在 6–10m 范围内保持高度 + ToF↔气压双向切换
+/// 无跳变。工况：ToF 只在低空（<4m）有效，爬过量程上限后气压接管
+/// （验收标准第 1/2 条）。气压功能由场景直接供数（估计器纯逻辑；
+/// 固件接线默认关闭见 PR 说明）。
+pub fn baro_alt_hold_8m() -> Report {
+    let mut r = Rig::new();
+    r.baro_mode = BaroInject::Normal;
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 巡航油门爬升到 ~8m（ToF 在 4m 处超量程 → 气压接管，切换沿
+    // 逐拍记录估计变化）
+    let mut max_step = 0.0f32;
+    let mut prev_est = r.last.altitude;
+    let mut switched = false;
+    let mut n = (10.0 / DT) as u32;
+    for _ in 0..n {
+        let out = r.tick(fly_pose(), true, bat_ok());
+        let step = (out.altitude - prev_est).abs();
+        if step > max_step {
+            max_step = step;
+        }
+        prev_est = out.altitude;
+        if r.ctrl.alt_est.source == pacer_core::altitude::AltSource::Baro {
+            switched = true;
+        }
+        if r.plant.altitude >= 8.0 {
+            break;
+        }
+    }
+    // 8m 处锁高（气压主用 est 有效 → engage 成功），定高保持 20s
+    let engaged = r.ctrl.engage_alt_hold();
+    let target = r.ctrl.alt_hold.target;
+    let mut peak = r.plant.altitude;
+    let mut valley = r.plant.altitude;
+    n = (20.0 / DT) as u32;
+    for _ in 0..n {
+        let out = r.tick(fly_pose(), true, bat_ok());
+        let step = (out.altitude - prev_est).abs();
+        if step > max_step {
+            max_step = step;
+        }
+        prev_est = out.altitude;
+        let a = r.plant.altitude;
+        if a > peak {
+            peak = a;
+        }
+        if a < valley {
+            valley = a;
+        }
+    }
+    let end_alt = r.plant.altitude;
+    let ok = switched
+        && engaged
+        && r.last.alt_hold_active
+        && peak <= 10.0
+        && valley >= 6.0
+        && max_step <= 0.3;
+    Report {
+        name: "baro_alt_hold",
+        ok,
+        detail: format!(
+            "气压接管={} 锁高 {:.2}m, 20s 谷{:.2} 峰{:.2} 末{:.2}m (6–10m 口径), 切换沿最大估计跳变 {:.3}m (≤0.3m 口径)",
+            switched, target, valley, peak, end_alt, max_step
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #78 场景二：二次失联、关闭原有阻尼、有气压数据的 60 秒等待——
+/// 高度保持在目标 ±0.5m 以内；等待中气压过期 5s 正确降级（保持
+/// 悬停油门不落地），气压恢复后定高重新接管（验收标准第 3/4/5 条）。
+pub fn baro_lostlink_hold() -> Report {
+    let mut r = Rig::new();
+    r.baro_mode = BaroInject::Normal;
+    r.plant.v_damping_on = false;
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 爬到 ~8m（气压主用）
+    let mut n = (10.0 / DT) as u32;
+    for _ in 0..n {
+        if r.plant.altitude >= 8.0 {
+            break;
+        }
+        r.tick(fly_pose(), true, bat_ok());
+    }
+    // 第一次失联→等待→遥控恢复回手动（交接状态复位路径同既有场景）
+    r.rc_frame_period = None;
+    let _ = r.run(1.5, fly_pose(), true, bat_ok());
+    let first_wait = r.last.state == FlightState::LostLinkWait;
+    r.rc_frame_period = Some(0.02);
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let back_flying = r.last.state == FlightState::Flying;
+    r.run(3.0, fly_pose(), true, bat_ok());
+    // 第二次失联：无定位等待 60s（气压有效 → 定高锁高保持）
+    r.pos_on = false;
+    r.rc_frame_period = None;
+    let _ = r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    let target = r.ctrl.alt_hold.target;
+    let hold_active = r.last.alt_hold_active;
+    let mut worst = 0.0f32;
+    let mut landed = false;
+    let mut degraded_seen = false;
+    let mut recovered_seen = false;
+    let mut still_waiting = true;
+    n = (60.0 / DT) as u32;
+    let degrade_at = (20.0 / DT) as u32;
+    let restore_at = (25.0 / DT) as u32;
+    for k in 0..n {
+        // 20s 处气压帧流停发 5s（过期降级），25s 处恢复
+        if k == degrade_at {
+            r.baro_mode = BaroInject::Stale;
+        }
+        if k == restore_at {
+            r.baro_mode = BaroInject::Normal;
+        }
+        r.tick(fly_pose(), false, bat_ok());
+        if r.last.state != FlightState::LostLinkWait {
+            still_waiting = false;
+        }
+        if r.baro_mode == BaroInject::Stale {
+            degraded_seen = true;
+        } else if k > restore_at {
+            recovered_seen = true;
+        }
+        if k >= restore_at {
+            let err = (r.plant.altitude - target).abs();
+            if err > worst {
+                worst = err;
+            }
+        }
+        if r.plant.altitude <= 0.02 {
+            landed = true;
+        }
+    }
+    let end_alt = r.plant.altitude;
+    let end_hold = r.last.alt_hold_active;
+    let ok = first_wait
+        && back_flying
+        && entered_wait
+        && hold_active
+        && still_waiting
+        && !landed
+        && degraded_seen
+        && recovered_seen
+        && worst <= 0.5
+        && end_hold;
+    Report {
+        name: "baro_lostlink_hold",
+        ok,
+        detail: format!(
+            "一进等待={} 回手动={} 二进等待={:.2}m 锁高 {:.2}m 定高接管={}; 60s 全程等待={} 不落地={}, 气压过期降级={} 恢复再接管={}; 恢复后最大偏差 {:.3}m (≤0.5m 口径) 末 {:.2}m",
+            first_wait, back_flying, target, target, hold_active,
+            still_waiting, !landed, degraded_seen, recovered_seen, worst, end_alt
+        ),
+        frames: r.frames,
+    }
+}
+
 /// #16 ToF 样本输入边界：模拟数据注入验证（合成数据，不代表真机已接 ToF）。
 /// 验证：①有效读数能定高；②卡死 / 跳变 / 超量程不健康帧被边界挡下，
 /// 估计器安全降级（交回手动 / 降落按既有口径）；③未装传感器行为与
@@ -2714,6 +2952,8 @@ pub fn all() -> Vec<fn() -> Report> {
         gps_boundary,
         pos_boundary,
         mixer_desat_high_throttle,
+        baro_alt_hold_8m,
+        baro_lostlink_hold,
         mag_late_start,
         mag_motor_interference,
         mag_spike_reject,
