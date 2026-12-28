@@ -2124,9 +2124,12 @@ pub fn baro_lostlink_hold_from_hover() -> Report {
         }
         r.tick(fly_pose(), true, bat_ok());
     }
-    // 充分悬停收敛（定高稳定后再失联，保证进入等待时已在窗内）
+    // 8m 处显式锁高并充分悬停收敛（同 baro_alt_hold_8m 口径，
+    // 定高稳定后再失联，保证进入等待时已在窗内）
+    let engaged = r.ctrl.engage_alt_hold();
     r.run(5.0, fly_pose(), true, bat_ok());
     let pre_err = (r.plant.altitude - r.ctrl.alt_hold.target).abs();
+    let hold_before = r.last.alt_hold_active;
     // 第二次失联：气压持续有效 → 定高锁高保持 60s，全程统计偏差
     r.pos_on = false;
     r.rc_frame_period = None;
@@ -2157,7 +2160,9 @@ pub fn baro_lostlink_hold_from_hover() -> Report {
     }
     let end_alt = r.plant.altitude;
     let end_hold = r.last.alt_hold_active;
-    let ok = pre_err <= 0.5
+    let ok = engaged
+        && hold_before
+        && pre_err <= 0.5
         && entered_wait
         && still_waiting
         && !landed
@@ -2167,8 +2172,8 @@ pub fn baro_lostlink_hold_from_hover() -> Report {
         name: "baro_lostlink_hold_from_hover",
         ok,
         detail: format!(
-            "失联前偏差 {:.3}m 进入等待={} 60s 全程等待={} 不落地={}; 全程最大偏差 {:.3}m (≤0.5m 判定) 末 {:.2}m",
-            pre_err, entered_wait, still_waiting, !landed, worst_all, end_alt
+            "锁高 {:.2}m 失联前偏差 {:.3}m 进入等待={} 60s 全程等待={} 不落地={}; 全程最大偏差 {:.3}m (≤0.5m 判定) 末 {:.2}m",
+            target, pre_err, entered_wait, still_waiting, !landed, worst_all, end_alt
         ),
         frames: r.frames,
     }
