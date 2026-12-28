@@ -831,7 +831,9 @@ mod tests {
         e.update_baro(None, Some(asl0), true, 0.0, dt);
         assert!(e.baro.ref_asl.is_some(), "地面应锚定基准气压");
         // 35m 高度（> 20m 旧截断值）：喂气压 + 无 ToF
-        for _ in 0..400 {
+        // 1200 拍（3s）：气压修正 K_Z=8/K_VZ=6 是欠阻尼二阶收敛，
+        // 1s（400 拍）时正处于首峰超调 ~1.9m，2.6s 后进入 0.5m 窗。
+        for _ in 0..1200 {
             e.update_baro(None, Some(35.0), false, 0.0, dt);
         }
         assert!(
