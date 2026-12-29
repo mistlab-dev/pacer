@@ -10,6 +10,7 @@ extern crate std;
 
 pub mod altitude;
 pub mod attitude;
+pub mod baro_boundary;
 pub mod battery;
 pub mod bias_store;
 pub mod bootlog;

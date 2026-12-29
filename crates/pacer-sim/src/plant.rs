@@ -284,6 +284,17 @@ impl Plant {
         }
         Some(mm as u16)
     }
+
+    /// #78：模拟气压读数（Pa）——ISA 压高公式按真值高度合成，叠加
+    /// ±2 Pa 量化噪声（真实气压计低空 ~0.25m 分辨率量级）。与芯片
+    /// 无关：只合成物理量，不模拟任何具体器件。
+    /// h = T0/L·(1 − (p/p0)^(1/k)) → p = p0·(1 − L·h/T0)^k。
+    pub fn baro_pa(&self, noise: &mut Noise) -> f32 {
+        use pacer_core::baro_boundary::{ISA_EXPONENT_INV, ISA_LAPSE_K_PER_M, ISA_P0_PA, ISA_T0_K};
+        let h = self.altitude;
+        let p = ISA_P0_PA * (1.0 - ISA_LAPSE_K_PER_M * h / ISA_T0_K).powf(1.0 / ISA_EXPONENT_INV);
+        p + 2.0 * noise.next_f32()
+    }
 }
 
 /// 确定性伪随机噪声源（LCG），保证每次仿真结果完全一致

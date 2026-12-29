@@ -37,6 +37,12 @@ pub struct TickInput {
     /// 接入后 None 应只表示"这拍没有新读数"。数据不健康时上层传
     /// None 并自行计数，等效于无新数据（降级路径同一处置）。
     pub tof_mm: Option<u16>,
+    /// #78：本拍气压的 ISA 绝对高度（m）。None = 没有气压计/本拍无
+    /// 新数据/数据不健康（过期、跳变、卡死被 BaroBoundary 挡下）。
+    /// 固件当前恒传 None = **没有接入气压计**（#78：气压功能默认
+    /// 关闭，不指定芯片型号与引脚，硬件确定后接线）；接入后由
+    /// BaroBoundary 过滤供数。芯片无关：控制层只看 ISA 高度。
+    pub baro_asl_m: Option<f32>,
     /// 本拍水平位置/速度反馈（GPS/光流）。None = 没有定位源或本拍
     /// 无新定位（#37；无有效定位时不产生可用位置，行为同现在）。
     pub pos: Option<PosVel>,
@@ -319,12 +325,20 @@ impl<M: Mixer> ControlLoop<M> {
             self.battery_status = voltage_to_status(self.battery_v);
         }
 
-        /* 3. 高度估计（ToF + 加速度互补） */
+        /* 3. 高度估计（ToF + 加速度互补；#78：供气压时气压接管/
+         * 切回逻辑在估计器内，grounded=未起飞状态用于基准气压锚定） */
         let a_vert = match input.sample {
             Some(s) => AltitudeEstimator::vertical_accel(s.accel, att.roll, att.pitch),
             None => 0.0,
         };
-        self.alt_est.update(input.tof_mm, a_vert, dt);
+        let grounded = self.flight.state == FlightState::Disarmed
+            || self.flight.state == FlightState::Armed;
+        /* #78：气压供数透传（估计器纯逻辑——供 None 即全部短路）。
+         * "气压功能默认关闭"由供数侧把关：固件接线处恒 None（硬件
+         * 未定，#77 另案）+ config::CFG_BARO_ENABLED（默认 false）
+         * 双重控制；仿真场景供数 = 模拟开关已开+驱动已接的工况。 */
+        self.alt_est
+            .update_baro(input.tof_mm, input.baro_asl_m, grounded, a_vert, dt);
         /* 【十审整改】救援资格只在 est 有效→失效的翻转沿做快照锁存：
          * 翻转沿本身意味着测距此前一直开着（valid=true 必有读数），
          * 快照里再查「曾由读数锁高 + 失效沿 z 仍在量程上限之上 +
@@ -923,6 +937,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                baro_asl_m: None,
                 pos: None,
             },
             DT,
@@ -935,6 +950,7 @@ mod tests {
                     remote_valid: true,
                     battery_raw: Some(bat_ok()),
                     tof_mm: None,
+                    baro_asl_m: None,
                     pos: None,
                 },
                 DT,
@@ -1067,6 +1083,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                baro_asl_m: None,
                 pos: None,
             },
             DT,
@@ -1084,6 +1101,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                baro_asl_m: None,
                 pos: None,
             },
             DT,
@@ -1118,6 +1136,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(low),
                 tof_mm: None,
+                baro_asl_m: None,
                 pos: None,
             },
             DT,
@@ -1131,6 +1150,7 @@ mod tests {
                     remote_valid: true,
                     battery_raw: Some(low),
                     tof_mm: None,
+                    baro_asl_m: None,
                     pos: None,
                 },
                 DT,
@@ -1155,6 +1175,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                baro_asl_m: None,
                 pos: None,
             },
             DT,
@@ -1170,6 +1191,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                baro_asl_m: None,
                 pos: None,
             },
             DT,
@@ -1190,6 +1212,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: None,
+            baro_asl_m: None,
             pos: None,
         };
         // 等待远超 CFG_LOSTLINK_WAIT_SEC（10s）
@@ -1220,6 +1243,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: None,
+            baro_asl_m: None,
             pos: None,
         };
         // 新鲜窗口后进入等待
@@ -1292,6 +1316,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: Some(tof_mm),
+                baro_asl_m: None,
                 pos: None,
             };
             let out = c.step(lost, DT);
@@ -1369,6 +1394,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: Some(2200),
+                baro_asl_m: None,
                 pos: None,
             };
             let out = c.step(lost, DT);
@@ -1430,6 +1456,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: Some(tof_hold as u16),
+                baro_asl_m: None,
                 pos: None,
             };
             let _ = c.step(lost, DT);
@@ -1454,6 +1481,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: Some(tof_hold as u16),
+                baro_asl_m: None,
                 pos: None,
             };
             let out = c.step(lost, DT);
@@ -1521,6 +1549,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: Some(tof_hold as u16),
+                baro_asl_m: None,
                 pos: None,
             };
             let _ = c.step(lost, DT);
@@ -1545,6 +1574,7 @@ mod tests {
                 remote_valid: false,
                 battery_raw: Some(bat_ok()),
                 tof_mm: Some(tof_hold),
+                baro_asl_m: None,
                 pos: None,
             };
             let out = c.step(lost, DT);
@@ -1595,6 +1625,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: None,
+            baro_asl_m: None,
             pos: None,
         };
         let frames =
@@ -1647,6 +1678,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: None,
+            baro_asl_m: None,
             pos: None,
         };
         let frames =
@@ -1676,6 +1708,7 @@ mod tests {
                     remote_valid: false,
                     battery_raw: Some(bat_ok()),
                     tof_mm: None,
+                    baro_asl_m: None,
                     pos: None,
                 },
                 DT,
@@ -1719,6 +1752,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: tof,
+            baro_asl_m: None,
             pos: None,
         };
         let frames =
@@ -1811,6 +1845,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: None,
+            baro_asl_m: None,
             pos: None,
         };
         let frames =
@@ -1848,6 +1883,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: tof,
+            baro_asl_m: None,
             pos: None,
         };
         let frames =
@@ -1884,6 +1920,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: None,
+            baro_asl_m: None,
             pos: Some(pos),
         };
         // 新鲜窗口 + 等待超时
@@ -1932,6 +1969,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: None,
+            baro_asl_m: None,
             pos: Some(pos),
         };
         let frames =
@@ -1965,6 +2003,7 @@ mod tests {
             remote_valid: false,
             battery_raw: Some(bat_ok()),
             tof_mm: None,
+            baro_asl_m: None,
             pos: Some(pos),
         };
         let frames =
@@ -2045,6 +2084,7 @@ mod tests {
                 remote_valid: true,
                 battery_raw: Some(bat_ok()),
                 tof_mm: None,
+                baro_asl_m: None,
                 pos: None,
             },
             DT,
@@ -2058,6 +2098,7 @@ mod tests {
                     remote_valid: true,
                     battery_raw: Some(bat_ok()),
                     tof_mm: None,
+                    baro_asl_m: None,
                     pos: None,
                 },
                 DT,
@@ -2121,6 +2162,7 @@ mod tests {
             remote_valid: true,
             battery_raw: Some(bat_ok()),
             tof_mm: Some(2500),
+            baro_asl_m: None,
             pos: None,
         };
         // 先让估计器初始化并判有效，同时收油门切入降落
