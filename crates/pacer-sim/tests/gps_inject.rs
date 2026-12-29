@@ -49,18 +49,19 @@ fn sim_inject_valid_fix_sets_home_on_arm() {
     let mut gps = Gps::new();
     let s = gga_sentence("4807.038", "N", "01131.000", "E", 1);
     gps.feed_bytes(s.as_bytes());
-    let f = gps.fix();
-    assert!(f.valid);
-    assert!((f.lat_deg - 48.11730).abs() < 1e-5);
-    assert!((f.lon_deg - 11.516667).abs() < 1e-5);
+    // 先拷出坐标再调 record_home_now()（fix() 借用与 &mut 方法冲突 E0502）
+    let (lat, lon) = (gps.fix().lat_deg, gps.fix().lon_deg);
+    assert!(gps.fix().valid);
+    assert!((lat - 48.11730).abs() < 1e-5);
+    assert!((lon - 11.516667).abs() < 1e-5);
     // #79：解析器不自动记 home——解锁沿显式记录
     assert!(gps.home().is_none(), "解析器不得自动记 home");
     assert!(gps.record_home_now(), "质量合格（sats=8, hdop=0.9）应记录");
     assert_eq!(
         gps.home(),
         Some(HomePoint {
-            lat_deg: f.lat_deg,
-            lon_deg: f.lon_deg
+            lat_deg: lat,
+            lon_deg: lon
         })
     );
 }
@@ -188,12 +189,18 @@ fn sim_inject_alternating_gga_rmc_keeps_all_fields() {
         gps.feed_bytes(gga_sentence("4807.038", "N", "01131.000", "E", 1).as_bytes());
         gps.feed_bytes(rmc_sentence("4807.038", "N", "01131.000", "E", 'A').as_bytes());
     }
-    let f = gps.fix();
-    assert!(f.valid);
-    assert_eq!(f.sats, 8, "GGA 卫星数必须在 RMC 之后保留");
-    assert_eq!(f.hdop, Some(0.9), "GGA HDOP 必须在 RMC 之后保留");
-    assert!(f.speed_mps.is_some(), "RMC 速度必须在 GGA 之后保留");
-    assert!(f.course_deg.is_some(), "RMC 航向必须在 GGA 之后保留");
+    // 先拷出字段再调 record_home_now()（fix() 借用与 &mut 方法冲突 E0502）
+    let (sats, hdop, has_speed, has_course) = (
+        gps.fix().sats,
+        gps.fix().hdop,
+        gps.fix().speed_mps.is_some(),
+        gps.fix().course_deg.is_some(),
+    );
+    assert!(gps.fix().valid);
+    assert_eq!(sats, 8, "GGA 卫星数必须在 RMC 之后保留");
+    assert_eq!(hdop, Some(0.9), "GGA HDOP 必须在 RMC 之后保留");
+    assert!(has_speed, "RMC 速度必须在 GGA 之后保留");
+    assert!(has_course, "RMC 航向必须在 GGA 之后保留");
     assert!(gps.fix_quality_ok(), "交替流下质量判定不得误拒");
     assert!(gps.record_home_now());
     assert!(gps.home().is_some());
