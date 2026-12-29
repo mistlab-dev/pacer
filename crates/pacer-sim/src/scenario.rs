@@ -3734,15 +3734,16 @@ mod gps_noise_tests {
     }
 
     /// #79 复验三：既有场景（gps_noise_m=0）不推进噪声流——共享 Noise
-    /// 流逐位不变保证。噪声流推进与否不影响 noise=0 输出（恒 (0,0)）。
+    /// 流逐位不变保证。noise=0 时坐标=plant 真值（pos=0 → 精确等于
+    /// LAT0/LON0），无任何偏移。
     #[test]
     fn gps_noise_zero_keeps_coord_exact() {
         let mut r = Rig::new_with_seed(0x5EED);
         r.gps_noise_m = 0.0;
         for _ in 0..100 {
-            let (dx, dy) = r.gps_fix_coord();
-            assert_eq!(dx, 0.0);
-            assert_eq!(dy, 0.0);
+            let (lat, lon) = r.gps_fix_coord();
+            assert_eq!(lat, GPS_LAT0);
+            assert_eq!(lon, GPS_LON0);
         }
     }
 }
