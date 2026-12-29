@@ -12,7 +12,7 @@
 //! 字节喂 [`GpsBoundary::push_bytes`] 即可；本模块不做返航动作。
 
 use crate::gps::GpsFix;
-use crate::gps::Gps;
+use crate::gps::{Gps, GpsQualityConfig};
 
 /// GPS 样本状态（#37 口径；与 #16 ToF 边界 SampleStatus 语义平行）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,11 +34,16 @@ pub struct GpsHealthConfig {
     /// fix 无效，判 Unhealthy（1s：NMEA 1~10Hz 输出，正常流下远
     /// 到不了 1s 无有效帧）。
     pub invalid_hold_sec: f32,
+    /// #79：解锁记录回家点的定位质量阈值（默认卫星数 ≥6、HDOP ≤2.0）。
+    pub quality: GpsQualityConfig,
 }
 
 impl Default for GpsHealthConfig {
     fn default() -> Self {
-        GpsHealthConfig { invalid_hold_sec: 1.0 }
+        GpsHealthConfig {
+            invalid_hold_sec: 1.0,
+            quality: GpsQualityConfig::default(),
+        }
     }
 }
 
@@ -84,6 +89,29 @@ impl GpsBoundary {
 
     pub fn config(&self) -> &GpsHealthConfig {
         &self.cfg
+    }
+
+    /// #79：解锁沿记录回家点——内部先做完整质量判定（含数据未过期），
+    /// 合格才把当前 fix 坐标记为 home（覆盖旧 home：每次解锁重新记录）。
+    /// `now_us` 是当前时刻（μs），用于过期判定。
+    ///
+    /// 返回 true = 已记录；false = 质量不合格（无效定位 / 卫星数不足 /
+    /// HDOP 过大 / 字段缺失 / 数据过期 / 未装），本次飞行保持无回家点。
+    pub fn record_home_now(&mut self, now_us: u64) -> bool {
+        if !self.installed {
+            return false;
+        }
+        // 数据过期（距上次有效定位超过 invalid_hold_sec）视为质量不合格
+        if let Some(fix_us) = self.last_fix_us {
+            if now_us.saturating_sub(fix_us) > (self.cfg.invalid_hold_sec * 1_000_000.0) as u64 {
+                return false;
+            }
+        } else {
+            // 从未收到有效定位
+            return false;
+        }
+        self.parser.set_quality_config(self.cfg.quality);
+        self.parser.record_home_now()
     }
 
     /// 最近一批字节的判定（诊断可见；未装恒为 NotInstalled）
@@ -237,28 +265,48 @@ mod tests {
         assert!(!b.fix().valid);
     }
 
-    /// 有效定位：Fresh + 记下首个有效定位为回家点
+    /// 有效定位：Fresh + 解锁沿显式记录回家点（#79：解析器不自动记）
     #[test]
     fn fresh_fix_records_home() {
         let mut b = GpsBoundary::new(true);
         let s = gga("4807.038", "01131.000", 1);
         assert_eq!(b.push_bytes(s.as_bytes(), 1_000_000), GpsStatus::Fresh);
         assert!(b.fix().valid);
-        let home = b.home().expect("首个有效定位应记为 home");
+        // #79：解析器不自动记 home——解锁沿显式记录
+        assert!(b.home().is_none(), "解析器不得自动记 home");
+        assert!(b.record_home_now(1_000_000), "质量合格（sats=8, hdop=0.9）应记录");
+        let home = b.home().expect("解锁沿应记为 home");
         assert!((home.lat_deg - 48.1173).abs() < 0.001);
         assert!((home.lon_deg - 11.5167).abs() < 0.001);
     }
 
-    /// 已有 home 不被后续定位覆盖（起飞点语义）
+    /// 已有 home 不被后续定位覆盖（起飞点语义；记录只在解锁沿发生）
     #[test]
     fn home_not_overwritten() {
         let mut b = GpsBoundary::new(true);
         let s1 = gga("4807.038", "01131.000", 1);
         b.push_bytes(s1.as_bytes(), 1_000_000);
+        assert!(b.record_home_now(1_000_000));
         let s2 = gga("4808.000", "01132.000", 1);
         b.push_bytes(s2.as_bytes(), 2_000_000);
         let home = b.home().unwrap();
         assert!((home.lat_deg - 48.1173).abs() < 0.001, "home 必须仍是起飞点");
+    }
+
+    /// #79：解锁沿重新记录覆盖旧 home（下次解锁按同样规则重新记录）
+    #[test]
+    fn home_rerecorded_on_next_arm() {
+        let mut b = GpsBoundary::new(true);
+        let s1 = gga("4807.038", "01131.000", 1);
+        b.push_bytes(s1.as_bytes(), 1_000_000);
+        assert!(b.record_home_now(1_000_000));
+        // 移动后的新解锁沿：覆盖式重新记录
+        let s2 = gga("4808.000", "01132.000", 1);
+        b.push_bytes(s2.as_bytes(), 2_000_000);
+        assert!(b.record_home_now(2_000_000));
+        let home = b.home().unwrap();
+        assert!((home.lat_deg - 48.1333).abs() < 0.001, "新解锁点应覆盖旧 home");
+        assert!((home.lon_deg - 11.5333).abs() < 0.001);
     }
 
     /// 坏校验语句：不健康、不污染 fix、不记错误 home
@@ -297,23 +345,26 @@ mod tests {
         assert!(b.home().is_none(), "无效定位不得记 home");
     }
 
-    /// 定位丢失：断流超过 invalid_hold_sec 判不健康；恢复后 Fresh
+    /// 定位丢失：断流超过 invalid_hold_sec 判不健康；恢复后 Fresh。
+    /// #79：解锁沿记录在断流前完成——恢复后 home 仍是解锁点（不自动
+    /// 重记，解析器/边界都不自动记）。
     #[test]
     fn fix_loss_then_recover() {
         let mut b = GpsBoundary::new(true);
         let s1 = gga("4807.038", "01131.000", 1);
         b.push_bytes(s1.as_bytes(), 1_000_000);
+        assert!(b.record_home_now(1_000_000), "解锁沿记录");
         // 2.5s 后才再来一帧，且该帧无效（status=V 的 RMC 简化：GGA quality=0）
         let s2 = gga("4807.038", "01131.000", 0);
         let st = b.push_bytes(s2.as_bytes(), 3_500_000);
         assert_eq!(st, GpsStatus::Unhealthy, "断流 2.5s + 无效帧必须判不健康");
         assert!(!b.fix().valid);
-        // 恢复有效定位：Fresh（home 仍是起飞点）
+        // 恢复有效定位：Fresh（home 仍是解锁点）
         let s3 = gga("4808.500", "01133.000", 1);
         assert_eq!(b.push_bytes(s3.as_bytes(), 4_000_000), GpsStatus::Fresh);
         assert!(b.fix().valid);
         let home = b.home().unwrap();
-        assert!((home.lat_deg - 48.1173).abs() < 0.001, "断流恢复后 home 仍是起飞点");
+        assert!((home.lat_deg - 48.1173).abs() < 0.001, "断流恢复后 home 仍是解锁点");
     }
 
     /// 串口噪声字节（非 ASCII）：丢弃计数、不污染解析、不记 home
@@ -325,9 +376,10 @@ mod tests {
         assert_eq!(st, GpsStatus::Unhealthy);
         assert!(b.home().is_none());
         assert!(!b.fix().valid);
-        // 随后正常语句照常解析
+        // 随后正常语句照常解析；解锁沿按质量规则记录
         let s = gga("4807.038", "01131.000", 1);
         assert_eq!(b.push_bytes(s.as_bytes(), 2_000_000), GpsStatus::Fresh);
+        assert!(b.record_home_now(2_000_000));
         assert!(b.home().is_some());
     }
 
@@ -420,6 +472,7 @@ mod tests {
         let mut b = GpsBoundary::new(true);
         let s = gga("4807.038", "01131.000", 1);
         b.push_bytes(s.as_bytes(), 1_000_000);
+        assert!(b.record_home_now(1_000_000));
         assert!(b.home().is_some());
         b.set_installed(false);
         assert!(b.home().is_none());
@@ -427,5 +480,102 @@ mod tests {
         b.set_installed(true);
         assert!(b.home().is_none(), "重装后不得残留旧 home");
         assert!(!b.fix().valid);
+    }
+
+    /* ---- #79：解锁沿记录回家点的质量判定（含过期维度） ---- */
+
+    /// 数据过期（距上次有效定位 > invalid_hold_sec）：fix.valid 仍为
+    /// true，但 record_home_now 必须拒绝——过期数据不得当起飞点
+    #[test]
+    fn record_home_rejected_when_fix_expired() {
+        let mut b = GpsBoundary::new(true);
+        let s = gga("4807.038", "01131.000", 1);
+        b.push_bytes(s.as_bytes(), 1_000_000);
+        assert!(b.fix().valid);
+        // 1.5s 静默（> 1.0s invalid_hold_sec）：数据过期
+        b.push_bytes(&[], 2_500_000);
+        assert_eq!(b.status(), GpsStatus::Unhealthy);
+        assert!(b.fix().valid, "过期 fix 本身 valid 标志不变");
+        assert!(
+            !b.record_home_now(2_500_000),
+            "过期数据视为质量不合格，不得记录 home"
+        );
+        assert!(b.home().is_none());
+        // 恢复新鲜定位后可记录
+        b.push_bytes(s.as_bytes(), 3_000_000);
+        assert!(b.record_home_now(3_000_000));
+        assert!(b.home().is_some());
+    }
+
+    /// 卫星数不足（sats=5 < 6）：定位有效但解锁沿不得记录 home
+    #[test]
+    fn record_home_rejected_low_sats() {
+        let mut b = GpsBoundary::new(true);
+        let s = gga("4807.038", "01131.000", 1);
+        // 直接构造 sats=5 的语句（gga() 固定 08 颗，这里手写 body）
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,1,5,0.9,545.4,M,46.9,M,,";
+        let s5 = sentence(body);
+        assert_eq!(b.push_bytes(s5.as_bytes(), 1_000_000), GpsStatus::Fresh);
+        assert!(b.fix().valid, "卫星数不足只是质量不合格，定位仍有效");
+        assert!(!b.record_home_now(1_000_000));
+        assert!(b.home().is_none());
+        // 合格帧（sats=8）到达后可记录
+        assert_eq!(b.push_bytes(s.as_bytes(), 1_100_000), GpsStatus::Fresh);
+        assert!(b.record_home_now(1_100_000));
+        assert!(b.home().is_some());
+    }
+
+    /// HDOP 过大（2.1 > 2.0）：解锁沿不得记录 home
+    #[test]
+    fn record_home_rejected_high_hdop() {
+        let mut b = GpsBoundary::new(true);
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,1,8,2.1,545.4,M,46.9,M,,";
+        let s = sentence(body);
+        assert_eq!(b.push_bytes(s.as_bytes(), 1_000_000), GpsStatus::Fresh);
+        assert!(b.fix().valid);
+        assert!(!b.record_home_now(1_000_000));
+        assert!(b.home().is_none());
+    }
+
+    /// 质量字段缺失（短句无 sats/hdop）：解锁沿不得记录 home
+    #[test]
+    fn record_home_rejected_missing_quality_fields() {
+        let mut b = GpsBoundary::new(true);
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,1";
+        let s = sentence(body);
+        assert_eq!(b.push_bytes(s.as_bytes(), 1_000_000), GpsStatus::Fresh);
+        assert!(b.fix().valid);
+        assert!(!b.record_home_now(1_000_000), "字段缺失视为质量不合格");
+        assert!(b.home().is_none());
+    }
+
+    /// 阈值边界：sats=6 且 hdop=2.0（都等于阈值）→ 合格可记录
+    #[test]
+    fn record_home_boundary_sats6_hdop2_ok() {
+        let mut b = GpsBoundary::new(true);
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,1,6,2.0,545.4,M,46.9,M,,";
+        let s = sentence(body);
+        assert_eq!(b.push_bytes(s.as_bytes(), 1_000_000), GpsStatus::Fresh);
+        assert!(b.fix().valid);
+        assert!(b.record_home_now(1_000_000), "sats=6/hdop=2.0 都在合格边界内");
+        assert!(b.home().is_some());
+    }
+
+    /// 未装传感器：record_home_now 恒 false
+    #[test]
+    fn record_home_not_installed() {
+        let mut b = GpsBoundary::new(false);
+        let s = gga("4807.038", "01131.000", 1);
+        b.push_bytes(s.as_bytes(), 1_000_000);
+        assert!(!b.record_home_now(1_000_000));
+        assert!(b.home().is_none());
+    }
+
+    /// 从未收到有效定位（last_fix_us=None）：record_home_now 恒 false
+    #[test]
+    fn record_home_never_had_fix() {
+        let mut b = GpsBoundary::new(true);
+        assert!(!b.record_home_now(1_000_000));
+        assert!(b.home().is_none());
     }
 }

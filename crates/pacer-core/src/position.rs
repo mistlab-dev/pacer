@@ -24,6 +24,14 @@ pub const CFG_POS_TILT_MAX_DEG: f32 = 20.0;
 /// 速度死区（m/s）：小于该值不输出倾角，防悬停极限环抖动
 pub const CFG_POS_VEL_DEADBAND: f32 = 0.08;
 
+/// #79：位置差分速度的物理上限（m/s）。差分速度 = Δpos/Δt，来自
+/// 相邻两帧定位坐标；机体物理上飞不过 ~2 m/s（CFG_POS_VEL_MAX_MPS），
+/// 差分出更大"速度"只可能是定位噪声（带噪声 GPS 下相邻帧坐标差
+/// 可达 ±3m，折算 ±30 m/s 的假速度尖峰，直通速度环会打出抖振）。
+/// 本上限只削差分尖峰、不改真实运动（既有场景差分速度 ≤2 m/s 永不
+/// 触及，数值逐位不变）；EMA 平滑照旧在其后。
+pub const POS_DIFF_V_MAX_MPS: f32 = 4.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PosVel {
     /// 世界系水平位置（m）

@@ -1537,6 +1537,9 @@ mod app {
         pos: PosBoundary,
         /// #24：位置保持开关（CLI pos on/off；仅在有效定位时 engage）
         pos_hold_on: bool,
+        /// #79：上一拍飞行状态（解锁沿检测：Disarmed→Armed 时按质量
+        /// 规则记录回家点，与仿真同一逻辑；拍尾写回）
+        prev_flight_state: FlightState,
         /// #40：最小飞行记录（RAM 环形，10Hz 采样）
         log_buf: heapless::Vec<LogEntry, 256>,
         /// #40：分批导出进度（log 命令每次只导出 TX 队列能装下的条数，
@@ -2286,6 +2289,8 @@ mod app {
     // #24：水平位置输入边界 + 位置保持开关（默认关，未装定位源）
     let pos: PosBoundary = PosBoundary::new(false);
     let pos_hold_on: bool = false;
+    // #79：上一拍飞行状态（解锁沿检测初值 = Disarmed）
+    let prev_flight_state: FlightState = FlightState::Disarmed;
     // 产品审查 2026-12-21：GPS / ToF 固件尚未接入，启动时明确打印
     // "未安装"，不因此停机（只有已接入外设失败才停机等待）。
     cli_tx.write_blocking("PACER GPS: NOT INSTALLED (not wired)\r\nPACER TOF: NOT INSTALLED (not wired)\r\n");
@@ -2379,6 +2384,7 @@ mod app {
             tof,
             pos,
             pos_hold_on,
+            prev_flight_state,
             log_buf,
             log_export_idx,
             mav_raw,
@@ -2406,7 +2412,7 @@ mod app {
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, dbg_enabled, dbg_hz, dbg_seq, dbg_drop_count,
         delay, bias_off, bias_sec, mag_calib, mag_bias_valid,
         imu_last_fp, imu_stale_count, imu_auto_log, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx, gps, tof, pos, pos_hold_on], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
+        log_export_idx, gps, tof, pos, pos_hold_on, prev_flight_state], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -2442,6 +2448,7 @@ mod app {
             tof,
             pos,
             pos_hold_on: pos_hold_on_ref,
+            prev_flight_state: prev_flight_state_ref,
             mav_raw,
             mav_hdr,
             hb_last_tick,
@@ -2467,6 +2474,8 @@ mod app {
         let mut imu_ok: bool = *imu_ok_ref;
         // #24：位置保持开关（拍尾写回）
         let mut pos_hold_on: bool = *pos_hold_on_ref;
+        // #79：上一拍飞行状态（拍尾写回；解锁沿检测用）
+        let mut prev_flight_state: FlightState = *prev_flight_state_ref;
         // #37：IMU 数据死住检测状态（拍尾写回）
         let mut imu_last_fp: [u32; 6] = *imu_last_fp_ref;
         let mut imu_stale_count: u32 = *imu_stale_count_ref;
@@ -2579,20 +2588,38 @@ mod app {
                         Some(CliCmd::Gps) => {
                             // #22：GPS 输入边界状态可见——上板复核真机
                             // 读数用。只读边界状态，不推进解析。
+                            // #79：补质量字段（sats/hdop/speed/course）与
+                            // 回家点状态语义（home=0 且定位有效 = 解锁时
+                            // 质量不合格/未记录，本次飞行无回家点）。
                             let st_s = match gps.status() {
                                 pacer_core::gps_boundary::GpsStatus::NotInstalled => "NotInstalled",
                                 pacer_core::gps_boundary::GpsStatus::NoNewData => "NoNewData",
                                 pacer_core::gps_boundary::GpsStatus::Unhealthy => "Unhealthy",
                                 pacer_core::gps_boundary::GpsStatus::Fresh => "Fresh",
                             };
-                            let mut s = String::<160>::new();
                             let (sent, cs_err, noise) = gps.stats();
+                            let f = gps.fix();
+                            // 回家点状态：有 home / 无 home（定位无效）/
+                            // 无 home（定位有效但解锁时质量不合格——本次
+                            // 飞行保持无回家点，失联只等待）
+                            let home_s = if gps.home().is_some() {
+                                "recorded"
+                            } else if f.valid {
+                                "none (quality gate)"
+                            } else {
+                                "none (no fix)"
+                            };
+                            let mut s = String::<192>::new();
                             let _ = write!(
                                 s,
-                                "gps status={} valid={} home={} sent={} cserr={} noise={} rej={}\r\n> ",
+                                "gps status={} valid={} home={} sats={} hdop={:.2} spd={:.2} crs={:.1} sent={} cserr={} noise={} rej={}\r\n> ",
                                 st_s,
-                                gps.fix().valid as u8,
-                                gps.home().is_some() as u8,
+                                f.valid as u8,
+                                home_s,
+                                f.sats,
+                                f.hdop.unwrap_or(0.0),
+                                f.speed_mps.unwrap_or(0.0),
+                                f.course_deg.unwrap_or(0.0),
                                 sent,
                                 cs_err,
                                 noise,
@@ -3800,6 +3827,16 @@ mod app {
             },
             CONTROL_DT,
         );
+        // #79：解锁沿记录回家点（与仿真同一逻辑）——上一拍 Disarmed 且
+        // 本拍 Armed 时，按质量规则（合格定位 + 数据未过期）把当前 fix
+        // 坐标记为 home。解析器/边界层都不自动记 home（#79：不再把上
+        // 电后第一个有效定位固定为回家点）；飞行中永不调用——之后即使
+        // 获得合格定位也不能把空中位置当起飞点。串口 motor arm 与摇杆
+        // 解锁两条路径都经状态沿覆盖（try_arm 不产生事件，沿检测统一）。
+        if prev_flight_state == FlightState::Disarmed && out.state == FlightState::Armed {
+            let _recorded = gps.record_home_now(now_us);
+        }
+        prev_flight_state = out.state;
         esc_set!(ch_fl, ch_fr, ch_rl, ch_rr, &out);
 
         /* --- #53：串口统一调试帧 $PDBG（默认开，20Hz）---
@@ -3915,6 +3952,8 @@ mod app {
         *imu_auto_log_ref = imu_auto_log;
         *rc_pending_overflow_ref = rc_pending_overflow;
         *pos_hold_on_ref = pos_hold_on;
+        // #79：上一拍飞行状态写回（解锁沿检测延续到下一拍）
+        *prev_flight_state_ref = prev_flight_state;
         // #28：记录本拍耗时（含 queue drain / CLI / 控制闭环全部）
         tick_timing_record(tick_start_cycles);
 

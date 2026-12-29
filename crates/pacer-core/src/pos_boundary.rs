@@ -12,6 +12,7 @@
 //! 现有降级行为。本模块不做返航动作、不猜定位来源引脚。
 
 use crate::gps::{GpsFix, HomePoint, local_pos_from_fix};
+use crate::math_util::clampf;
 use crate::position::PosVel;
 
 /// 位置样本状态（#37 口径；与 #16/#22 边界语义平行）
@@ -141,11 +142,22 @@ impl PosBoundary {
                         // 在 0.1s 帧距上折算 ±0.1m/s 抖动，直接进速度环会
                         // 打出抖振——EMA（tau≈0.3s）平滑后给控制层。无基
                         // 线时速度置 0（速度环视为静止，仅影响收敛速度）。
+                        // #79：差分尖峰限幅（POS_DIFF_V_MAX_MPS）——带噪声
+                        // GPS 下相邻帧坐标差可达 ±3m（折算 ±30 m/s 假速度
+                        // 尖峰），直通 EMA 会把速度环打出抖振；机体物理
+                        // 飞不过 ~2 m/s，超限的差分只可能是噪声，按上限
+                        // 截断（保方向）。既有场景差分速度 ≤2 m/s 永不
+                        // 触及，数值逐位不变。
                         let raw_v = match self.last_frame {
                             Some(((px, py), pt_us)) => {
                                 let dt = now_us.saturating_sub(pt_us) as f32 / 1_000_000.0;
                                 if dt > 0.05 && dt < 2.0 {
-                                    Some(((lp.x - px) / dt, (lp.y - py) / dt))
+                                    // #79：差分尖峰限幅（保方向，超限截断）
+                                    let lim = crate::position::POS_DIFF_V_MAX_MPS;
+                                    Some((
+                                        clampf((lp.x - px) / dt, -lim, lim),
+                                        clampf((lp.y - py) / dt, -lim, lim),
+                                    ))
                                 } else {
                                     None
                                 }
@@ -219,7 +231,15 @@ mod tests {
     use super::*;
 
     fn fix(lat: f64, lon: f64, valid: bool) -> GpsFix {
-        GpsFix { lat_deg: lat, lon_deg: lon, valid }
+        GpsFix {
+            lat_deg: lat,
+            lon_deg: lon,
+            valid,
+            sats: 8,
+            hdop: Some(0.9),
+            speed_mps: None,
+            course_deg: None,
+        }
     }
 
     fn home() -> Option<HomePoint> {

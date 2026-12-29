@@ -35,6 +35,8 @@ pub enum TofInject {
 /// #22：GPS 注入模式。Off=未装传感器（默认，与现网一致）；Normal=
 /// 10Hz 有效 GGA 流；ChecksumErr=坏校验帧；InvalidFix=quality=0 帧；
 /// Silence=字节流停止。不健康特征由 GpsBoundary（固件同一实现）判别。
+/// #79：LowSats=卫星数不足（sats=3，定位有效但质量不合格）；
+/// HighHdop=HDOP 过大（2.5）；MissingQuality=质量字段缺失（短句）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpsInject {
     Off,
@@ -42,6 +44,9 @@ pub enum GpsInject {
     ChecksumErr,
     InvalidFix,
     Silence,
+    LowSats,
+    HighHdop,
+    MissingQuality,
 }
 
 /// #22：模拟 GPS 原点（度）——任意中纬度参考点，仅合成数据用
@@ -49,7 +54,14 @@ pub const GPS_LAT0: f32 = 48.0;
 pub const GPS_LON0: f32 = 11.0;
 
 /// 构造一条带校验和的 GGA 语句（合成数据；浮点格式与 NMEA ddmm.mmmm 约定）
+/// #79：补上定位质量字段——卫星数 sats 与 HDOP hdop（默认 10 颗 / 0.9
+/// 合格；质量拒绝场景传 sats=0/hdop 缺失构造不合格帧）。
 pub fn gga_sentence(lat_deg: f32, lon_deg: f32, quality: u8) -> String {
+    gga_sentence_q(lat_deg, lon_deg, quality, 10, "0.9")
+}
+
+/// #79：带质量字段的 GGA 构造（hdop 传空串 = 字段缺失）
+pub fn gga_sentence_q(lat_deg: f32, lon_deg: f32, quality: u8, sats: u8, hdop: &str) -> String {
     // ddmm.mmmmm：lat 2 位度、lon 3 位度
     let lat_abs = lat_deg.abs();
     let lon_abs = lon_deg.abs();
@@ -60,7 +72,26 @@ pub fn gga_sentence(lat_deg: f32, lon_deg: f32, quality: u8) -> String {
     let lat_h = if lat_deg >= 0.0 { 'N' } else { 'S' };
     let lon_h = if lon_deg >= 0.0 { 'E' } else { 'W' };
     let body = format!(
-        "GPGGA,123519,{:02}{:08.5},{},{:03}{:08.5},{},{:02},08,0.9,545.4,M,46.9,M,,",
+        "GPGGA,123519,{:02}{:08.5},{},{:03}{:08.5},{},{:02},{:02},{},545.4,M,46.9,M,,",
+        lat_d, lat_m, lat_h, lon_d, lon_m, lon_h, quality, sats, hdop
+    );
+    let cs = pacer_core::gps::nmea_checksum(&body);
+    format!("${}*{:02X}\r\n", body, cs)
+}
+
+/// #79：带质量字段缺失的 GGA 构造（短句，只有 quality——字段缺失不
+/// 合格路径的测试数据）
+pub fn gga_sentence_missing_quality(lat_deg: f32, lon_deg: f32, quality: u8) -> String {
+    let lat_abs = lat_deg.abs();
+    let lon_abs = lon_deg.abs();
+    let lat_d = lat_abs as u32;
+    let lon_d = lon_abs as u32;
+    let lat_m = (lat_abs - lat_d as f32) * 60.0;
+    let lon_m = (lon_abs - lon_d as f32) * 60.0;
+    let lat_h = if lat_deg >= 0.0 { 'N' } else { 'S' };
+    let lon_h = if lon_deg >= 0.0 { 'E' } else { 'W' };
+    let body = format!(
+        "GPGGA,123519,{:02}{:08.5},{},{:03}{:08.5},{},{:02}",
         lat_d, lat_m, lat_h, lon_d, lon_m, lon_h, quality
     );
     let cs = pacer_core::gps::nmea_checksum(&body);
@@ -164,6 +195,15 @@ pub struct Rig {
     /// #78：Frozen 注入锁定的气压值（切换到 Frozen 模式的首帧锁定）
     frozen_pa: Option<f32>,
     tick_count: u32,
+    /// #79：上一拍飞行状态（解锁沿检测：Disarmed→Armed 时按质量规则
+    /// 记录回家点，与固件同一逻辑）。
+    prev_flight_state: FlightState,
+    /// #79：GPS 注入帧率（Hz，默认 10）。Normal/InvalidFix/ChecksumErr
+    /// 模式按此节奏发帧；0 视为 10（防除零）。
+    pub gps_hz: u32,
+    /// #79：GPS 注入坐标噪声幅度（m，1σ 量级，默认 0=无噪声）。>0 时
+    /// 每帧坐标叠加该幅度的伪随机水平偏移（带噪声定点保持场景用）。
+    pub gps_noise_m: f32,
 }
 
 /// #78：气压注入模式（同 TofInject/GpsInject 家族口径）
@@ -222,6 +262,9 @@ impl Rig {
             baro_boundary: BaroBoundary::new(false),
             frozen_pa: None,
             tick_count: 0,
+            prev_flight_state: FlightState::Disarmed,
+            gps_hz: 10,
+            gps_noise_m: 0.0,
         }
     }
 
@@ -307,26 +350,29 @@ impl Rig {
     /// 坐标从 plant 真值位置（世界平面 m）换算：lat = LAT0 + x/111320，
     /// lon = LON0 + y/(111320·cos lat)（等距柱面近似，与 gps.rs
     /// local_pos_from_fix 同族）。
+    /// #79：帧率由 gps_hz 控制（默认 10Hz）；gps_noise_m > 0 时每帧
+    /// 坐标叠加该幅度的伪随机水平偏移（带噪声定点保持场景用，噪声
+    /// 走共享 Noise 流、不消耗既有 IMU/ToF 噪声序列——用独立 LCG，
+    /// 保证既有场景逐位不变）。
     fn gps_bytes(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
+        // 帧间隔拍数：400Hz 控制 / gps_hz（0 视为 10 防除零）
+        let hz = if self.gps_hz == 0 { 10 } else { self.gps_hz };
+        let every = (400 / hz).max(1);
         match self.gps_mode {
             GpsInject::Off => {}
             GpsInject::Silence => {}
             GpsInject::Normal => {
-                if self.tick_count % 40 == 0 {
-                    // 10Hz GGA：plant 位置 → 度
-                    let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
-                    let lon = GPS_LON0
-                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
+                if self.tick_count % every == 0 {
+                    // GGA：plant 位置 → 度（含噪声偏移）
+                    let (lat, lon) = self.gps_fix_coord();
                     let s = gga_sentence(lat, lon, 1);
                     out.extend_from_slice(s.as_bytes());
                 }
             }
             GpsInject::ChecksumErr => {
-                if self.tick_count % 40 == 0 {
-                    let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
-                    let lon = GPS_LON0
-                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
                     let mut s = gga_sentence(lat, lon, 1).into_bytes();
                     // 只翻转两位校验和（与原值不同且仍是 ASCII 十六进制），
                     // 保留句尾 \r\n——解析器收到完整行才走校验失败路径
@@ -340,16 +386,57 @@ impl Rig {
                 }
             }
             GpsInject::InvalidFix => {
-                if self.tick_count % 40 == 0 {
-                    let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
-                    let lon = GPS_LON0
-                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
                     let s = gga_sentence(lat, lon, 0); // quality=0 无效定位
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            // #79：卫星数不足（sats=3 < 6）——定位有效但质量不合格
+            GpsInject::LowSats => {
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
+                    let s = gga_sentence_q(lat, lon, 1, 3, "0.9");
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            // #79：HDOP 过大（2.5 > 2.0）——定位有效但质量不合格
+            GpsInject::HighHdop => {
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
+                    let s = gga_sentence_q(lat, lon, 1, 10, "2.5");
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            // #79：质量字段缺失（短句只有 quality）——定位有效但质量不合格
+            GpsInject::MissingQuality => {
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
+                    let s = gga_sentence_missing_quality(lat, lon, 1);
                     out.extend_from_slice(s.as_bytes());
                 }
             }
         }
         out
+    }
+
+    /// #79：本帧 GPS 坐标（plant 真值 → 度 + 可选噪声偏移）。噪声用
+    /// 独立小 LCG（不消耗共享 Noise 流，既有场景逐位不变），幅度
+    /// gps_noise_m（米）→ 度换算（纬度 1°≈111320m，经度按 cos 收缩）。
+    fn gps_fix_coord(&mut self) -> (f32, f32) {
+        let (dx, dy) = if self.gps_noise_m > 0.0 {
+            // 独立 LCG：与 Noise（共享流）解耦，既有场景逐位不变
+            let s = self.tick_count.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
+            let u1 = ((s >> 8) & 0xFFFF) as f32 / 65535.0 - 0.5; // [-0.5, 0.5)
+            let u2 = ((s >> 24) & 0xFFFF) as f32 / 65535.0 - 0.5;
+            (self.gps_noise_m * 2.0 * u1, self.gps_noise_m * 2.0 * u2)
+        } else {
+            (0.0, 0.0)
+        };
+        let lat = GPS_LAT0 + (self.plant.pos_x + dx) / 111_320.0;
+        let lon = GPS_LON0
+            + (self.plant.pos_y + dy) / (111_320.0 * GPS_LAT0.to_radians().cos());
+        (lat, lon)
     }
 
     /// issue #8：把一帧合法遥控帧在当前时刻喂进共享新鲜度跟踪器。
@@ -493,6 +580,17 @@ impl Rig {
         );
         // 闭环：控制输出推动刚体（同一 dt）
         self.plant.step(&out.motors, dt_eff);
+        // #79：解锁沿记录回家点（与固件同一逻辑）——上一拍 Disarmed 且
+        // 本拍 Armed 时，按质量规则（合格定位 + 数据未过期）把当前 fix
+        // 坐标记为 home。解析器/边界层都不自动记 home（#79：不再把上
+        // 电后第一个有效定位固定为回家点）；飞行中永不调用本方法——
+        // 之后即使获得合格定位也不能把空中位置当起飞点。
+        if self.prev_flight_state == FlightState::Disarmed
+            && out.state == FlightState::Armed
+        {
+            self.gps_boundary.record_home_now(now_us);
+        }
+        self.prev_flight_state = out.state;
         // issue #8：推进共享新鲜度观测时刻（Rig.t → 毫秒），只作观测
         let _ = self.rc_freshness.on_tick((self.t * 1000.0) as u32);
         self.t += dt_eff;
@@ -2321,15 +2419,17 @@ pub fn tof_boundary() -> Report {
 }
 
 /// #22 GPS 输入边界与回家点：模拟 NMEA 流验证（合成数据，不代表真机
-/// 已接 GPS）。验证：①有效定位流记下起飞点为回家点且不被后续定位
-/// 覆盖；②坏校验帧 / 无效定位帧被挡下，不记错误回家点；③字节流停止
-/// （定位丢失）判不健康、已有回家点保留；④未装传感器不解析不记回家
-/// 点，与现网一致。本议题不做完整返航动作。
+/// 已接 GPS）。验证：①有效定位流 + 解锁沿按质量规则记下解锁点为回家
+/// 点且飞行后不覆盖；②坏校验帧 / 无效定位帧被挡下，不记错误回家点；
+/// ③无效定位期间解锁不记 home（之后恢复合格定位也不把空中位置当起
+/// 飞点），重新解锁才按新位置记录；④字节流停止（定位丢失）判不健康、
+/// 已有回家点保留；⑤未装传感器不解析不记回家点，与现网一致。
 pub fn gps_boundary() -> Report {
     let mut notes = Vec::new();
     let mut ok_all = true;
 
-    // ① 10Hz 有效 GGA 流：起飞点记为 home，飞行后仍不覆盖
+    // ① 10Hz 有效 GGA 流：解锁沿记 home（sats=10/hdop=0.9 合格），
+    // 飞行后仍不覆盖
     // （status 在帧间是 NoNewData 属正常——断流判定窗 1s > 帧距 0.1s）
     {
         let mut r = Rig::new();
@@ -2369,8 +2469,9 @@ pub fn gps_boundary() -> Report {
         ));
     }
 
-    // ③ 无效定位帧（quality=0）：不记 home、判不健康；随后恢复有效流
-    //    后 home 是首个有效定位（起飞点），断流/无效期间不污染
+    // ③ 无效定位帧（quality=0）期间解锁：不记 home（#79：无合格定位
+    //    不记录）；之后恢复合格定位也**不把空中位置当起飞点**（home
+    //    仍无）；上锁→重新解锁（解锁沿合格）才按新位置记录
     {
         let mut r = Rig::new();
         r.gps_mode = GpsInject::InvalidFix;
@@ -2378,15 +2479,26 @@ pub fn gps_boundary() -> Report {
         r.run(2.0, fly_pose(), true, bat_ok());
         let no_home = r.gps_boundary.home().is_none();
         let unhealthy = r.gps_boundary.unhealthy_count();
-        // 切回有效流：home 应在首个有效定位时记录
+        // 空中恢复合格定位流：home 必须仍无（不把空中位置当起飞点）
         r.gps_mode = GpsInject::Normal;
         r.run(1.0, fly_pose(), true, bat_ok());
+        let valid_now = r.gps_boundary.fix().valid;
+        let still_no_home_midair = r.gps_boundary.home().is_none();
+        // 落地（收油门自动降落停机）→ 重新解锁：解锁沿按新位置记录
+        r.run(14.0, idle_pose(), true, bat_ok());
+        let disarmed = r.last.state == FlightState::Disarmed;
+        r.arm_and_takeoff();
         let home = r.gps_boundary.home();
-        let ok = no_home && unhealthy > 0 && home.is_some();
+        let ok = no_home
+            && unhealthy > 0
+            && valid_now
+            && still_no_home_midair
+            && disarmed
+            && home.is_some();
         ok_all &= ok;
         notes.push(format!(
-            "无效帧 home无={} 拒{}批 恢复后 home={:?} {}",
-            no_home, unhealthy,
+            "无效帧解锁 home无={} 拒{}批 空中恢复合格仍无home={} 重解锁后 home={:?} {}",
+            no_home, unhealthy, still_no_home_midair,
             home.map(|h| (h.lat_deg, h.lon_deg)),
             if ok { "OK" } else { "FAIL" }
         ));
@@ -3012,6 +3124,266 @@ pub fn mag_spike_reject() -> Report {
     }
 }
 
+/// #79 场景 1：上电获得定位后移动 5 m 再解锁，返航回到解锁点。
+/// 旧实现把上电后第一个有效定位固定为 home——移动后再起飞，返航会
+/// 飞回上电点而不是解锁点。#79 改为解锁沿按质量规则记录：解锁时
+/// plant 已被移到 (5,0)，home = 解锁点坐标；失联→等待→超时→Rth
+/// （局部坐标原点 = home，目标 (0,0) = 解锁点）→ 10s 内回到解锁点。
+pub fn gps_rth_arm_moved5m() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false);
+    // 上电获得定位（静止在 (0,0)，Normal 流已供数）——此刻不记 home
+    r.run(1.0, idle_pose(), true, bat_ok());
+    let pre_arm_home_none = r.gps_boundary.home().is_none();
+    // 移动 5 m（模拟被抬到别处再起飞；GPS 坐标从 plant 真值换算）
+    r.plant.pos_x = 5.0;
+    r.plant.pos_y = 0.0;
+    // 解锁起飞：解锁沿按质量规则记录 home = 解锁点 (5,0)
+    r.arm_and_takeoff();
+    let home_recorded = r.gps_boundary.home().is_some();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    let arm_pos = (r.plant.pos_x, r.plant.pos_y);
+    let arm_dist_from_unlock = ((r.plant.pos_x - 5.0).powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+    // 失联 → 等待 → 超时 → Rth
+    r.rc_frame_period = None;
+    r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_rth = r.last.state == FlightState::Rth;
+    // 返航 10s：位置环跟踪解锁点（局部坐标原点），应收敛到 0.5m 内
+    r.run(10.0, fly_pose(), true, bat_ok());
+    let err_unlock = ((r.plant.pos_x - 5.0).powi(2) + r.plant.pos_y.powi(2)).sqrt();
+    let err_poweron = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+    let ok = pre_arm_home_none
+        && home_recorded
+        && arm_dist_from_unlock < 1.0
+        && entered_wait
+        && entered_rth
+        && err_unlock < 0.5
+        && err_poweron > 4.0;
+    Report {
+        name: "gps_rth_moved5m",
+        ok,
+        detail: format!(
+            "解锁前 home无={} 解锁后 home记={}; 解锁点 ({:.2},{:.2}) 距(5,0) {:.2}m; 失联等待={} → Rth={}; 返航 10s 距解锁点 {:.2}m(<0.5) 距上电点 {:.2}m(>4.0 证明不是回上电点){}",
+            pre_arm_home_none, home_recorded, arm_pos.0, arm_pos.1, arm_dist_from_unlock,
+            entered_wait, entered_rth, err_unlock, err_poweron,
+            if ok { "" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #79 场景 2：飞行中继续收到 GPS 数据时回家点不变。
+/// 解锁沿记录 home 后持续飞行（位置漂移），home 坐标必须保持解锁点
+/// 值不变（解析器/边界层都不自动覆盖；record_home_now 只在解锁沿调用）。
+pub fn gps_home_frozen_in_flight() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.arm_and_takeoff();
+    let home0 = r.gps_boundary.home().expect("解锁沿应记录 home");
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 飞行中漂移 3m（风推），GPS 持续供数
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    let moved = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+    r.run(2.0, fly_pose(), true, bat_ok());
+    let home1 = r.gps_boundary.home().expect("home 不得丢失");
+    let unchanged = home0 == home1;
+    let fix_valid = r.gps_boundary.fix().valid;
+    let ok = unchanged && moved > 0.3 && fix_valid;
+    Report {
+        name: "gps_home_frozen",
+        ok,
+        detail: format!(
+            "解锁 home=({:.5},{:.5}) 飞行漂移 {:.2}m 后 home={:?} 不变={} 定位有效={}",
+            home0.lat_deg, home0.lon_deg, moved,
+            home1.map(|h| (h.lat_deg, h.lon_deg)), unchanged, fix_valid,
+            if ok { "" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #79 场景 3：解锁时定位不合格（卫星数 3 < 6），之后恢复合格定位，
+/// 仍无回家点，CLI 状态可显示（home=0 + 定位有效）；此时失联只等待
+/// （不返航、不降落）。
+pub fn gps_no_home_at_arm() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::LowSats; // sats=3，定位有效但质量不合格
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false);
+    r.arm_and_takeoff();
+    let no_home_at_arm = r.gps_boundary.home().is_none();
+    let fix_valid_at_arm = r.gps_boundary.fix().valid;
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 空中恢复合格定位流（sats=10）：home 必须仍无（不把空中位置当起飞点）
+    r.gps_mode = GpsInject::Normal;
+    r.run(1.5, fly_pose(), true, bat_ok());
+    let quality_ok_now = r.gps_boundary.fix().valid && r.gps_boundary.fix().sats >= 6;
+    let still_no_home = r.gps_boundary.home().is_none();
+    // 失联 → 等待：无 home → pos=None → 超时也不得转 Rth，继续等待不降落
+    r.rc_frame_period = None;
+    r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let still_waiting = r.last.state == FlightState::LostLinkWait;
+    let never_rth = !r.seen.contains(&FlightState::Rth);
+    let never_landed = r.plant.altitude > 0.5;
+    let ok = no_home_at_arm
+        && fix_valid_at_arm
+        && quality_ok_now
+        && still_no_home
+        && entered_wait
+        && still_waiting
+        && never_rth
+        && never_landed;
+    Report {
+        name: "gps_no_home_at_arm",
+        ok,
+        detail: format!(
+            "解锁时 sats=3 home无={} 定位有效={}; 空中恢复合格(sats≥6={}) 仍无home={}; 失联进等待={} 超时后仍等待={} 全程未Rth={} 未落地={}",
+            no_home_at_arm, fix_valid_at_arm, quality_ok_now, still_no_home,
+            entered_wait, still_waiting, never_rth, never_landed,
+            if ok { "" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #79 场景 4：带噪声的 5 Hz 与 10 Hz GPS 数据下定点保持稳定。
+/// 坐标噪声幅度 ±1.5m（民用 GPS 1σ 量级），位置边界差分速度 EMA
+/// 平滑后进位置环；定点末态误差如实报告（阈值 2.5m：噪声直接进
+/// 位置反馈，稳态误差与噪声幅度同量级）。
+pub fn gps_pos_hold_noise() -> Report {
+    let mut out = String::new();
+    let mut ok_all = true;
+    for (hz, tag) in [(5u32, "5Hz"), (10u32, "10Hz")] {
+        let mut r = Rig::new();
+        r.gps_mode = GpsInject::Normal;
+        r.gps_hz = hz;
+        r.gps_noise_m = 1.5;
+        r.pos_via_boundary = true;
+        r.pos_hold_switch = Some(false);
+        r.arm_and_takeoff();
+        // 位置环输出目标角，姿态环必须切 Angle 模式
+        r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+        r.run(1.0, fly_pose(), true, bat_ok());
+        // 锁定当前位置为定点目标（固件 CLI pos on 等价路径）
+        r.pos_hold_switch = Some(true);
+        r.run(0.1, fly_pose(), true, bat_ok());
+        let engaged = r.ctrl.pos_hold.target.is_some();
+        let (tx, ty) = r.ctrl.pos_hold.target.expect("定点目标应锁定");
+        // 保持 12s，统计末 2s 的位置误差
+        r.run(10.0, fly_pose(), true, bat_ok());
+        let mut worst_tail = 0.0f32;
+        let n = (2.0 / DT) as u32;
+        for _ in 0..n {
+            r.tick(fly_pose(), true, bat_ok());
+            let e = ((r.plant.pos_x - tx).powi(2) + (r.plant.pos_y - ty).powi(2)).sqrt();
+            if e > worst_tail {
+                worst_tail = e;
+            }
+        }
+        let end_err = ((r.plant.pos_x - tx).powi(2) + (r.plant.pos_y - ty).powi(2)).sqrt();
+        let flying = r.last.state == FlightState::Flying;
+        let ok = engaged && flying && worst_tail < 2.5;
+        ok_all &= ok;
+        out.push_str(&format!(
+            "{}: 定点锁定={} 末2s最大误差 {:.2}m 末态 {:.2}m (阈值 2.5m，噪声 ±1.5m){}; ",
+            tag, engaged, worst_tail, end_err,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+    Report {
+        name: "gps_pos_hold_noise",
+        ok: ok_all,
+        detail: format!("带噪声 GPS 定点保持（坐标噪声 ±1.5m）。{}", out),
+        frames: Vec::new(),
+    }
+}
+
+/// #79 场景 5：GPS 断流超过 1 秒后，返航退回失联等待，不降落；
+/// 定位恢复后继续返航回到家点。（invalid_hold_sec=1.0 即断流判定窗，
+/// 与 rth_boundary_gps_lost_recover 的 2s 断流同链路，本场景用 1.3s
+/// 断流验证"刚过 1 秒"的边界行为。）
+pub fn gps_silence_1s_rth_fallback() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false);
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    // 失联 → 等待 → 超时 → Rth
+    r.rc_frame_period = None;
+    r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let in_rth = r.last.state == FlightState::Rth;
+    // 返航中 GPS 断流 1.3s（> invalid_hold_sec 1.0s）→ 退回失联等待
+    r.gps_mode = GpsInject::Silence;
+    r.run(1.3, fly_pose(), true, bat_ok());
+    let fell_to_wait = r.last.state == FlightState::LostLinkWait;
+    // 继续等待 3s：绝不降落
+    r.run(3.0, fly_pose(), true, bat_ok());
+    let no_landing = r.last.state == FlightState::LostLinkWait
+        && r.last.state != FlightState::Landing
+        && r.last.state != FlightState::Emergency;
+    // 定位恢复 → 继续返航并回到家点
+    r.gps_mode = GpsInject::Normal;
+    r.run(10.0, fly_pose(), true, bat_ok());
+    let home_err = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+    let ok = in_rth && fell_to_wait && no_landing && home_err < 0.5;
+    Report {
+        name: "gps_silence_rth_fallback",
+        ok,
+        detail: format!(
+            "Rth中={} 断流1.3s退回等待={} 等待不降落={} 恢复后回家 {:.2}m(<0.5){}",
+            in_rth, fell_to_wait, no_landing, home_err,
+            if ok { "" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
 pub fn all() -> Vec<fn() -> Report> {
     vec![
         nominal,
@@ -3044,6 +3416,11 @@ pub fn all() -> Vec<fn() -> Report> {
         timing_input_stress,
         gps_boundary,
         pos_boundary,
+        gps_rth_arm_moved5m,
+        gps_home_frozen_in_flight,
+        gps_no_home_at_arm,
+        gps_pos_hold_noise,
+        gps_silence_1s_rth_fallback,
         mixer_desat_high_throttle,
         baro_alt_hold_8m,
         baro_lostlink_hold,

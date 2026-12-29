@@ -1,8 +1,12 @@
 //! gps —— GPS 定位解析 + 起飞点（home）记录（纯软件，无硬件依赖）
 //!
 //! 范围限定（本模块仅软件部分）：
-//! - 解析 NMEA 0183 GGA / RMC 语句得到纬度、经度和定位有效性；
-//! - 定位有效时把首拍（起飞点）记为 home，之后不被后续定位覆盖；
+//! - 解析 NMEA 0183 GGA / RMC 语句得到纬度、经度、定位有效性，以及
+//!   #79 的定位质量字段：GGA 卫星数 / HDOP、RMC 对地速度（节→m/s）
+//!   与航向（度）；
+//! - 解锁时定位质量合格才把当前位置记为 home（#79：不再把上电后
+//!   第一个有效定位固定为回家点；记录动作由上层在解锁沿显式调用
+//!   [`Gps::record_home_now`]，解析器自身绝不自动记 home）；
 //! - 无任何引脚分配、UART 外设初始化（USART1 为调试/CLI、USART3 为遥控，均不动）；
 //! - 不含自动降落、返航（RTH）或失控行为改动；本模块不代表任何 GPS 硬件已接线。
 //!
@@ -19,7 +23,7 @@ pub const NMEA_MAX_LEN: usize = 128;
 pub const MAX_FIELDS: usize = 32;
 
 /// GPS 定位结果
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GpsFix {
     /// 纬度，十进制度，北纬为正
     pub lat_deg: f64,
@@ -27,6 +31,15 @@ pub struct GpsFix {
     pub lon_deg: f64,
     /// 定位有效性（GGA quality > 0 或 RMC status = 'A'）
     pub valid: bool,
+    /// #79：GGA 卫星数（颗）。字段缺失/非法 = 0（质量判定不过）。
+    pub sats: u8,
+    /// #79：GGA HDOP（无量纲）。字段缺失/非法 = None（质量判定不过）。
+    pub hdop: Option<f32>,
+    /// #79：RMC 对地速度（m/s，NMEA 节 × 0.514444 换算）。
+    /// 字段缺失/非法 = None。
+    pub speed_mps: Option<f32>,
+    /// #79：RMC 对地航向（度，真北参考 0–360）。字段缺失/非法 = None。
+    pub course_deg: Option<f32>,
 }
 
 impl GpsFix {
@@ -34,6 +47,10 @@ impl GpsFix {
         lat_deg: 0.0,
         lon_deg: 0.0,
         valid: false,
+        sats: 0,
+        hdop: None,
+        speed_mps: None,
+        course_deg: None,
     };
 }
 
@@ -44,6 +61,27 @@ pub struct HomePoint {
     pub lon_deg: f64,
 }
 
+/// #79：定位质量阈值（可配置；默认卫星数 ≥ 6、HDOP ≤ 2.0）。
+/// 字段缺失或数据过期都视为质量不合格（过期判定在 gps_boundary 层
+/// 做——本模块没有时间基准）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GpsQualityConfig {
+    /// 最少卫星数（颗）：fix.sats >= min_sats 才合格（等于即合格）。
+    pub min_sats: u8,
+    /// 最大 HDOP（无量纲）：fix.hdop <= max_hdop 才合格（等于即合格）；
+    /// hdop 缺失（None）不合格。
+    pub max_hdop: f32,
+}
+
+impl Default for GpsQualityConfig {
+    fn default() -> Self {
+        GpsQualityConfig { min_sats: 6, max_hdop: 2.0 }
+    }
+}
+
+/// NMEA 节（knot）→ m/s 换算系数（1 kn = 1852 m / 3600 s）
+const KNOT_TO_MPS: f32 = 0.514_444;
+
 /// GPS 状态机：字节流解析 + home 记录
 #[derive(Debug)]
 pub struct Gps {
@@ -51,6 +89,8 @@ pub struct Gps {
     /// 最近一次解析出的定位（无效语句时仍保留上一条有效结果，但 fix.valid 以最近解析为准）
     fix: GpsFix,
     home: Option<HomePoint>,
+    /// #79：定位质量阈值（可配置，默认卫星数 ≥6、HDOP ≤2.0）
+    quality_cfg: GpsQualityConfig,
     /// 统计：收到的完整语句数 / 校验失败数 / 被丢弃的非 ASCII 噪声字节数
     sentences: u32,
     checksum_errors: u32,
@@ -63,6 +103,10 @@ impl Gps {
             buf: String::new(),
             fix: GpsFix::INVALID,
             home: None,
+            quality_cfg: GpsQualityConfig {
+                min_sats: 6,
+                max_hdop: 2.0,
+            },
             sentences: 0,
             checksum_errors: 0,
             noise_bytes: 0,
@@ -113,7 +157,49 @@ impl Gps {
         self.home
     }
 
-    /// 显式清除 home（仅此方法可清除，后续有效定位可重新记录）
+    /// #79：定位质量阈值配置（读）
+    pub fn quality_config(&self) -> &GpsQualityConfig {
+        &self.quality_cfg
+    }
+
+    /// #79：定位质量阈值配置（写）。只影响后续 [`Gps::record_home_now`]
+    /// 的判定，不影响解析。
+    pub fn set_quality_config(&mut self, cfg: GpsQualityConfig) {
+        self.quality_cfg = cfg;
+    }
+
+    /// #79：当前 fix 的定位质量是否合格（不含"数据过期"维度——
+    /// 本模块没有时间基准，过期判定在 gps_boundary 层）。
+    /// 合格条件：fix 有效 && 卫星数 ≥ min_sats && HDOP 存在且 ≤ max_hdop。
+    /// 字段缺失（sats=0 / hdop=None）视为质量不合格。
+    pub fn fix_quality_ok(&self) -> bool {
+        self.fix.valid
+            && self.fix.sats >= self.quality_cfg.min_sats
+            && match self.fix.hdop {
+                Some(h) => h <= self.quality_cfg.max_hdop,
+                None => false,
+            }
+    }
+
+    /// #79：解锁时记录回家点——**只在定位质量合格时**把当前 fix 坐标
+    /// 记为 home（覆盖旧 home：每次解锁按同样规则重新记录）。不合格
+    /// （无效定位 / 卫星数不足 / HDOP 过大 / 字段缺失）时不动 home，
+    /// 返回 false——本次飞行保持无回家点，之后即使获得合格定位也不
+    /// 能把空中位置当起飞点（本方法只在解锁沿被上层调用）。
+    ///
+    /// 返回 true = 已记录（或已按当前 fix 更新）。
+    pub fn record_home_now(&mut self) -> bool {
+        if !self.fix_quality_ok() {
+            return false;
+        }
+        self.home = Some(HomePoint {
+            lat_deg: self.fix.lat_deg,
+            lon_deg: self.fix.lon_deg,
+        });
+        true
+    }
+
+    /// 显式清除 home（仅此方法可清除，后续解锁沿可重新记录）
     pub fn clear_home(&mut self) {
         self.home = None;
     }
@@ -195,7 +281,7 @@ impl Gps {
         }
     }
 
-    /// GGA：$GPGGA,time,lat,N/S,lon,E/W,quality,...*CS
+    /// GGA：$GPGGA,time,lat,N/S,lon,E/W,quality,sats,hdop,...*CS
     fn parse_gga(&mut self, f: &Vec<&str, 32>) {
         if f.len() < 7 {
             self.fix.valid = false;
@@ -206,6 +292,14 @@ impl Gps {
             self.fix.valid = false;
             return;
         }
+        // #79：卫星数（f[7]）与 HDOP（f[8]）——字段缺失/短句/非法值
+        // 都按"质量字段缺失"处理（sats=0 / hdop=None），定位本身仍可
+        // 有效，但质量判定不过（#79：字段缺失视为质量不合格）。
+        let sats: u8 = f.get(7).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let hdop: Option<f32> = f
+            .get(8)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok());
         let lat = match nmea_coord(f[2]) {
             Some(v) => v,
             None => {
@@ -231,17 +325,16 @@ impl Gps {
             lat_deg: lat,
             lon_deg: lon,
             valid: true,
+            sats,
+            hdop,
+            speed_mps: None,
+            course_deg: None,
         };
-        // 首个有效定位记为 home；已有 home 不覆盖
-        if self.home.is_none() {
-            self.home = Some(HomePoint {
-                lat_deg: lat,
-                lon_deg: lon,
-            });
-        }
+        // #79：home 不再在此自动记录——解锁时由上层调 record_home_now()
+        // 按质量规则显式记录（首个有效定位≠起飞点）。
     }
 
-    /// RMC：$GPRMC,time,status,lat,N/S,lon,E/W,...*CS
+    /// RMC：$GPRMC,time,status,lat,N/S,lon,E/W,speed(kn),course(deg),...*CS
     fn parse_rmc(&mut self, f: &Vec<&str, 32>) {
         // 需要至少 7 个字段：f[6] 是 E/W，短句（即使校验和正确）按无效处理，不越界
         if f.len() < 7 {
@@ -253,6 +346,18 @@ impl Gps {
             self.fix.valid = false;
             return;
         }
+        // #79：对地速度（f[7]，节）与航向（f[8]，度）——字段缺失/短句/
+        // 非法值都按 None 处理（质量判定不依赖 RMC 速度/航向，只记录）。
+        // 单位统一：节 → m/s（×0.514444）；航向保持度。
+        let speed_mps: Option<f32> = f
+            .get(7)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|kn| kn * KNOT_TO_MPS);
+        let course_deg: Option<f32> = f
+            .get(8)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok());
         let lat = match nmea_coord(f[3]) {
             Some(v) => v,
             None => {
@@ -278,13 +383,12 @@ impl Gps {
             lat_deg: lat,
             lon_deg: lon,
             valid: true,
+            sats: 0,
+            hdop: None,
+            speed_mps,
+            course_deg,
         };
-        if self.home.is_none() {
-            self.home = Some(HomePoint {
-                lat_deg: lat,
-                lon_deg: lon,
-            });
-        }
+        // #79：home 不再在此自动记录（同 parse_gga）
     }
 }
 
@@ -481,6 +585,9 @@ mod tests {
     fn home_recorded_on_first_valid_fix() {
         let mut g = Gps::new();
         g.feed_bytes(sentence(GGA_BODY).as_bytes());
+        // #79：home 不再自动记录——解锁沿显式调用 record_home_now()
+        assert!(g.home().is_none(), "解析器不得自动记 home");
+        assert!(g.record_home_now(), "质量合格（sats=8, hdop=0.9）应记录");
         let h = g.home().expect("home should be recorded");
         assert!((h.lat_deg - 48.11730).abs() < 1e-5);
         assert!((h.lon_deg - 11.516667).abs() < 1e-5);
@@ -493,17 +600,21 @@ mod tests {
         g.feed_bytes(sentence(body).as_bytes());
         assert!(!g.fix().valid);
         assert!(g.home().is_none());
+        assert!(!g.record_home_now(), "无效定位不得记 home");
+        assert!(g.home().is_none());
     }
 
     #[test]
     fn home_not_overwritten_by_later_fix() {
         let mut g = Gps::new();
         g.feed_bytes(sentence(GGA_BODY).as_bytes());
+        assert!(g.record_home_now());
         let first = g.home().unwrap();
         // 移动后的第二条有效定位
         let body = "GPGGA,123520,4810.000,N,01140.000,E,1,8,0.9,545.4,M,47.0,M,,";
         g.feed_bytes(sentence(body).as_bytes());
         assert!(g.fix().valid);
+        // #79：解析不覆盖 home（记录只在解锁沿发生）
         assert_eq!(g.home().unwrap(), first, "home 不得被后续定位覆盖");
     }
 
@@ -511,13 +622,147 @@ mod tests {
     fn clear_home_allows_rerecord() {
         let mut g = Gps::new();
         g.feed_bytes(sentence(GGA_BODY).as_bytes());
+        assert!(g.record_home_now());
         assert!(g.home().is_some());
         g.clear_home();
         assert!(g.home().is_none());
         let body = "GPGGA,123520,4810.000,N,01140.000,E,1,8,0.9,545.4,M,47.0,M,,";
         g.feed_bytes(sentence(body).as_bytes());
+        // #79：解锁沿重新记录（覆盖式）
+        assert!(g.record_home_now());
         let h = g.home().unwrap();
         assert!((h.lat_deg - 48.166667).abs() < 1e-5);
+    }
+
+    /* ---- #79：定位质量判定 ---- */
+
+    #[test]
+    fn quality_ok_when_sats_and_hdop_good() {
+        let mut g = Gps::new();
+        // sats=8 ≥ 6、hdop=0.9 ≤ 2.0 → 合格
+        g.feed_bytes(sentence(GGA_BODY).as_bytes());
+        assert!(g.fix().valid);
+        assert_eq!(g.fix().sats, 8);
+        assert_eq!(g.fix().hdop, Some(0.9));
+        assert!(g.fix_quality_ok());
+    }
+
+    #[test]
+    fn quality_rejected_low_sats() {
+        let mut g = Gps::new();
+        // sats=5 < 6 → 不合格
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,1,5,0.9,545.4,M,47.0,M,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(g.fix().valid, "卫星数不足只是质量不合格，定位本身仍有效");
+        assert_eq!(g.fix().sats, 5);
+        assert!(!g.fix_quality_ok());
+        assert!(!g.record_home_now());
+        assert!(g.home().is_none());
+    }
+
+    #[test]
+    fn quality_rejected_high_hdop() {
+        let mut g = Gps::new();
+        // hdop=2.1 > 2.0 → 不合格
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,1,8,2.1,545.4,M,47.0,M,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(g.fix().valid);
+        assert_eq!(g.fix().hdop, Some(2.1));
+        assert!(!g.fix_quality_ok());
+        assert!(!g.record_home_now());
+        assert!(g.home().is_none());
+    }
+
+    #[test]
+    fn quality_boundary_sats_eq_6_hdop_eq_2_ok() {
+        let mut g = Gps::new();
+        // 边界：sats=6（等于阈值）且 hdop=2.0（等于阈值）→ 合格
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,1,6,2.0,545.4,M,47.0,M,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(g.fix().valid);
+        assert_eq!(g.fix().sats, 6);
+        assert_eq!(g.fix().hdop, Some(2.0));
+        assert!(g.fix_quality_ok(), "sats=6 与 hdop=2.0 都在合格边界内");
+        assert!(g.record_home_now());
+        assert!(g.home().is_some());
+    }
+
+    #[test]
+    fn quality_rejected_missing_fields() {
+        let mut g = Gps::new();
+        // 短句：只有 quality，没有 sats/hdop（len=7）→ 字段缺失不合格
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,1";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(g.fix().valid, "定位坐标仍有效");
+        assert_eq!(g.fix().sats, 0, "字段缺失 sats=0");
+        assert_eq!(g.fix().hdop, None, "字段缺失 hdop=None");
+        assert!(!g.fix_quality_ok(), "字段缺失视为质量不合格");
+        assert!(!g.record_home_now());
+        assert!(g.home().is_none());
+    }
+
+    #[test]
+    fn quality_config_adjustable() {
+        let mut g = Gps::new();
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,1,5,0.9,545.4,M,47.0,M,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(!g.fix_quality_ok(), "sats=5 默认阈值下不合格");
+        // 放宽到 5 颗（可配置）→ 合格
+        g.set_quality_config(GpsQualityConfig { min_sats: 5, max_hdop: 2.0 });
+        assert!(g.fix_quality_ok());
+    }
+
+    #[test]
+    fn rmc_speed_and_course_parsed_with_units() {
+        let mut g = Gps::new();
+        // RMC 标准样本：速度 022.4 节、航向 084.4 度
+        g.feed_bytes(sentence(RMC_BODY).as_bytes());
+        let f = g.fix();
+        assert!(f.valid);
+        let expect_mps = 22.4f32 * 0.514_444;
+        let speed = f.speed_mps.expect("RMC 速度应被解析");
+        assert!((speed - expect_mps).abs() < 1e-4, "speed={} expect={}", speed, expect_mps);
+        assert!(speed > 11.0 && speed < 12.0, "22.4 节 ≈ 11.52 m/s");
+        let course = f.course_deg.expect("RMC 航向应被解析");
+        assert!((course - 84.4).abs() < 1e-4, "course={}", course);
+        // RMC 不带 GGA 质量字段：sats=0 / hdop=None → 质量不合格
+        assert!(!g.fix_quality_ok(), "RMC 单独不能过质量判定（无 sats/hdop）");
+    }
+
+    #[test]
+    fn rmc_missing_speed_course_fields_none() {
+        let mut g = Gps::new();
+        // 短 RMC（len=7）：无速度/航向字段
+        let body = "GPRMC,123519,A,4807.038,N,01131.000,E";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(g.fix().valid);
+        assert_eq!(g.fix().speed_mps, None);
+        assert_eq!(g.fix().course_deg, None);
+    }
+
+    #[test]
+    fn rmc_empty_speed_course_fields_none() {
+        let mut g = Gps::new();
+        // 空字段（速度/航向缺测）：None
+        let body = "GPRMC,123519,A,4807.038,N,01131.000,E,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(g.fix().valid);
+        assert_eq!(g.fix().speed_mps, None);
+        assert_eq!(g.fix().course_deg, None);
+    }
+
+    #[test]
+    fn gga_overwrites_rmc_quality_fields() {
+        let mut g = Gps::new();
+        g.feed_bytes(sentence(RMC_BODY).as_bytes());
+        assert!(g.fix().speed_mps.is_some());
+        // GGA 覆盖后速度/航向清空（GGA 不携带），sats/hdop 就位
+        g.feed_bytes(sentence(GGA_BODY).as_bytes());
+        let f = g.fix();
+        assert_eq!(f.sats, 8);
+        assert_eq!(f.hdop, Some(0.9));
+        assert_eq!(f.speed_mps, None, "GGA 不携带速度，覆盖后为 None");
+        assert_eq!(f.course_deg, None);
     }
 
     #[test]
@@ -662,7 +907,15 @@ mod tests {
 
     /// 家点：慕尼黑附近（与 NMEA 测试样本同点）
     fn local_home() -> (GpsFix, HomePoint) {
-        let fix = GpsFix { lat_deg: 48.11730, lon_deg: 11.516667, valid: true };
+        let fix = GpsFix {
+            lat_deg: 48.11730,
+            lon_deg: 11.516667,
+            valid: true,
+            sats: 8,
+            hdop: Some(0.9),
+            speed_mps: None,
+            course_deg: None,
+        };
         let home = HomePoint { lat_deg: fix.lat_deg, lon_deg: fix.lon_deg };
         (fix, home)
     }
@@ -686,8 +939,24 @@ mod tests {
     fn local_pos_known_offsets() {
         let (fix, home) = local_home();
         // 往北 0.01° ≈ 1.11km，往东 0.01°（经度按 cos(lat) 收缩）
-        let north = GpsFix { lat_deg: fix.lat_deg + 0.01, lon_deg: fix.lon_deg, valid: true };
-        let east = GpsFix { lat_deg: fix.lat_deg, lon_deg: fix.lon_deg + 0.01, valid: true };
+        let north = GpsFix {
+            lat_deg: fix.lat_deg + 0.01,
+            lon_deg: fix.lon_deg,
+            valid: true,
+            sats: 8,
+            hdop: Some(0.9),
+            speed_mps: None,
+            course_deg: None,
+        };
+        let east = GpsFix {
+            lat_deg: fix.lat_deg,
+            lon_deg: fix.lon_deg + 0.01,
+            valid: true,
+            sats: 8,
+            hdop: Some(0.9),
+            speed_mps: None,
+            course_deg: None,
+        };
         let pn = local_pos_from_fix(&north, &home).unwrap();
         let pe = local_pos_from_fix(&east, &home).unwrap();
         assert!((pn.x - 1113.2).abs() < 20.0, "北向 {}", pn.x);
