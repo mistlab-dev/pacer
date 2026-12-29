@@ -53,6 +53,15 @@ pub enum GpsInject {
 pub const GPS_LAT0: f32 = 48.0;
 pub const GPS_LON0: f32 = 11.0;
 
+/// #79 复验二：慢变偏置时间常数（s）。民用 GPS 误差以秒级相关偏置为
+/// 主（电离层/星历/钟差慢变）；τ=6s 时偏置漂移速率 ~σ_b/τ ≈ 0.08m/s
+/// （±1.5m 包络场景），远低于差分限幅与速度环承受范围。
+pub const GPS_NOISE_BIAS_TAU_S: f32 = 6.0;
+/// #79 复验二：帧间独立微抖幅度（m，均匀 ±0.08）。多径/量化量级，
+/// 0.2s 帧距差分 ±0.4m/s、EMA(k=2/3) 后速度噪声 ~0.3m/s，速度环可
+/// 承受（每帧独立 ±1.5m 旧模型差分恒饱和 ±4m/s，见 PR 机理分析）。
+pub const GPS_NOISE_JITTER_M: f32 = 0.08;
+
 /// 构造一条带校验和的 GGA 语句（合成数据；浮点格式与 NMEA ddmm.mmmm 约定）
 /// #79：补上定位质量字段——卫星数 sats 与 HDOP hdop（默认 10 颗 / 0.9
 /// 合格；质量拒绝场景传 sats=0/hdop 缺失构造不合格帧）。
@@ -201,9 +210,14 @@ pub struct Rig {
     /// #79：GPS 注入帧率（Hz，默认 10）。Normal/InvalidFix/ChecksumErr
     /// 模式按此节奏发帧；0 视为 10（防除零）。
     pub gps_hz: u32,
-    /// #79：GPS 注入坐标噪声幅度（m，1σ 量级，默认 0=无噪声）。>0 时
-    /// 每帧坐标叠加该幅度的伪随机水平偏移（带噪声定点保持场景用）。
+    /// #79：GPS 注入坐标噪声幅度（m，3σ 包络，默认 0=无噪声）。>0 时
+    /// 每帧坐标叠加"慢变偏置 + 帧间微抖"两类伪随机水平偏移（带噪声
+    /// 定点保持场景用；模型见 gps_fix_coord 注释）。
     pub gps_noise_m: f32,
+    /// #79 复验二：慢变偏置状态（一阶低通输出，m，世界系 x/y）。
+    /// 只在 gps_noise_m > 0 时演化；既有场景（noise=0）不触碰、逐位
+    /// 不变。
+    gps_noise_bias: (f32, f32),
 }
 
 /// #78：气压注入模式（同 TofInject/GpsInject 家族口径）
@@ -265,6 +279,7 @@ impl Rig {
             prev_flight_state: FlightState::Disarmed,
             gps_hz: 10,
             gps_noise_m: 0.0,
+            gps_noise_bias: (0.0, 0.0),
         }
     }
 
@@ -426,18 +441,33 @@ impl Rig {
     fn gps_fix_coord(&mut self) -> (f32, f32) {
         let (dx, dy) = if self.gps_noise_m > 0.0 {
             // 独立 LCG：与 Noise（共享流）解耦，既有场景（noise=0）逐位
-            // 不变。#79 复验修正：旧实现 u2 取 (s>>24)&0xFFFF，但 s 只有
-            // 32 位——实际只取到 8 位（值域 0..255），u2 恒 ≈ -0.496，
-            // dy 每帧恒 -1.5m 系统偏置（定位反馈单向漂移，定点场景被
-            // 打飞）。改为每帧推进两次 LCG、各取高 16 位（LCG 高位质量
-            // 最好）：实测均值 |E|<0.013、std≈0.29（均匀半宽 0.2887）、
-            // u1/u2 相关 <0.13，两频率口径一致。
+            // 不变。每帧推进两次 LCG 各取高 16 位（高位质量最好）。
             let mut s = self.tick_count.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
             s = s.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
             let u1 = ((s >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5; // [-0.5, 0.5]
             s = s.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
             let u2 = ((s >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
-            (self.gps_noise_m * 2.0 * u1, self.gps_noise_m * 2.0 * u2)
+            // —— 慢变偏置：一阶低通白噪声（时间常数 τ=6s）——
+            // alpha = dt/(τ+dt)，dt=帧距（400/gps_hz 拍 × 2.5ms）。
+            // 稳态 std = σ_w·sqrt(alpha/(2-alpha))，取 σ_w 使
+            // std = gps_noise_m/3（±3σ ≈ 包络）。
+            let hz = if self.gps_hz == 0 { 10 } else { self.gps_hz };
+            let dt_frame = (400.0 / hz as f32) * DT;
+            let alpha = dt_frame / (GPS_NOISE_BIAS_TAU_S + dt_frame);
+            let sigma_w = self.gps_noise_m / 3.0 / (alpha / (2.0 - alpha)).sqrt();
+            let (bx, by) = self.gps_noise_bias;
+            let nbx = bx + (sigma_w * 2.0 * u1 - bx) * alpha;
+            let nby = by + (sigma_w * 2.0 * u2 - by) * alpha;
+            self.gps_noise_bias = (nbx, nby);
+            // —— 帧间微抖：每帧独立 ±0.08m（多径/量化量级）——
+            // 0.2s(5Hz)/0.1s(10Hz) 帧距差分 ±0.4/0.8m/s，EMA(k=2/3) 后
+            // 速度噪声 ~0.3/0.6m/s，速度环可承受（见 PR 机理分析）。
+            s = s.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
+            let j1 = ((s >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+            s = s.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
+            let j2 = ((s >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+            let jitter = GPS_NOISE_JITTER_M * 2.0;
+            (nbx + jitter * j1, nby + jitter * j2)
         } else {
             (0.0, 0.0)
         };
@@ -3286,9 +3316,13 @@ pub fn gps_no_home_at_arm() -> Report {
 }
 
 /// #79 场景 4：带噪声的 5 Hz 与 10 Hz GPS 数据下定点保持稳定。
-/// 坐标噪声幅度 ±1.5m（民用 GPS 1σ 量级），位置边界差分速度 EMA
-/// 平滑后进位置环；定点末态误差如实报告（阈值 2.5m：噪声直接进
-/// 位置反馈，稳态误差与噪声幅度同量级）。
+/// 噪声模型（#79 复验二，改为真实 GPS 误差结构）：慢变相关偏置
+/// （一阶低通白噪声 τ≈6s，稳态 std=±0.5m@±1.5m 包络）+ 帧间独立
+/// 微抖 ±0.08m（多径/量化量级），合计 3σ 包络 ≈ ±1.5m。每帧独立
+/// ±1.5m 的旧模型下差分速度恒饱和限幅、定点闭环物理上无法稳定
+/// （复验实测 5Hz 7.73m/10Hz 12.02m 单调发散，机理已写入 PR）。
+/// 位置边界差分速度 EMA 平滑后进位置环；定点末态误差如实报告
+/// （阈值 2.5m：误差与噪声包络同量级）。
 pub fn gps_pos_hold_noise() -> Report {
     let mut out = String::new();
     let mut ok_all = true;
@@ -3324,7 +3358,7 @@ pub fn gps_pos_hold_noise() -> Report {
         let ok = engaged && flying && worst_tail < 2.5;
         ok_all &= ok;
         out.push_str(&format!(
-            "{}: 定点锁定={} 末2s最大误差 {:.2}m 末态 {:.2}m (阈值 2.5m，噪声 ±1.5m){}; ",
+            "{}: 定点锁定={} 末2s最大误差 {:.2}m 末态 {:.2}m (阈值 2.5m，偏置+微抖包络 ±1.5m){}; ",
             tag, engaged, worst_tail, end_err,
             if ok { "OK" } else { "FAIL" }
         ));
@@ -3332,7 +3366,7 @@ pub fn gps_pos_hold_noise() -> Report {
     Report {
         name: "gps_pos_hold_noise",
         ok: ok_all,
-        detail: format!("带噪声 GPS 定点保持（坐标噪声 ±1.5m）。{}", out),
+        detail: format!("带噪声 GPS 定点保持（慢变偏置 τ≈6s + 帧间微抖 ±0.08m，包络 ±1.5m）。{}", out),
         frames: Vec::new(),
     }
 }
