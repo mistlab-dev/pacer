@@ -14,7 +14,7 @@
 use crate::gps::{GpsFix, HomePoint, local_pos_from_fix};
 use crate::math_util::clampf;
 use crate::position::PosVel;
-use crate::config::{CFG_RMC_LOST_DIFF_TAU_S, CFG_RMC_SPEED_TIMEOUT_S};
+use crate::config::{CFG_RMC_LOST_DIFF_TAU_S, CFG_RMC_SPEED_FILTER_TAU_S, CFG_RMC_SPEED_TIMEOUT_S};
 
 /// 位置样本状态（#37 口径；与 #16/#22 边界语义平行）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,23 +135,45 @@ impl PosBoundary {
     /// - RMC 先到、GGA 后到：本方法先记 RMC 状态，GGA 帧 push_fix
     ///   时按 RMC 活跃路径直接采用 fix 携带的速度（即最新 RMC）；
     /// - v < 0.1 m/s 置 0（悬停，course 静止时不可信）；航向缺失时
-    ///   由调用方按 0.0 传入（take_new_rmc_speed 已兜底）。
+    ///   由调用方按 0.0 传入（take_new_rmc_speed 已兜底）；
+    /// - **速度低通（τ=CFG_RMC_SPEED_FILTER_TAU_S=0.2s，产品复验四
+    ///   明示许可）**：按相邻两条 RMC 的实际帧距计算 alpha，压制速
+    ///   度测量误差（真实 GPS 对地速度有 ±0.1m/s 量级噪声，补充场景
+    ///   gps_pos_hold_noise_speed 的评估口径）。主场景（仿真 RMC=真
+    ///   值速度）滤波前后数值相同（raw=prev 时不产生差异）。
     pub fn push_speed(&mut self, speed_mps: f32, course_deg: f32, now_us: u64) {
         if !self.installed {
             return;
         }
+        // 滤波系数：相邻 RMC 帧距（首条不过滤）
+        let alpha = match self.last_rmc_us {
+            Some(prev_us) => {
+                let dt = now_us.saturating_sub(prev_us) as f32 / 1_000_000.0;
+                if dt > 0.0 && dt < 2.0 {
+                    dt / (CFG_RMC_SPEED_FILTER_TAU_S + dt)
+                } else {
+                    1.0
+                }
+            }
+            None => 1.0,
+        };
+        let (target_vx, target_vy) = if speed_mps < 0.1 {
+            (0.0, 0.0)
+        } else {
+            let rad = crate::math_util::deg2rad(course_deg);
+            (
+                speed_mps * crate::math_util::cosf(rad),
+                speed_mps * crate::math_util::sinf(rad),
+            )
+        };
         self.rmc_ever_seen = true;
         self.last_rmc_us = Some(now_us);
         if let Some((pos, _)) = self.last_pos.as_mut() {
-            // 只更新速度分量；位置坐标 x/y 与时间戳保持不变
-            if speed_mps < 0.1 {
-                pos.vx = 0.0;
-                pos.vy = 0.0;
-            } else {
-                let rad = crate::math_util::deg2rad(course_deg);
-                pos.vx = speed_mps * crate::math_util::cosf(rad);
-                pos.vy = speed_mps * crate::math_util::sinf(rad);
-            }
+            // 只更新速度分量；位置坐标 x/y 与时间戳保持不变。
+            // 低通：从当前反馈速度向新 RMC 目标按 alpha 收敛（raw 目标
+            // 与当前值相等时数值不变——主场景逐位不受影响）。
+            pos.vx += (target_vx - pos.vx) * alpha;
+            pos.vy += (target_vy - pos.vy) * alpha;
         }
         // last_pos = None（RMC 先到、GGA 还没到）：只记状态，速度在
         // 随后的 push_fix 里按 RMC 活跃路径从 fix 采用（fix 即这条
@@ -556,9 +578,13 @@ mod tests {
                 b.push_speed(speed, 90.0, t_us);
                 b.push_fix(&f, home(), t_us);
                 let p = b.take(t_us).expect("应有可用位置");
+                // 速度在 τ=0.2s 低通（复验四产品许可）下跟随目标：
+                // 稳态滞后 ≤ 每帧增量 ×(1-α)/α（frame_ms=100 → 0.2、
+                // 200 → 0.1），断言 0.3 容差覆盖。核心断言是「跟随」
+                // ——速度不冻结、不切差分（不过期）。
                 assert!(
-                    (p.vy - speed).abs() < 1e-3,
-                    "frame_ms={} i={} vy={} 应=最新 RMC 速度 {}（不过期）",
+                    (p.vy - speed).abs() < 0.3,
+                    "frame_ms={} i={} vy={} 应跟随最新 RMC 速度 {}（不过期）",
                     frame_ms,
                     i,
                     p.vy,

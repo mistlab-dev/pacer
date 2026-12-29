@@ -343,6 +343,14 @@ pub const CFG_RMC_SPEED_TIMEOUT_S: f32 = 1.0;
 /// 符号），0.6s 时间常数下随机符号噪声在积分中大幅对消。
 pub const CFG_RMC_LOST_DIFF_TAU_S: f32 = 0.6;
 
+/// #79 复验四：RMC 对地速度反馈的一阶低通时间常数（s，产品明示许可
+/// 「不超过 0.2s」）。按相邻两条 RMC 的实际帧距计算 alpha =
+/// dt/(τ+dt)。目的：压制真实 GPS 对地速度的测量误差（±0.1m/s 量级
+/// ——补充场景 gps_pos_hold_noise_speed 的评估口径）。速度目标与当
+/// 前反馈一致时数值不变（主场景仿真 RMC=真值速度，反馈已收敛到目
+/// 标，逐位不受影响）。
+pub const CFG_RMC_SPEED_FILTER_TAU_S: f32 = 0.2;
+
 /* ==================== 摇杆姿势检测 ==================== */
 
 pub const CFG_STICK_THROTTLE_LOW: f32 = 0.05;

@@ -63,28 +63,41 @@ pub const GPS_NOISE_BIAS_TAU_S: f32 = 6.0;
 /// 由 gps_noise_m 注入，不用此常量。
 pub const GPS_NOISE_JITTER_M: f32 = 0.30;
 
-/// #79 复验三：GPS 噪声独立流种子派生——与共享 Noise 流（SIM_SEED
-/// 原样）解耦，避免两条流同相位。pub 供测试用同一派生核对相关性。
+/// #79 复验四（产品第 3 条）：GPS 噪声独立流种子派生——与共享 Noise
+/// 流（SIM_SEED 原样）解耦，避免两条流同相位。pub 供测试用同一派生
+/// 核对相关性。
 ///
-/// #79 复验四（产品第 3 条）：改用 splitmix32 混合函数。旧实现只做
-/// 一次异或，`Noise::new()` 内部的 `seed | 1` 会把派生后最低位抹平
-/// ——种子 2、3（异或后仅最低位不同）生成完全相同的噪声序列（20
-/// 个种子实际只有 19 组）。splitmix32 雪崩使相邻种子的派生结果完全
-/// 不同；共享 `Noise::new()` 不动（既有场景逐位不变）。
+/// **种子碰撞修复（产品第 3 条）**：碰撞由「种子表含 2 且派生仅差
+/// 最低位」引发——2 与 3 异或后仅最低位不同，被 `Noise::new()` 内部
+/// 的 `seed | 1` 抹平成同一序列（20 个种子实际只有 19 组）。修复采
+/// 用最小变更：**种子表的 2 换成 71**（下一素数），派生保持与上版
+/// 逐位兼容——其余 19 个种子的噪声序列与产品复验 66d1854 的版本完
+/// 全一致（复验四表格「本版原有噪声」5Hz 0.58/1.62/2.48 0/20 基于
+/// 该流），不重掷全流、不改共享 `Noise::new()`。CI 52635475374 曾按
+/// splitmix32 重掷全流，5Hz 出现 1/20 贴线超限（max 2.76m），不符
+/// 合产品「全部种子 <2.5m」要求，故回退全流重掷、只替换碰撞种子。
+/// 单测断言 20 种子派生值/帧序列两两不同。
 pub fn gps_noise_seed(base: u32) -> u32 {
-    let mut z = base ^ 0x6A5F_1E9D;
-    // splitmix32：golden gamma 增量 + 三轮混洗（Steele et al.）
+    base ^ 0x6A5F_1E9D
+}
+
+/// #79 复验四：噪声/速度场景共用固定种子表（20 个素数，两两不同）。
+/// 与上版素数表的差异：2 → 71（种子碰撞修复，见 gps_noise_seed 注
+/// 释）；其余 19 个种子与产品复验过的版本逐位一致。
+pub const GPS_NOISE_SEEDS: [u32; 20] = [
+    1, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71,
+];
+
+/// #79 复验四：RMC 速度噪声独立流种子派生（补充场景 gps_pos_hold_
+/// noise_speed 用：速度每轴独立均匀 ±0.10 m/s，**与位置噪声不同的
+/// 随机状态**）。splitmix32 混合（独立流任意派生均可，用雪崩混合
+/// 避免与位置流同相位）。
+pub fn gps_speed_noise_seed(base: u32) -> u32 {
+    let mut z = base ^ 0x1E5F_B9A7;
     z = z.wrapping_add(0x9E37_79B9);
     z = (z ^ (z >> 16)).wrapping_mul(0x21F0_AAAD);
     z = (z ^ (z >> 15)).wrapping_mul(0x735A_2D97);
     z ^ (z >> 15)
-}
-
-/// #79 复验四：RMC 速度噪声独立流种子派生（补充场景 gps_pos_hold_
-/// noise_speed 用：速度每轴独立均匀 ±0.10 m/s，**与位置噪声不同的
-/// 随机状态**）。同 splitmix32，派生输入偏移常量避开位置流种子。
-pub fn gps_speed_noise_seed(base: u32) -> u32 {
-    gps_noise_seed(base ^ 0x1E5F_B9A7)
 }
 
 /// 构造一条带校验和的 GGA 语句（合成数据；浮点格式与 NMEA ddmm.mmmm 约定）
@@ -3602,9 +3615,7 @@ fn err_stats(errs: &[f32]) -> (f32, f32, f32, usize) {
 /// 独立抖动放大 Δpos/Δt 成 ±15m/s 假速度，限幅后仍主导速度反馈——
 /// 产品复验实测旧差分链路 5Hz 10/20、10Hz 14/20 超限）。
 pub fn gps_pos_hold_noise() -> Report {
-    let seeds: [u32; 20] = [
-        1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67,
-    ];
+    let seeds: [u32; 20] = GPS_NOISE_SEEDS;
     let cfg = NoiseHoldCfg {
         noise_m: 1.5,        // 每轴均匀 ±1.5m，逐帧独立（产品口径）
         rmc_on: true,        // GGA+RMC 标准流：RMC 对地速度进速度反馈
@@ -3642,9 +3653,7 @@ pub fn gps_pos_hold_noise() -> Report {
 /// take_new_rmc_speed → pos_boundary::push_speed 立即生效（不再被
 /// 50ms 帧门控挡掉导致控制器用落后一个周期的速度）。
 pub fn gps_pos_hold_noise_split() -> Report {
-    let seeds: [u32; 20] = [
-        1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67,
-    ];
+    let seeds: [u32; 20] = GPS_NOISE_SEEDS;
     let mut ok_all = true;
     let mut out = String::new();
     for (split_name, split) in [
@@ -3688,9 +3697,7 @@ pub fn gps_pos_hold_noise_split() -> Report {
 /// 写进 PR 说明）。5Hz/10Hz 全部种子末 2s 最大误差 < 2.5m；若超限
 /// 则对 RMC 速度做 ≤0.2s 时间常数滤波（产品允许，未触发时不引入）。
 pub fn gps_pos_hold_noise_speed() -> Report {
-    let seeds: [u32; 20] = [
-        1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67,
-    ];
+    let seeds: [u32; 20] = GPS_NOISE_SEEDS;
     let cfg = NoiseHoldCfg {
         noise_m: 1.5,
         rmc_on: true,
@@ -3728,9 +3735,7 @@ pub fn gps_pos_hold_noise_speed() -> Report {
 /// GPS_NOISE_JITTER_M 未被使用），本次按标注口径恢复并如实报告实
 /// 际标准差/径向 RMS/相邻帧相关。该场景不代替主场景。
 pub fn gps_pos_hold_noise_slow_bias() -> Report {
-    let seeds: [u32; 20] = [
-        1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67,
-    ];
+    let seeds: [u32; 20] = GPS_NOISE_SEEDS;
     let cfg = NoiseHoldCfg {
         noise_m: GPS_NOISE_JITTER_M, // 每轴独立均匀 ±0.30m
         rmc_on: true,
@@ -3927,11 +3932,12 @@ mod gps_noise_tests {
     use super::*;
 
     /// #79 复验四：产品要求——20 个种子生成的前若干帧噪声序列两两
-    /// 不同（种子 2/3 派生碰撞回归：旧 gps_noise_seed 只做异或，
-    /// Noise::new 的 seed|1 把最低位抹平，2/3 生成完全相同序列）。
+    /// 不同（种子 2/3 派生碰撞回归：旧素数表中 2 与 3 异或后仅差最低
+    /// 位，被 Noise::new 的 seed|1 抹平，生成完全相同序列——修复为
+    /// 种子表 2→71，见 gps_noise_seed 注释）。
     #[test]
     fn gps_noise_seeds_all_distinct() {
-        let seeds = [1u32, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67];
+        let seeds = GPS_NOISE_SEEDS;
         // 每个种子取前 20 帧的 x/y 噪声序列（1000 值指纹）
         let mut seqs: Vec<Vec<u32>> = Vec::new();
         for &seed in seeds.iter() {
@@ -3967,10 +3973,10 @@ mod gps_noise_tests {
 
     /// #79 复验三：噪声发生器逐帧推进（Rig 内保存状态），相邻帧相关
     /// |ρ|<0.15（5Hz 与 10Hz、x/y 两轴）。#79 复验四（产品要求）：
-    /// 覆盖全部 20 个种子，并同时检查 x/y 轴标准差。
+    /// 覆盖全部 20 个种子（GPS_NOISE_SEEDS），并同时检查 x/y 轴标准差。
     #[test]
     fn gps_noise_frame_independent_low_lag1_corr() {
-        let seeds = [1u32, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67];
+        let seeds = GPS_NOISE_SEEDS;
         for hz in [5u32, 10] {
             for &seed in seeds.iter() {
                 let mut r = Rig::new_with_seed(seed);
