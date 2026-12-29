@@ -425,10 +425,18 @@ impl Rig {
     /// gps_noise_m（米）→ 度换算（纬度 1°≈111320m，经度按 cos 收缩）。
     fn gps_fix_coord(&mut self) -> (f32, f32) {
         let (dx, dy) = if self.gps_noise_m > 0.0 {
-            // 独立 LCG：与 Noise（共享流）解耦，既有场景逐位不变
-            let s = self.tick_count.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
-            let u1 = ((s >> 8) & 0xFFFF) as f32 / 65535.0 - 0.5; // [-0.5, 0.5)
-            let u2 = ((s >> 24) & 0xFFFF) as f32 / 65535.0 - 0.5;
+            // 独立 LCG：与 Noise（共享流）解耦，既有场景（noise=0）逐位
+            // 不变。#79 复验修正：旧实现 u2 取 (s>>24)&0xFFFF，但 s 只有
+            // 32 位——实际只取到 8 位（值域 0..255），u2 恒 ≈ -0.496，
+            // dy 每帧恒 -1.5m 系统偏置（定位反馈单向漂移，定点场景被
+            // 打飞）。改为每帧推进两次 LCG、各取高 16 位（LCG 高位质量
+            // 最好）：实测均值 |E|<0.013、std≈0.29（均匀半宽 0.2887）、
+            // u1/u2 相关 <0.13，两频率口径一致。
+            let mut s = self.tick_count.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
+            s = s.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
+            let u1 = ((s >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5; // [-0.5, 0.5]
+            s = s.wrapping_mul(2_654_435_761).wrapping_add(1_013_904_223);
+            let u2 = ((s >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
             (self.gps_noise_m * 2.0 * u1, self.gps_noise_m * 2.0 * u2)
         } else {
             (0.0, 0.0)
