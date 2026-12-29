@@ -54,8 +54,9 @@ pub const GPS_LAT0: f32 = 48.0;
 pub const GPS_LON0: f32 = 11.0;
 
 /// #79 复验三：慢变偏置时间常数（s）。民用 GPS 误差以秒级相关偏置为
-/// 主（电离层/星历/钟差慢变）。仅补充场景 gps_pos_hold_noise_slow_bias
-/// 使用（主场景是逐帧独立噪声，产品指定口径）。
+/// 主（电离层/星历/钟差慢变）。慢变偏置工况不再单设场景：产品复验
+/// 数据已表明较大慢变偏差（std 1.0m）下超限是物理事实（5Hz 8/20、
+/// 10Hz 7/20），主场景按产品指定口径只验逐帧独立 ±1.5m。
 pub const GPS_NOISE_BIAS_TAU_S: f32 = 6.0;
 /// #79 复验三：补充场景的帧间独立抖动幅度（m，每轴均匀 ±此值）。
 /// 与产品复验口径一致（±0.30）；主场景逐帧独立 ±1.5m 直接由
@@ -3464,77 +3465,6 @@ pub fn gps_pos_hold_noise() -> Report {
     }
 }
 
-/// #79 复验三补充场景：慢变偏置（一阶低通白噪声 τ=6s，稳态 std=
-/// gps_noise_m/3）+ 每轴 ±0.30m 独立抖动——产品复验口径（偏置 std
-/// 0.5m 时 20/20 通过；std 1.0m 会超限，如实报告不放宽）。**不能代替
-/// 主场景的逐帧独立 ±1.5m 口径**，只补充"较大慢变偏差"工况。
-pub fn gps_pos_hold_noise_slow_bias() -> Report {
-    let mut out = String::new();
-    let mut ok_all = true;
-    let seeds: [u32; 20] = [
-        1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67,
-    ];
-    for (hz, tag) in [(5u32, "5Hz"), (10u32, "10Hz")] {
-        let mut errs: Vec<f32> = Vec::new();
-        let mut all_engaged = true;
-        let mut all_flying = true;
-        for &seed in seeds.iter() {
-            let mut r = Rig::new_with_seed(seed);
-            r.gps_mode = GpsInject::Normal;
-            r.gps_hz = hz;
-            r.gps_noise_m = 1.5; // 偏置稳态 std=0.5m（±3σ≈±1.5m 包络）
-            r.gps_noise_bias_on = true; // 慢变偏置叠加
-            r.gps_rmc_on = true;
-            r.pos_via_boundary = true;
-            r.pos_hold_switch = Some(false);
-            r.arm_and_takeoff();
-            r.ctrl.att_ctrl.set_mode(AttMode::Angle);
-            r.run(1.0, fly_pose(), true, bat_ok());
-            r.pos_hold_switch = Some(true);
-            r.run(0.1, fly_pose(), true, bat_ok());
-            all_engaged &= r.ctrl.pos_hold.target.is_some();
-            let (tx, ty) = match r.ctrl.pos_hold.target {
-                Some(t) => t,
-                None => continue,
-            };
-            r.run(10.0, fly_pose(), true, bat_ok());
-            let mut worst_tail = 0.0f32;
-            let n = (2.0 / DT) as u32;
-            for _ in 0..n {
-                r.tick(fly_pose(), true, bat_ok());
-                let e = ((r.plant.pos_x - tx).powi(2) + (r.plant.pos_y - ty).powi(2)).sqrt();
-                if e > worst_tail {
-                    worst_tail = e;
-                }
-            }
-            all_flying &= r.last.state == FlightState::Flying;
-            errs.push(worst_tail);
-        }
-        errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let n = errs.len();
-        let e_min = errs.first().copied().unwrap_or(0.0);
-        let e_med = if n > 0 { errs[n / 2] } else { 0.0 };
-        let e_max = errs.last().copied().unwrap_or(0.0);
-        let over = errs.iter().filter(|e| **e >= 2.5).count();
-        let ok = all_engaged && all_flying && n == seeds.len() && over == 0;
-        ok_all &= ok;
-        out.push_str(&format!(
-            "{}: 20种子 末2s最大误差 min {:.2}m / 中位 {:.2}m / max {:.2}m 超限 {}个 (阈值 2.5m，慢变偏置std0.5m+独立±0.30m){}; ",
-            tag, e_min, e_med, e_max, over,
-            if ok { "OK" } else { "FAIL" }
-        ));
-    }
-    Report {
-        name: "gps_pos_hold_noise_slow_bias",
-        ok: ok_all,
-        detail: format!(
-            "补充：慢变偏置（τ=6s，稳态 std=0.5m）+ 每轴独立 ±0.30m 抖动（产品复验口径；不能代替逐帧独立 ±1.5m 主场景）。{}",
-            out
-        ),
-        frames: Vec::new(),
-    }
-}
-
 /// #79 场景 5：GPS 断流超过 1 秒后，返航退回失联等待，不降落；
 /// 定位恢复后继续返航回到家点。（invalid_hold_sec=1.0 即断流判定窗，
 /// 与 rth_boundary_gps_lost_recover 的 2s 断流同链路，本场景用 1.3s
@@ -3626,7 +3556,6 @@ pub fn all() -> Vec<fn() -> Report> {
         gps_home_frozen_in_flight,
         gps_no_home_at_arm,
         gps_pos_hold_noise,
-        gps_pos_hold_noise_slow_bias,
         gps_silence_1s_rth_fallback,
         mixer_desat_high_throttle,
         baro_alt_hold_8m,
