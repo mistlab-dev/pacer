@@ -359,7 +359,9 @@ mod tests {
         assert!(p.vx.abs() < 1e-4, "正东航向 vx 应为 0，got {}", p.vx);
         assert!((p.vy - 2.0).abs() < 1e-4, "vy=2.0，got {}", p.vy);
         // 下一帧（0.1s 后，坐标不动）速度仍来自 RMC（差分=0 不覆盖）
-        let f2 = fix(48.0, 11.0, true);
+        let mut f2 = fix(48.0, 11.0, true);
+        f2.speed_mps = Some(2.0);
+        f2.course_deg = Some(90.0);
         b.push_fix(&f2, home(), 1_100_000);
         let p2 = b.take(1_100_000).expect("应有可用位置");
         assert!(p2.vx.abs() < 1e-4, "RMC 速度应持续生效，got vx={}", p2.vx);
@@ -383,7 +385,9 @@ mod tests {
         assert!(p0.vx.abs() < 1e-6 && p0.vy.abs() < 1e-6, "静止 RMC 速度置 0");
         // 0.1s 后坐标跳 1.5m（纯位置噪声）但 RMC 仍报静止 → 速度仍 0
         // （不被差分假速度污染）
-        let f_noise = fix(48.0000135, 11.0, true);
+        let mut f_noise = fix(48.0000135, 11.0, true);
+        f_noise.speed_mps = Some(0.05);
+        f_noise.course_deg = Some(0.0);
         b.push_fix(&f_noise, home(), 1_100_000);
         let p1 = b.take(1_100_000).expect("应有可用位置");
         assert!(
