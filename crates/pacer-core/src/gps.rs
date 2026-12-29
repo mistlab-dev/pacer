@@ -95,6 +95,12 @@ pub struct Gps {
     sentences: u32,
     checksum_errors: u32,
     noise_bytes: u32,
+    /// #79 复验四：本解析器自上次取走后是否又解析出一条**带速度的
+    /// 有效 RMC**（parse_rmc 有效且 speed_mps 解析成功时置位；取走后
+    /// 清零）。上层用它把「新 RMC 速度」与「GGA 保留的上一周期旧速
+    /// 度」区分开——分拍到达（GGA 与 RMC 不同控制拍）时，新 RMC 必
+    /// 须立即更新控制器用的 vx/vy，而不是等下一帧位置。
+    rmc_speed_new: bool,
 }
 
 impl Gps {
@@ -110,6 +116,7 @@ impl Gps {
             sentences: 0,
             checksum_errors: 0,
             noise_bytes: 0,
+            rmc_speed_new: false,
         }
     }
 
@@ -155,6 +162,21 @@ impl Gps {
     /// 已记录的 home（None 表示尚未记录）
     pub fn home(&self) -> Option<HomePoint> {
         self.home
+    }
+
+    /// #79 复验四：自上次取走后是否解析出了新的**带速度的有效 RMC**。
+    /// 读操作不清标志——与 [`Gps::take_rmc_speed_updated`] 配对使用。
+    pub fn rmc_speed_updated(&self) -> bool {
+        self.rmc_speed_new
+    }
+
+    /// #79 复验四：取走「新 RMC 速度」标志（读后清零）。返回 true =
+    /// 上次取走后又解析出一条带速度的有效 RMC，当前 fix() 的
+    /// speed_mps/course_deg 就是该条新 RMC 的值。
+    pub fn take_rmc_speed_updated(&mut self) -> bool {
+        let v = self.rmc_speed_new;
+        self.rmc_speed_new = false;
+        v
     }
 
     /// #79：定位质量阈值配置（读）
@@ -415,6 +437,13 @@ impl Gps {
             speed_mps,
             course_deg,
         };
+        // #79 复验四：有效 RMC 且解析出速度字段 → 标记「新 RMC 速度」，
+        // 上层（gps_boundary → pos_boundary.push_speed）据此立即更新
+        // 控制器用的 vx/vy（分拍到达时不等下一帧位置）。速度字段缺失
+        // 的有效 RMC 不置位（没有新速度可更新）。
+        if speed_mps.is_some() {
+            self.rmc_speed_new = true;
+        }
         // #79：home 不再在此自动记录（同 parse_gga）
     }
 }
@@ -855,6 +884,40 @@ mod tests {
         assert!(!g.fix_quality_ok(), "单发 RMC 仍不得通过质量判定");
         assert!(!g.record_home_now());
         assert!(g.home().is_none());
+    }
+
+    /* ---- #79 复验四：新 RMC 速度标志 ---- */
+
+    #[test]
+    fn rmc_speed_flag_set_on_valid_speed_rmc() {
+        let mut g = Gps::new();
+        assert!(!g.rmc_speed_updated(), "初始无新速度");
+        g.feed_bytes(sentence(RMC_BODY).as_bytes());
+        assert!(g.rmc_speed_updated(), "带速度的有效 RMC 应置位");
+        assert!(g.take_rmc_speed_updated(), "取走应返回 true");
+        assert!(!g.rmc_speed_updated(), "取走后标志清零");
+        assert!(!g.take_rmc_speed_updated(), "重复取走返回 false");
+        // 随后的 GGA（保留速度字段）不得置位——GGA 不是新 RMC
+        g.feed_bytes(sentence(GGA_BODY).as_bytes());
+        assert!(!g.rmc_speed_updated(), "GGA 保留旧速度不得置位新 RMC 标志");
+    }
+
+    #[test]
+    fn rmc_speed_flag_not_set_on_speedless_or_invalid_rmc() {
+        let mut g = Gps::new();
+        // 速度字段为空的有效 RMC：不置位（没有新速度可更新）
+        let body = "GPRMC,123519,A,4807.038,N,01131.000,E,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(g.fix().valid);
+        assert!(!g.rmc_speed_updated(), "速度字段缺失的有效 RMC 不置位");
+        // 带速度的有效 RMC 置位后，随后的无效 RMC（status=V）清字段
+        // 但不得置位新速度标志（无有效新速度）
+        g.feed_bytes(sentence(RMC_BODY).as_bytes());
+        assert!(g.take_rmc_speed_updated(), "带速度的有效 RMC 置位");
+        let warn = "GPRMC,123519,V,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W";
+        g.feed_bytes(sentence(warn).as_bytes());
+        assert!(!g.fix().valid);
+        assert!(!g.rmc_speed_updated(), "无效 RMC 不置位新速度标志");
     }
 
     #[test]

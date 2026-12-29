@@ -56,6 +56,10 @@ pub struct GpsBoundary {
     parser: Gps,
     /// 上次有效定位的接收时刻（μs）
     last_fix_us: Option<u64>,
+    /// #79 复验四：上次解析出**带速度的有效 RMC** 的时刻（μs）。诊断
+    /// 可见；速度新鲜度判定在 pos_boundary（以 push_speed 的调用时刻
+    /// 为准），这里同步记录便于诊断与单测。
+    last_rmc_speed_us: Option<u64>,
     /// 最近一次 push 的判定（诊断可见）
     last_status: GpsStatus,
     /// 累计不健康批数（诊断可见）
@@ -69,6 +73,7 @@ impl GpsBoundary {
             cfg: GpsHealthConfig::default(),
             parser: Gps::new(),
             last_fix_us: None,
+            last_rmc_speed_us: None,
             last_status: if installed { GpsStatus::NoNewData } else { GpsStatus::NotInstalled },
             unhealthy_count: 0,
         }
@@ -84,6 +89,7 @@ impl GpsBoundary {
         self.installed = installed;
         self.parser = Gps::new();
         self.last_fix_us = None;
+        self.last_rmc_speed_us = None;
         self.last_status = if installed { GpsStatus::NoNewData } else { GpsStatus::NotInstalled };
     }
 
@@ -145,6 +151,36 @@ impl GpsBoundary {
         self.parser.fix()
     }
 
+    /// #79 复验四：上次解析出带速度的有效 RMC 的时刻（μs；诊断可见，
+    /// None = 从未收到）
+    pub fn last_rmc_speed_us(&self) -> Option<u64> {
+        self.last_rmc_speed_us
+    }
+
+    /// #79 复验四：取走「本批是否带来新 RMC 速度」。返回 Some((速度
+    /// m/s, 航向 度)) = 本批 push_bytes 中解析出了带速度的有效 RMC，
+    /// 调用方应立即把该速度喂给位置边界（pos_boundary::push_speed），
+    /// 使**同一周期内 GGA 之后到达的新 RMC** 立即更新控制器用的
+    /// vx/vy（真实串口逐字节到达，GGA 与 RMC 常分属不同控制拍）。
+    /// None = 本批没有新 RMC 速度（旧 fix 重复喂入不产生新速度，
+    /// 不得借此刷新任何数据时间）。
+    pub fn take_new_rmc_speed(&mut self) -> Option<(f32, f32)> {
+        if !self.parser.take_rmc_speed_updated() {
+            return None;
+        }
+        let f = self.parser.fix();
+        match (f.speed_mps, f.course_deg) {
+            (Some(sp), Some(crs)) => Some((sp, crs)),
+            // 低速且航向缺失：传出 (v, 0.0)——push_speed 的低速置零
+            // 语义会按 v<0.1 处理为悬停速度（不依赖航向）。
+            (Some(sp), None) if sp < 0.1 => Some((sp, 0.0)),
+            // 有速度但航向缺失（残缺报文）：航向不可信，不传出——
+            // 调用方不调 push_speed，速度反馈按 RMC 超时回退滤波差分
+            // 路径处理（航向未知时不能把速度硬掰成朝北）。
+            _ => None,
+        }
+    }
+
     /// 解析统计（诊断可见）：完整语句数 / 校验失败数 / 噪声字节数
     pub fn stats(&self) -> (u32, u32, u32) {
         (self.parser.sentences(), self.parser.checksum_errors(), self.parser.noise_bytes())
@@ -175,6 +211,13 @@ impl GpsBoundary {
             let (sent0, ck0, noise0) = self.stats();
             self.parser.feed_bytes(bytes);
             let (sent1, ck1, noise1) = self.stats();
+
+            // #79 复验四：本批解析出了带速度的有效 RMC → 记录接收时刻
+            // （诊断可见）。速度向控制器的传递走 take_new_rmc_speed →
+            // pos_boundary::push_speed（固件/仿真同一链路）。
+            if self.parser.rmc_speed_updated() {
+                self.last_rmc_speed_us = Some(now_us);
+            }
 
             let new_sentences = sent1.saturating_sub(sent0);
             let new_bad = ck1.saturating_sub(ck0) + noise1.saturating_sub(noise0);
@@ -679,5 +722,60 @@ mod tests {
         b.push_bytes(s.as_bytes(), 1_100_000);
         assert!(b.record_home_now(1_100_000));
         assert!(b.home().is_some());
+    }
+
+    /* ---- #79 复验四：新 RMC 速度的传出 ---- */
+
+    fn rmc_valid() -> heapless::String<160> {
+        sentence("GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W")
+    }
+
+    /// GGA+RMC 同批：push_bytes 后 take_new_rmc_speed 返回该条 RMC 的
+    /// 速度/航向，且取走即清（重复喂旧 fix 不产生新速度）
+    #[test]
+    fn same_batch_rmc_speed_taken_once() {
+        let mut b = GpsBoundary::new(true);
+        let s = gga("4807.038", "01131.000", 1);
+        b.push_bytes(s.as_bytes(), 1_000_000);
+        assert!(b.take_new_rmc_speed().is_none(), "只有 GGA 无新速度");
+        // 同批 GGA+RMC
+        let mut both: Vec<u8> = s.as_bytes().to_vec();
+        let r = rmc_valid();
+        both.extend_from_slice(r.as_bytes());
+        b.push_bytes(&both, 1_100_000);
+        let (sp, crs) = b
+            .take_new_rmc_speed()
+            .expect("本批带新 RMC 速度应传出");
+        assert!((sp - 22.4f32 * 0.514_444).abs() < 1e-3, "sp={}", sp);
+        assert!((crs - 84.4).abs() < 1e-3, "crs={}", crs);
+        assert_eq!(b.last_rmc_speed_us(), Some(1_100_000));
+        // 下一拍重复喂同一旧 fix（无新语句）：不得产生新速度
+        b.push_bytes(s.as_bytes(), 1_200_000);
+        assert!(b.take_new_rmc_speed().is_none(), "无新 RMC 不得传出速度");
+    }
+
+    /// 分拍到达：第 N 拍 GGA、第 N+1 拍 RMC——RMC 批的 take_new_rmc_speed
+    /// 必须给出该周期的新速度（速度接收时刻 = RMC 到达批的时刻）
+    #[test]
+    fn split_batch_rmc_speed_arrives_on_next_tick() {
+        let mut b = GpsBoundary::new(true);
+        let s = gga("4807.038", "01131.000", 1);
+        // 第 0 拍：GGA（无速度）
+        b.push_bytes(s.as_bytes(), 0);
+        assert!(b.take_new_rmc_speed().is_none());
+        // 第 1 拍（2.5ms 后）：RMC
+        let r = rmc_valid();
+        b.push_bytes(r.as_bytes(), 2_500);
+        let got = b.take_new_rmc_speed().expect("RMC 批应传出新速度");
+        assert!((got.0 - 22.4f32 * 0.514_444).abs() < 1e-3);
+        assert_eq!(b.last_rmc_speed_us(), Some(2_500));
+        // RMC 先到、GGA 后到：GGA 批不得覆盖/清除速度（保留字段行为）
+        let r2 = sentence("GPRMC,123520,A,4807.038,N,01131.000,E,010.0,090.0,230394,003.1,W");
+        b.push_bytes(r2.as_bytes(), 200_000);
+        let got2 = b.take_new_rmc_speed().expect("第二条 RMC 也应传出");
+        assert!((got2.0 - 10.0f32 * 0.514_444).abs() < 1e-3, "应是最新的 RMC 速度");
+        b.push_bytes(s.as_bytes(), 202_500);
+        assert!(b.take_new_rmc_speed().is_none(), "GGA 批无新速度");
+        assert!(b.fix().speed_mps.is_some(), "GGA 保留 RMC 速度字段");
     }
 }

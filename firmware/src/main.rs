@@ -3801,6 +3801,15 @@ mod app {
                 if let Some(fix) = gps.take() {
                     pos.push_fix(fix, gps.home(), now_us);
                 }
+                // #79 复验四：本批解析出了新 RMC 对地速度 → 立即更新
+                // 速度反馈（真实串口逐字节到达，GGA 与 RMC 常分属不同
+                // 控制拍；旧实现 RMC 速度被 50ms 帧门控挡掉，控制器一
+                // 直用落后一个周期的速度）。push_speed 只改速度分量、
+                // 不动位置坐标与数据时间戳（不算第二次差分、不延长过
+                // 期判定）。固件与仿真同一链路。
+                if let Some((sp, crs)) = gps.take_new_rmc_speed() {
+                    pos.push_speed(sp, crs, now_us);
+                }
             }
             pacer_core::gps_boundary::GpsStatus::NoNewData => {
                 // 不覆写时间戳：pos.take(now_us) 按真实帧龄判过期

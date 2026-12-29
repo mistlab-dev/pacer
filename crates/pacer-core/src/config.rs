@@ -326,6 +326,23 @@ pub const CFG_BARO_REF_ANCHOR_A_MAX: f32 = 0.5;
 /// 倾角上限比手动自稳更保守（与 CFG_POS_TILT_MAX_DEG 同级取小）。
 pub const CFG_RTH_TILT_MAX_DEG: f32 = 20.0;
 
+/* ==================== RMC 对地速度反馈（#79 复验四） ==================== */
+
+/// #79 复验四：RMC 对地速度的新鲜时长（s）。距最后一条**带速度的有效
+/// RMC** 超过此时长后，速度反馈不再使用 fix 里保留的旧 RMC 速度
+/// （GGA 会一直保留最后一条 RMC 的 speed/course——RMC 停发后控制
+/// 器若继续用旧速度恒为 0 或过期值），改用滤波后的位置差分速度。
+/// 1s：标准 NMEA 流 1–10Hz 每周期都带 RMC，正常流远到不了 1s 无新
+/// RMC；取与 invalid_hold_sec 同量级。
+pub const CFG_RMC_SPEED_TIMEOUT_S: f32 = 1.0;
+
+/// #79 复验四：RMC 速度失效后回退位置差分时的低通时间常数（s）。
+/// 产品指定 0.6s：系数按实际帧距计算 alpha = dt / (τ + dt)——比
+/// 既有「从未收到 RMC」路径的 EMA k=2/3（tau≈0.15s）强得多，压制
+/// 逐帧独立位置噪声的差分假速度（±1.5m/帧距 → 限幅后 ±4m/s 随机
+/// 符号），0.6s 时间常数下随机符号噪声在积分中大幅对消。
+pub const CFG_RMC_LOST_DIFF_TAU_S: f32 = 0.6;
+
 /* ==================== 摇杆姿势检测 ==================== */
 
 pub const CFG_STICK_THROTTLE_LOW: f32 = 0.05;
