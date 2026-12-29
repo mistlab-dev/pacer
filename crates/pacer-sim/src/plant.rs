@@ -308,7 +308,8 @@ impl Noise {
         Noise { state: seed | 1 }
     }
 
-    fn next_u32(&mut self) -> u32 {
+    /// 原始 32 位状态推进（pub：#79 GPS 噪声独立流取高 16 位用）
+    pub fn next_u32(&mut self) -> u32 {
         self.state = self.state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         self.state
     }
