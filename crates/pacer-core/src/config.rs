@@ -18,6 +18,18 @@ pub const CFG_IMU_ACCEL_RANGE_G: i32 = 8;
 /// ±1000°/s
 pub const CFG_IMU_GYRO_RANGE_DPS: i32 = 1000;
 
+/* ==================== ToF (VL53L1X, #77 选型) ==================== */
+
+/// VL53L1X 默认 7 位地址 0x29（多颗同总线时 init 前 XSHUT 分时改址）
+pub const CFG_TOF_I2C_ADDR: u8 = 0x29;
+/// XSHUT 引脚：PB5（GPIOB，I2C1 PB6/PB7 旁，低电平复位芯片）。
+/// 板卡若把 XSHUT 引到其他脚，只改这里。
+pub const CFG_TOF_XSHUT_PIN: u8 = 5; // PB5
+/// timing budget 25ms（Crazyflie MEDIUM 档 + 裕量，#77 纪律）
+pub const CFG_TOF_TIMING_BUDGET_US: u32 = 25_000;
+/// inter-measurement 25ms ≈ 40Hz（控制拍 400Hz 下每 10 拍一帧）
+pub const CFG_TOF_PERIOD_MS: u32 = 25;
+
 /* ==================== 控制频率 ==================== */
 
 pub const CFG_CONTROL_HZ: u32 = 400;

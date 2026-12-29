@@ -40,6 +40,7 @@ pub mod remote_fsm;
 pub mod rst_store;
 pub mod sensor_input;
 pub mod telemetry;
+pub mod vl53l1x;
 
 pub use altitude::{AltitudeEstimator, AltitudeHold};
 pub use attitude::{AttMode, AttitudeCtrl};
