@@ -273,6 +273,10 @@ pub struct Rig {
     /// 派生，与位置噪声流/共享流解耦）。只在 gps_speed_noise_mps > 0
     /// 时推进。
     gps_speed_rng: Noise,
+    /// #79 复验四：RMC 速度反馈低通开关（透传 pos_boundary
+    /// set_speed_filter）。默认关（立即更新，产品第 1 条）；速度噪
+    /// 声补充场景显式开启（τ=0.2s，产品明示许可）。
+    pub gps_speed_filter_on: bool,
     /// #79 复验四：GGA/RMC 分拍到达模式（产品复验四第 1 条——真实
     /// 串口逐字节到达，同一周期的 GGA 与 RMC 可分属不同控制拍）。
     pub gps_split: GpsSplitMode,
@@ -363,6 +367,7 @@ impl Rig {
             gps_noise_bias_std_m: 0.0,
             gps_speed_noise_mps: 0.0,
             gps_speed_rng: Noise::new(gps_speed_noise_seed(seed)),
+            gps_speed_filter_on: false,
             gps_split: GpsSplitMode::SameTick,
             gps_pending: None,
             gps_rmc_on: false,
@@ -770,7 +775,9 @@ impl Rig {
                         }
                         // #79 复验四：本批有新 RMC 速度 → 立即更新速度
                         // 反馈（与固件 main.rs 同一链路；push_speed 只
-                        // 改速度分量，不动位置坐标与数据时间戳）
+                        // 改速度分量，不动位置坐标与数据时间戳）。低通
+                        // 开关按场景透传（默认关；速度噪声评估场景开）。
+                        self.pos_boundary.set_speed_filter(self.gps_speed_filter_on);
                         if let Some((sp, crs)) = self.gps_boundary.take_new_rmc_speed() {
                             self.pos_boundary.push_speed(sp, crs, now_us);
                         }
@@ -3538,6 +3545,8 @@ struct NoiseHoldCfg {
     bias_std_m: f32,
     /// GGA/RMC 到达节奏
     split: GpsSplitMode,
+    /// RMC 速度低通开关（仅速度噪声评估场景开启）
+    speed_filter_on: bool,
 }
 
 /// #79 复验四：跑一组噪声定点保持（20 种子 × 两频率），返回
@@ -3561,6 +3570,7 @@ fn run_noise_hold_seeds(
             r.gps_speed_noise_mps = cfg.speed_noise_mps;
             r.gps_noise_bias_std_m = cfg.bias_std_m;
             r.gps_split = cfg.split;
+            r.gps_speed_filter_on = cfg.speed_filter_on;
             r.pos_via_boundary = true;
             r.pos_hold_switch = Some(false);
             r.arm_and_takeoff();
@@ -3622,6 +3632,7 @@ pub fn gps_pos_hold_noise() -> Report {
         speed_noise_mps: 0.0,
         bias_std_m: 0.0,
         split: GpsSplitMode::SameTick,
+        speed_filter_on: false,
     };
     let (errs_5, errs_10, all_engaged, all_flying) = run_noise_hold_seeds(&cfg, &seeds);
     let mut ok_all = all_engaged && all_flying;
@@ -3666,6 +3677,7 @@ pub fn gps_pos_hold_noise_split() -> Report {
             speed_noise_mps: 0.0,
             bias_std_m: 0.0,
             split,
+            speed_filter_on: false,
         };
         let (errs_5, errs_10, all_engaged, all_flying) = run_noise_hold_seeds(&cfg, &seeds);
         ok_all &= all_engaged && all_flying;
@@ -3704,6 +3716,7 @@ pub fn gps_pos_hold_noise_speed() -> Report {
         speed_noise_mps: 0.10,
         bias_std_m: 0.0,
         split: GpsSplitMode::SameTick,
+        speed_filter_on: true, // 速度带测量误差：τ=0.2s 低通（产品许可）
     };
     let (errs_5, errs_10, all_engaged, all_flying) = run_noise_hold_seeds(&cfg, &seeds);
     let mut ok_all = all_engaged && all_flying;
@@ -3742,6 +3755,7 @@ pub fn gps_pos_hold_noise_slow_bias() -> Report {
         speed_noise_mps: 0.0,
         bias_std_m: 0.5, // 慢变偏置 τ=6s、稳态 std 0.5m/轴
         split: GpsSplitMode::SameTick,
+        speed_filter_on: false,
     };
     let (errs_5, errs_10, all_engaged, all_flying) = run_noise_hold_seeds(&cfg, &seeds);
     let mut ok_all = all_engaged && all_flying;
