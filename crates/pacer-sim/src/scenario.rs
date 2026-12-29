@@ -229,7 +229,8 @@ pub struct Rig {
     /// #79 复验三：慢变偏置状态（一阶低通输出，m，世界系 x/y）。仅
     /// 补充场景（gps_noise_bias_on=true）演化；主场景不触碰。
     gps_noise_bias: (f32, f32),
-    /// #79 复验三：慢变偏置开关（补充场景专用）。
+    /// #79 复验三：慢变偏置开关。当前无场景启用（慢变偏置工况不再
+    /// 单设场景，见 GPS_NOISE_BIAS_TAU_S 注释）；机制保留供后续实验。
     pub gps_noise_bias_on: bool,
     /// #79 复验三：注入 RMC 对地速度/航向（标准 NMEA 流每周期连发
     /// $GNGGA+$GNRMC）。false=只发 GGA（既有场景/既有数值不变）；
@@ -483,7 +484,8 @@ impl Rig {
             let u2 = ((s2 >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
             let mut dx = self.gps_noise_m * 2.0 * u1;
             let mut dy = self.gps_noise_m * 2.0 * u2;
-            // —— 慢变偏置（仅补充场景 gps_noise_bias_on=true）：一阶低通
+            // —— 慢变偏置（仅 gps_noise_bias_on=true 时启用，当前无场
+            // 景开启）：一阶低通
             // 白噪声（时间常数 τ=6s），叠加在独立抖动上。主场景（逐帧
             // 独立口径）不启用。
             if self.gps_noise_bias_on {
