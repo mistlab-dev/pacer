@@ -2599,25 +2599,49 @@ mod app {
                             };
                             let (sent, cs_err, noise) = gps.stats();
                             let f = gps.fix();
-                            // 回家点状态：有 home / 无 home（定位无效）/
-                            // 无 home（定位有效但解锁时质量不合格——本次
-                            // 飞行保持无回家点，失联只等待）
+                            // 回家点状态（#79 复验：区分未解锁与已解锁无
+                            // 合格定位——未解锁（Disarmed/Armed）时还没
+                            // 到解锁沿，旧文案 "none (quality gate)" 会
+                            // 误报质量拦截）：
+                            // - recorded：已记录回家点
+                            // - none (disarmed)：未解锁，尚未到解锁沿
+                            // - none (quality gate)：已解锁/飞行中，定位
+                            //   有效但解锁沿质量不合格（本次飞行无回家点）
+                            // - none (no fix)：已解锁/飞行中，定位无效
+                            let disarmed_like = prev_flight_state == FlightState::Disarmed
+                                || prev_flight_state == FlightState::Armed;
                             let home_s = if gps.home().is_some() {
                                 "recorded"
+                            } else if disarmed_like {
+                                "none (disarmed)"
                             } else if f.valid {
                                 "none (quality gate)"
                             } else {
                                 "none (no fix)"
                             };
+                            // hdop 为 None 时输出 "-"（unwrap_or(0.0) 会
+                            // 打印成 hdop=0.00 造成误读）
+                            let hdop_s: heapless::String<12> = match f.hdop {
+                                Some(h) => {
+                                    let mut t: heapless::String<12> = heapless::String::new();
+                                    let _ = write!(t, "{:.2}", h);
+                                    t
+                                }
+                                None => {
+                                    let mut t: heapless::String<12> = heapless::String::new();
+                                    t.push('-').ok();
+                                    t
+                                }
+                            };
                             let mut s = String::<192>::new();
                             let _ = write!(
                                 s,
-                                "gps status={} valid={} home={} sats={} hdop={:.2} spd={:.2} crs={:.1} sent={} cserr={} noise={} rej={}\r\n> ",
+                                "gps status={} valid={} home={} sats={} hdop={} spd={:.2} crs={:.1} sent={} cserr={} noise={} rej={}\r\n> ",
                                 st_s,
                                 f.valid as u8,
                                 home_s,
                                 f.sats,
-                                f.hdop.unwrap_or(0.0),
+                                hdop_s.as_str(),
                                 f.speed_mps.unwrap_or(0.0),
                                 f.course_deg.unwrap_or(0.0),
                                 sent,

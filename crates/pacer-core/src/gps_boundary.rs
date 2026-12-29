@@ -95,19 +95,27 @@ impl GpsBoundary {
     /// 合格才把当前 fix 坐标记为 home（覆盖旧 home：每次解锁重新记录）。
     /// `now_us` 是当前时刻（μs），用于过期判定。
     ///
+    /// 未安装 / 从未定位 / 数据过期（> invalid_hold_sec）时**先清空旧
+    /// home 再返回 false**——上一飞留下的旧家点不得沿用（#79 复验：
+    /// 降落上锁后移位、GPS 降级/过期再解锁，旧 home 会把失联返航引回
+    /// 上次起飞点），本次飞行保持无回家点，失联只等待。
+    ///
     /// 返回 true = 已记录；false = 质量不合格（无效定位 / 卫星数不足 /
     /// HDOP 过大 / 字段缺失 / 数据过期 / 未装），本次飞行保持无回家点。
     pub fn record_home_now(&mut self, now_us: u64) -> bool {
         if !self.installed {
+            self.parser.clear_home();
             return false;
         }
         // 数据过期（距上次有效定位超过 invalid_hold_sec）视为质量不合格
         if let Some(fix_us) = self.last_fix_us {
             if now_us.saturating_sub(fix_us) > (self.cfg.invalid_hold_sec * 1_000_000.0) as u64 {
+                self.parser.clear_home();
                 return false;
             }
         } else {
             // 从未收到有效定位
+            self.parser.clear_home();
             return false;
         }
         self.parser.set_quality_config(self.cfg.quality);
@@ -577,5 +585,99 @@ mod tests {
         let mut b = GpsBoundary::new(true);
         assert!(!b.record_home_now(1_000_000));
         assert!(b.home().is_none());
+    }
+
+    /* ---- #79 复验：二次解锁遇定位不合格/过期必须清空上一飞的旧 home ---- */
+
+    /// 首飞合格解锁记 A → 降落上锁后定位降级（sats=5）二次解锁 →
+    /// home() 必须变为 None（旧家点不得沿用，否则失联误返航到旧点）
+    #[test]
+    fn second_arm_degraded_gps_clears_old_home() {
+        let mut b = GpsBoundary::new(true);
+        // 首飞：合格定位解锁记 A
+        let s_a = gga("4807.038", "01131.000", 1);
+        b.push_bytes(s_a.as_bytes(), 1_000_000);
+        assert!(b.record_home_now(1_000_000));
+        assert!(b.home().is_some(), "首飞解锁应记录 home=A");
+        // 降落上锁（未断电），移到 B 点后 GPS 降级：sats=5 < 6
+        let s_b = sentence("GPGGA,123520,4808.500,N,01133.000,E,1,5,0.9,545.4,M,46.9,M,,");
+        assert_eq!(b.push_bytes(s_b.as_bytes(), 2_000_000), GpsStatus::Fresh);
+        assert!(b.fix().valid, "降级只是质量不合格，定位仍有效");
+        // 二次解锁：不合格 → 旧 home 清空
+        assert!(
+            !b.record_home_now(2_000_000),
+            "降级定位不得记录新 home"
+        );
+        assert!(
+            b.home().is_none(),
+            "二次解锁不合格必须清空上一飞的旧 home"
+        );
+        // 本次飞行失联只等待（无 home → pos=None → 永不满足转 Rth 条件）
+        // 空中恢复合格定位也不得把空中位置记为回家点（解析器/边界都不自动记）
+        let s_c = gga("4809.000", "01134.000", 1);
+        assert_eq!(b.push_bytes(s_c.as_bytes(), 3_000_000), GpsStatus::Fresh);
+        assert!(b.home().is_none(), "飞行中恢复合格定位也不得记空中位置");
+        // 下次合格解锁沿才重新记录
+        assert!(b.record_home_now(3_000_000));
+        let h = b.home().expect("合格解锁沿应重新记录");
+        assert!((h.lat_deg - 48.15).abs() < 0.001);
+    }
+
+    /// 首飞合格解锁记 A → 数据过期（> 1s 无有效定位）后二次解锁 →
+    /// home() 必须变为 None
+    #[test]
+    fn second_arm_expired_gps_clears_old_home() {
+        let mut b = GpsBoundary::new(true);
+        let s_a = gga("4807.038", "01131.000", 1);
+        b.push_bytes(s_a.as_bytes(), 1_000_000);
+        assert!(b.record_home_now(1_000_000));
+        assert!(b.home().is_some(), "首飞解锁应记录 home=A");
+        // GPS 断流 2.5s（> invalid_hold_sec 1.0s）：数据过期
+        b.push_bytes(&[], 3_500_000);
+        assert_eq!(b.status(), GpsStatus::Unhealthy);
+        // 二次解锁：过期 → 旧 home 清空
+        assert!(!b.record_home_now(3_500_000), "过期数据不得记录 home");
+        assert!(
+            b.home().is_none(),
+            "二次解锁数据过期必须清空上一飞的旧 home"
+        );
+    }
+
+    /// 首飞合格解锁记 A → 未装传感器（拔掉 GPS）后二次解锁 →
+    /// home() 必须变为 None
+    #[test]
+    fn second_arm_not_installed_clears_old_home() {
+        let mut b = GpsBoundary::new(true);
+        let s_a = gga("4807.038", "01131.000", 1);
+        b.push_bytes(s_a.as_bytes(), 1_000_000);
+        assert!(b.record_home_now(1_000_000));
+        assert!(b.home().is_some());
+        // 模拟运行中传感器被拔（不经过 set_installed 的清空路径，
+        // 直接用 installed=false 的边界实例覆盖语义不成立——这里走
+        // set_installed(false→true) 之外的真实路径：installed 状态
+        // 翻转由 set_installed 负责，它本身已清空解析器。为覆盖
+        // record_home_now 的未装分支，构造已记 home 后 installed
+        // 直接置 false 的场景：经 set_installed(false) 后 home 已被
+        // 清空，再验证 record_home_now 在未装下不记、不清出问题。
+        b.set_installed(false);
+        assert!(b.home().is_none(), "断开传感器已清空 home");
+        assert!(!b.record_home_now(2_000_000), "未装 record_home_now 恒 false");
+        assert!(b.home().is_none());
+    }
+
+    /// 从未定位（last_fix_us=None）但解析器已有 home（理论态：边界
+    /// 层直接持有记过 home 的解析器）——record_home_now 也必须清空。
+    /// 走真实路径：首飞记 home 后 set_installed(true) 重置解析器会
+    /// 清 home，故此分支以「从未定位 + home=None」验证恒 false。
+    #[test]
+    fn second_arm_never_had_fix_clears_nothing_but_stays_none() {
+        let mut b = GpsBoundary::new(true);
+        assert!(!b.record_home_now(1_000_000));
+        assert!(b.home().is_none());
+        // 之后收到合格定位：解锁沿可正常记录（行为不变）
+        let s = gga("4807.038", "01131.000", 1);
+        b.push_bytes(s.as_bytes(), 1_100_000);
+        assert!(b.record_home_now(1_100_000));
+        assert!(b.home().is_some());
     }
 }

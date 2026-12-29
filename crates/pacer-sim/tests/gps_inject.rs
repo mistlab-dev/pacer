@@ -176,3 +176,40 @@ fn sim_inject_rmc_warning_status_invalid() {
     assert!(!gps.fix().valid);
     assert!(gps.home().is_none());
 }
+
+/* ---- #79 复验：GGA/RMC 交替输入字段保留 + 二次解锁清旧 home ---- */
+
+#[test]
+fn sim_inject_alternating_gga_rmc_keeps_all_fields() {
+    // 标准 NMEA 流每周期连发 $GNGGA + $GNRMC：交替输入后 sats/hdop
+    // 与 speed/course 必须同时保留，质量判定不得误拒。
+    let mut gps = Gps::new();
+    for _ in 0..3 {
+        gps.feed_bytes(gga_sentence("4807.038", "N", "01131.000", "E", 1).as_bytes());
+        gps.feed_bytes(rmc_sentence("4807.038", "N", "01131.000", "E", 'A').as_bytes());
+    }
+    let f = gps.fix();
+    assert!(f.valid);
+    assert_eq!(f.sats, 8, "GGA 卫星数必须在 RMC 之后保留");
+    assert_eq!(f.hdop, Some(0.9), "GGA HDOP 必须在 RMC 之后保留");
+    assert!(f.speed_mps.is_some(), "RMC 速度必须在 GGA 之后保留");
+    assert!(f.course_deg.is_some(), "RMC 航向必须在 GGA 之后保留");
+    assert!(gps.fix_quality_ok(), "交替流下质量判定不得误拒");
+    assert!(gps.record_home_now());
+    assert!(gps.home().is_some());
+}
+
+#[test]
+fn sim_inject_second_arm_degraded_clears_old_home() {
+    // 首飞合格解锁记 A → 降级（sats=5）二次解锁 → home 变 None
+    let mut gps = Gps::new();
+    gps.feed_bytes(gga_sentence("4807.038", "N", "01131.000", "E", 1).as_bytes());
+    assert!(gps.record_home_now());
+    assert!(gps.home().is_some(), "首飞解锁应记录 home=A");
+    gps.feed_bytes(
+        gga_sentence_q("4808.500", "N", "01133.000", "E", 1, 5, "0.9").as_bytes(),
+    );
+    assert!(gps.fix().valid, "降级只是质量不合格，定位仍有效");
+    assert!(!gps.record_home_now());
+    assert!(gps.home().is_none(), "二次解锁不合格必须清空旧 home");
+}

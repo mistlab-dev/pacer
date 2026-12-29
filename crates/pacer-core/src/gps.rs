@@ -183,13 +183,18 @@ impl Gps {
 
     /// #79：解锁时记录回家点——**只在定位质量合格时**把当前 fix 坐标
     /// 记为 home（覆盖旧 home：每次解锁按同样规则重新记录）。不合格
-    /// （无效定位 / 卫星数不足 / HDOP 过大 / 字段缺失）时不动 home，
-    /// 返回 false——本次飞行保持无回家点，之后即使获得合格定位也不
-    /// 能把空中位置当起飞点（本方法只在解锁沿被上层调用）。
+    /// （无效定位 / 卫星数不足 / HDOP 过大 / 字段缺失）时**先清空旧
+    /// home 再返回 false**——上一飞留下的旧家点不得沿用（降落上锁后
+    /// 移位再解锁，旧 home 会把失联返航引回上次起飞点），本次飞行保持
+    /// 无回家点，之后即使获得合格定位也不能把空中位置当起飞点（本
+    /// 方法只在解锁沿被上层调用）。
     ///
     /// 返回 true = 已记录（或已按当前 fix 更新）。
     pub fn record_home_now(&mut self) -> bool {
         if !self.fix_quality_ok() {
+            // #79 复验：二次解锁定位不合格 → 上一飞的旧 home 必须清空
+            // （本次飞行无回家点，失联只等待；下次合格解锁沿重新记录）
+            self.home = None;
             return false;
         }
         self.home = Some(HomePoint {
@@ -283,6 +288,11 @@ impl Gps {
 
     /// GGA：$GPGGA,time,lat,N/S,lon,E/W,quality,sats,hdop,...*CS
     fn parse_gga(&mut self, f: &Vec<&str, 32>) {
+        // #79 复验：GGA 无效（quality=0 / 短句 / 坐标非法）时清空
+        // sats/hdop——质量字段随定位失效，不得残留上一周期的合格值
+        // 造成误判。先清、后判：任何 return 路径都保证已清空。
+        self.fix.sats = 0;
+        self.fix.hdop = None;
         if f.len() < 7 {
             self.fix.valid = false;
             return;
@@ -321,14 +331,19 @@ impl Gps {
             self.fix.valid = false;
             return;
         }
+        // #79 复验：GGA/RMC 交替输入不得互相清字段——标准模块每周期
+        // 连发 $GNGGA + $GNRMC，GGA 有效定位时保留上一条 RMC 带来的
+        // 速度/航向（GGA 本身不携带这两项，清空会让标准流下字段丢失）。
+        let prev_speed = self.fix.speed_mps;
+        let prev_course = self.fix.course_deg;
         self.fix = GpsFix {
             lat_deg: lat,
             lon_deg: lon,
             valid: true,
             sats,
             hdop,
-            speed_mps: None,
-            course_deg: None,
+            speed_mps: prev_speed,
+            course_deg: prev_course,
         };
         // #79：home 不再在此自动记录——解锁时由上层调 record_home_now()
         // 按质量规则显式记录（首个有效定位≠起飞点）。
@@ -336,6 +351,11 @@ impl Gps {
 
     /// RMC：$GPRMC,time,status,lat,N/S,lon,E/W,speed(kn),course(deg),...*CS
     fn parse_rmc(&mut self, f: &Vec<&str, 32>) {
+        // #79 复验：RMC 无效（status='V' / 短句 / 坐标非法）时清空
+        // speed/course——不得残留上一周期的旧值。先清、后判：任何
+        // return 路径都保证已清空（sats/hdop 属 GGA，不动）。
+        self.fix.speed_mps = None;
+        self.fix.course_deg = None;
         // 需要至少 7 个字段：f[6] 是 E/W，短句（即使校验和正确）按无效处理，不越界
         if f.len() < 7 {
             self.fix.valid = false;
@@ -379,12 +399,19 @@ impl Gps {
             self.fix.valid = false;
             return;
         }
+        // #79 复验：GGA/RMC 交替输入不得互相清字段——RMC 有效定位
+        // （status='A'）时保留上一条 GGA 带来的卫星数/HDOP（RMC 本身
+        // 不携带这两项，硬清零会让标准流下 fix_quality_ok() 误拒）。
+        // 单发 RMC（从未收过 GGA）初值本就是 sats=0/hdop=None，仍不
+        // 会通过质量判定——阈值与判定逻辑未放宽。
+        let prev_sats = self.fix.sats;
+        let prev_hdop = self.fix.hdop;
         self.fix = GpsFix {
             lat_deg: lat,
             lon_deg: lon,
             valid: true,
-            sats: 0,
-            hdop: None,
+            sats: prev_sats,
+            hdop: prev_hdop,
             speed_mps,
             course_deg,
         };
@@ -634,6 +661,46 @@ mod tests {
         assert!((h.lat_deg - 48.166667).abs() < 1e-5);
     }
 
+    /* ---- #79 复验：二次解锁定位不合格必须清空上一飞的旧 home ---- */
+
+    #[test]
+    fn second_arm_degraded_clears_old_home() {
+        let mut g = Gps::new();
+        // 首飞：合格定位解锁记 A
+        g.feed_bytes(sentence(GGA_BODY).as_bytes());
+        assert!(g.record_home_now());
+        assert!(g.home().is_some(), "首飞解锁应记录 home=A");
+        // 降落上锁（未断电），移位后 GPS 降级（sats=5 < 6）
+        let body = "GPGGA,123520,4810.000,N,01140.000,E,1,5,0.9,545.4,M,47.0,M,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(g.fix().valid, "降级只是质量不合格，定位仍有效");
+        // 二次解锁：不合格 → 旧 home 清空
+        assert!(!g.record_home_now(), "降级定位不得记录新 home");
+        assert!(
+            g.home().is_none(),
+            "二次解锁不合格必须清空上一飞的旧 home"
+        );
+        // 之后恢复合格定位：解锁沿可重新记录
+        let body2 = "GPGGA,123521,4811.000,N,01141.000,E,1,8,0.9,545.4,M,47.0,M,,";
+        g.feed_bytes(sentence(body2).as_bytes());
+        assert!(g.record_home_now());
+        assert!(g.home().is_some());
+    }
+
+    #[test]
+    fn second_arm_invalid_fix_clears_old_home() {
+        let mut g = Gps::new();
+        g.feed_bytes(sentence(GGA_BODY).as_bytes());
+        assert!(g.record_home_now());
+        assert!(g.home().is_some());
+        // 无效定位（quality=0）后二次解锁：旧 home 清空
+        let body = "GPGGA,123520,4807.038,N,01131.000,E,0,8,0.9,545.4,M,47.0,M,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(!g.fix().valid);
+        assert!(!g.record_home_now());
+        assert!(g.home().is_none(), "无效定位二次解锁必须清空旧 home");
+    }
+
     /* ---- #79：定位质量判定 ---- */
 
     #[test]
@@ -753,16 +820,69 @@ mod tests {
 
     #[test]
     fn gga_overwrites_rmc_quality_fields() {
+        // #79 复验：GGA + RMC 连续交替输入（标准 NMEA 流每周期连发
+        // $GNGGA + $GNRMC）后，sats/hdop 与 speed_mps/course_deg 必须
+        // 同时保留，fix_quality_ok() 为真——任一句型都不得抹掉另一
+        // 句型携带的字段。
+        let mut g = Gps::new();
+        // 三个周期：GGA → RMC → GGA → RMC → GGA → RMC 交替
+        for _ in 0..3 {
+            g.feed_bytes(sentence(GGA_BODY).as_bytes());
+            g.feed_bytes(sentence(RMC_BODY).as_bytes());
+        }
+        let f = g.fix();
+        assert!(f.valid);
+        assert_eq!(f.sats, 8, "GGA 卫星数必须在 RMC 之后保留");
+        assert_eq!(f.hdop, Some(0.9), "GGA HDOP 必须在 RMC 之后保留");
+        assert!(f.speed_mps.is_some(), "RMC 速度必须在 GGA 之后保留");
+        assert!(f.course_deg.is_some(), "RMC 航向必须在 GGA 之后保留");
+        assert!(
+            g.fix_quality_ok(),
+            "交替流下质量判定不得误拒（sats=8 ≥ 6、hdop=0.9 ≤ 2.0）"
+        );
+        assert!(g.record_home_now(), "标准交替流下解锁沿应能记录 home");
+    }
+
+    #[test]
+    fn rmc_only_still_fails_quality_gate() {
+        // #79 复验：单发 RMC（从未收过 GGA）初值 sats=0/hdop=None，
+        // 字段保留语义不得让它绕过质量判定。
+        let mut g = Gps::new();
+        g.feed_bytes(sentence(RMC_BODY).as_bytes());
+        assert!(g.fix().valid);
+        assert_eq!(g.fix().sats, 0);
+        assert_eq!(g.fix().hdop, None);
+        assert!(!g.fix_quality_ok(), "单发 RMC 仍不得通过质量判定");
+        assert!(!g.record_home_now());
+        assert!(g.home().is_none());
+    }
+
+    #[test]
+    fn invalid_gga_clears_quality_fields() {
+        // GGA 无效定位（quality=0）：清空 sats/hdop（质量字段随定位
+        // 失效），不得残留上一周期的合格字段造成误判。
+        let mut g = Gps::new();
+        g.feed_bytes(sentence(GGA_BODY).as_bytes());
+        assert!(g.fix_quality_ok());
+        let body = "GPGGA,123519,4807.038,N,01131.000,E,0,8,0.9,545.4,M,47.0,M,,";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(!g.fix().valid);
+        assert_eq!(g.fix().sats, 0, "GGA 无效时 sats 清零");
+        assert_eq!(g.fix().hdop, None, "GGA 无效时 hdop 清空");
+        assert!(!g.fix_quality_ok());
+    }
+
+    #[test]
+    fn invalid_rmc_clears_speed_course() {
+        // RMC 无效（status='V'）：清空 speed/course，不得残留旧值。
         let mut g = Gps::new();
         g.feed_bytes(sentence(RMC_BODY).as_bytes());
         assert!(g.fix().speed_mps.is_some());
-        // GGA 覆盖后速度/航向清空（GGA 不携带），sats/hdop 就位
-        g.feed_bytes(sentence(GGA_BODY).as_bytes());
-        let f = g.fix();
-        assert_eq!(f.sats, 8);
-        assert_eq!(f.hdop, Some(0.9));
-        assert_eq!(f.speed_mps, None, "GGA 不携带速度，覆盖后为 None");
-        assert_eq!(f.course_deg, None);
+        let body = "GPRMC,123519,V,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W";
+        g.feed_bytes(sentence(body).as_bytes());
+        assert!(!g.fix().valid);
+        assert_eq!(g.fix().speed_mps, None, "RMC 无效时 speed 清空");
+        assert_eq!(g.fix().course_deg, None, "RMC 无效时 course 清空");
     }
 
     #[test]

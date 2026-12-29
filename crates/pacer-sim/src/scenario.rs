@@ -3212,9 +3212,9 @@ pub fn gps_home_frozen_in_flight() -> Report {
         name: "gps_home_frozen",
         ok,
         detail: format!(
-            "解锁 home=({:.5},{:.5}) 飞行漂移 {:.2}m 后 home={:?} 不变={} 定位有效={}",
+            "解锁 home=({:.5},{:.5}) 飞行漂移 {:.2}m 后 home={:?} 不变={} 定位有效={}{}",
             home0.lat_deg, home0.lon_deg, moved,
-            home1.map(|h| (h.lat_deg, h.lon_deg)), unchanged, fix_valid,
+            Some((home1.lat_deg, home1.lon_deg)), unchanged, fix_valid,
             if ok { "" } else { " FAIL" }
         ),
         frames: r.frames,
@@ -3268,7 +3268,7 @@ pub fn gps_no_home_at_arm() -> Report {
         name: "gps_no_home_at_arm",
         ok,
         detail: format!(
-            "解锁时 sats=3 home无={} 定位有效={}; 空中恢复合格(sats≥6={}) 仍无home={}; 失联进等待={} 超时后仍等待={} 全程未Rth={} 未落地={}",
+            "解锁时 sats=3 home无={} 定位有效={}; 空中恢复合格(sats≥6={}) 仍无home={}; 失联进等待={} 超时后仍等待={} 全程未Rth={} 未落地={}{}",
             no_home_at_arm, fix_valid_at_arm, quality_ok_now, still_no_home,
             entered_wait, still_waiting, never_rth, never_landed,
             if ok { "" } else { " FAIL" }
