@@ -34,7 +34,7 @@ fn gga_sentence_q(lat: &str, ns: &str, lon: &str, ew: &str, quality: u8, sats: u
 /// #79：RMC 语句（速度 022.4 节、航向 084.4 度）
 fn rmc_sentence(lat: &str, ns: &str, lon: &str, ew: &str, status: char) -> String {
     let body = format!(
-        "GPRMC,123519,{}, {},{},{},{},022.4,084.4,230394,003.1,W",
+        "GPRMC,123519,{},{},{},{},{},022.4,084.4,230394,003.1,W",
         status, lat, ns, lon, ew
     );
     let mut x: u8 = 0;
