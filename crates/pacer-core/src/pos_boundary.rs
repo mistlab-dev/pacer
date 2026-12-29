@@ -527,7 +527,8 @@ mod tests {
         let mut b = PosBoundary::new(true);
         let f0 = fix(48.0, 11.0, true);
         b.push_fix(&f0, home(), 1_000_000);
-        let f1 = fix(48.0000153, 11.0, true);
+        // 0.1s 北移 0.2m（0.0000018° 纬度）→ 差分 vx=2.0
+        let f1 = fix(48.0000018, 11.0, true);
         b.push_fix(&f1, home(), 1_100_000);
         let p = b.take(1_100_000).expect("应有可用位置");
         assert!(
@@ -601,11 +602,17 @@ mod tests {
         b.push_speed(1.0, 90.0, 1_000_000);
         b.push_fix(&f, home(), 1_000_000);
         // 停发 RMC，GGA 继续（坐标每 0.1s 北移 0.2m → 差分 vx=2）：
-        // 1.5s 后（>1s 窗）必须切差分，且用 0.6s 低通（alpha≈0.143）
+        // 1.5s 后（>1s 窗）必须切差分，且用 0.6s 低通（alpha≈0.143）。
+        // i≤10（1s 窗内）的帧补上保留速度字段（fix.speed=1.0）——
+        // RMC 活跃期 GGA 保留最后一条 RMC 的速度，不进差分路径。
         for i in 1..16u64 {
             let t_us = 1_000_000 + i * 100_000;
             let lat = 48.0 + (0.2 * i as f32 / 111_320.0) as f64;
-            let f2 = fix(lat, 11.0, true);
+            let mut f2 = fix(lat, 11.0, true);
+            if i <= 10 {
+                f2.speed_mps = Some(1.0);
+                f2.course_deg = Some(90.0);
+            }
             b.push_fix(&f2, home(), t_us);
         }
         // t=2.5s：距 last_rmc 1.5s > 1s → 差分路径。vx 应显著小于
