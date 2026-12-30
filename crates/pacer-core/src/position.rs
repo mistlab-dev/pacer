@@ -11,7 +11,9 @@
 //! 机体系 → 世界系的旋转角（度）。输出目标 roll/pitch（度，与
 //! AttitudeCtrl Angle 模式同一符号约定），由调用方折算成杆量。
 
+use crate::config::CFG_CONTROL_DT;
 use crate::math_util::{clampf, cosf, deg2rad, sinf, sqrtf};
+use core::cell::Cell;
 
 /// 位置误差 → 速度设定点 的 P 增益（1/s）：误差 1m 想要 1m/s
 pub const CFG_POS_P_TO_VEL: f32 = 1.0;
@@ -42,6 +44,18 @@ pub struct PosVel {
     pub vy: f32,
 }
 
+/// #79 复验五（产品第 1 条）：位置环速度设定点低通时间常数（s）。
+/// 逐帧独立的 ±1.5m 定位噪声会让位置 P 项逐帧产生 ±1.5 m/s 的假速
+/// 度设定点（→ ±15° 目标倾角抖动），控制器照单全收时真实位置被噪声
+/// 驱动着随机游走（产品复验：官方 20 种子贴线 2.48m、未挑选种子
+/// 最大 2.9m 超限）。对**速度设定点**（限幅后、与速度反馈相减前）做
+/// 一阶低通：独立噪声在低通后大幅对消（400Hz 下残差 ~√(dt/2τ)≈
+/// 1/20），真实位置误差（慢变）几乎无衰减地保留；速度反馈本身不经
+/// 此滤波——对真实运动的阻尼响应保持全带宽。τ=0.5s 时位置环收敛
+/// 仅多 ~0.5s 滞后，返航 10s 收敛窗不受影响（rth_boundary_full 等
+/// 既有场景判定均为 10s 内 <0.5m）。
+pub const CFG_POS_VSP_TAU_S: f32 = 0.5;
+
 /// 水平位置保持/朝目标飞行的两级控制器
 ///
 /// 输出直接是目标 roll/pitch 角（度），调用方喂给 AttitudeCtrl
@@ -50,20 +64,32 @@ pub struct PosVel {
 pub struct PosHoldCtrl {
     /// 锁定的目标位置（世界系，m）；None = 未锁定
     pub target: Option<(f32, f32)>,
+    /// #79 复验五：速度设定点低通状态（世界系 vx/vy m/s）。update()
+    /// 以固定控制拍频调用（CFG_CONTROL_DT），一阶低通在此推进。
+    /// Cell 保持 update(&self) 签名不变（调用方持 &self）。
+    vsp_smooth: Cell<(f32, f32)>,
 }
 
 impl PosHoldCtrl {
     pub fn new() -> Self {
-        PosHoldCtrl { target: None }
+        PosHoldCtrl {
+            target: None,
+            vsp_smooth: Cell::new((0.0, 0.0)),
+        }
     }
 
     /// 锁定当前位置为目标（进入定点）
     pub fn engage(&mut self, x: f32, y: f32) {
         self.target = Some((x, y));
+        // 新目标从零设定点起步（不清会把上一段定点的低通残量带进新目标，
+        // 产生一次指向旧目标的假输出）
+        self.vsp_smooth.set((0.0, 0.0));
     }
 
     pub fn disengage(&mut self) {
         self.target = None;
+        // 低通残量一并清零（下次 engage 从零起步）
+        self.vsp_smooth.set((0.0, 0.0));
     }
 
     /// 目标倾角（度）。位置/速度反馈与 yaw 由调用方给。
@@ -88,6 +114,19 @@ impl PosHoldCtrl {
             vsp_x *= k;
             vsp_y *= k;
         }
+
+        /* 1.5 #79 复验五：速度设定点一阶低通（CFG_POS_VSP_TAU_S）。
+         * 逐帧独立定位噪声的差分噪声（±1.5m/帧 → 位置 P 项 ±1.5 m/s
+         * 假设定点 → ±15° 倾角抖动）在此大幅对消；真实位置误差慢变，
+         * 几乎无衰减。update() 恒由固定 400Hz 控制拍调用，dt 取
+         * CFG_CONTROL_DT（位置环没有变步长路径）。 */
+        let (sx0, sy0) = self.vsp_smooth.get();
+        let alpha_vsp = CFG_CONTROL_DT / (CFG_POS_VSP_TAU_S + CFG_CONTROL_DT);
+        let vsx_s = sx0 + (vsp_x - sx0) * alpha_vsp;
+        let vsy_s = sy0 + (vsp_y - sy0) * alpha_vsp;
+        self.vsp_smooth.set((vsx_s, vsy_s));
+        let vsp_x = vsx_s;
+        let vsp_y = vsy_s;
 
         /* 2. 速度误差 → 目标加速度方向（世界系） */
         let dvx = vsp_x - pv.vx;
@@ -139,12 +178,29 @@ mod tests {
         // 目标在 +x 方向 1m 处，静止悬停
         c.engage(1.0, 0.0);
         let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
-        let (pitch, roll) = c.update(pv, 0.0, 30.0);
+        // 速度设定点低通（#79 复验五）：反复推进到稳态后核对增益链
+        let mut pitch = 0.0;
+        let mut roll = 0.0;
+        for _ in 0..4000 {
+            let (p, r) = c.update(pv, 0.0, 30.0);
+            pitch = p;
+            roll = r;
+        }
         // yaw=0 时世界 +x 加速 → 需要 pitch 负（机头下压朝前）
         assert!(pitch < 0.0, "yaw=0 目标在 +x 应给负 pitch，got {}", pitch);
         assert!(roll.abs() < 1e-4, "纯 x 方向误差不应给 roll，got {}", roll);
         // 增益链核对：误差 1m → vsp 1m/s → dv 1m/s → tilt 10°
-        assert!((pitch.abs() - 10.0).abs() < 1e-4);
+        assert!((pitch.abs() - 10.0).abs() < 1e-3, "got {}", pitch);
+        // 低通在起作用：第一拍输出应远小于稳态（0.5s τ @400Hz →
+        // alpha≈0.00624，首拍 ≈ 10°×0.00624≈0.06°）
+        let mut c2 = PosHoldCtrl::new();
+        c2.engage(1.0, 0.0);
+        let (p_first, _) = c2.update(pv, 0.0, 30.0);
+        assert!(
+            p_first.abs() < 1.0,
+            "速度设定点低通应让首拍输出远小于稳态，got {}",
+            p_first
+        );
     }
 
     #[test]
@@ -154,14 +210,23 @@ mod tests {
         // 机体右 = 世界 −x，+x 在机体左侧 → 左滚，roll 负
         c.engage(1.0, 0.0);
         let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
-        let (pitch, roll) = c.update(pv, 90.0, 30.0);
+        let (mut pitch, mut roll) = (0.0, 0.0);
+        for _ in 0..4000 {
+            let (p, r) = c.update(pv, 90.0, 30.0);
+            pitch = p;
+            roll = r;
+        }
         assert!(roll < 0.0, "yaw=90 目标在 +x（机体左侧）应给负 roll，got {}", roll);
-        assert!(pitch.abs() < 1e-4, "got {}", pitch);
+        assert!(pitch.abs() < 1e-3, "got {}", pitch);
         // 反向验证：目标在机体正前方（世界 +y）→ pitch 负机头下压
         c.engage(0.0, 1.0);
-        let (pitch, roll) = c.update(pv, 90.0, 30.0);
+        for _ in 0..4000 {
+            let (p, r) = c.update(pv, 90.0, 30.0);
+            pitch = p;
+            roll = r;
+        }
         assert!(pitch < 0.0, "got {}", pitch);
-        assert!(roll.abs() < 1e-4, "got {}", roll);
+        assert!(roll.abs() < 1e-3, "got {}", roll);
     }
 
     #[test]
@@ -171,7 +236,12 @@ mod tests {
         // 逐轴限幅会得 (√2)·2.0 的合成速度（超 41%）
         c.engage(3.0, 3.0);
         let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
-        let (pitch, roll) = c.update(pv, 0.0, 30.0);
+        let (mut pitch, mut roll) = (0.0, 0.0);
+        for _ in 0..4000 {
+            let (p, r) = c.update(pv, 0.0, 30.0);
+            pitch = p;
+            roll = r;
+        }
         // vsp_norm = 2.0 → dv = 2.0 → tilt 20°，对角两轴各 20/√2
         let expect = 20.0 / 2.0f32.sqrt();
         assert!((pitch.abs() - expect).abs() < 1e-3, "got {}", pitch);
@@ -184,8 +254,12 @@ mod tests {
         // 巨大误差 + 安全限幅 5° → 输出不超过 5°（取两者较小）
         c.engage(100.0, 0.0);
         let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
-        let (pitch, _) = c.update(pv, 0.0, 5.0);
-        assert!((pitch.abs() - 5.0).abs() < 1e-4, "got {}", pitch);
+        let mut pitch = 0.0;
+        for _ in 0..4000 {
+            let (p, _) = c.update(pv, 0.0, 5.0);
+            pitch = p;
+        }
+        assert!((pitch.abs() - 5.0).abs() < 1e-3, "got {}", pitch);
     }
 
     #[test]
@@ -195,5 +269,10 @@ mod tests {
         // 已在目标点、速度为 0 → 零输出（不追历史误差抖动）
         let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
         assert_eq!(c.update(pv, 0.0, 30.0), (0.0, 0.0));
+        // 低通收敛后仍为零（vsp 平滑状态在稳态=0 时不产生输出）
+        for _ in 0..4000 {
+            let out = c.update(pv, 0.0, 30.0);
+            assert_eq!(out, (0.0, 0.0), "稳态零误差应恒零输出");
+        }
     }
 }
