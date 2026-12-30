@@ -51,10 +51,11 @@ pub struct PosVel {
 /// 最大 2.9m 超限）。对**速度设定点**（限幅后、与速度反馈相减前）做
 /// 一阶低通：独立噪声在低通后大幅对消（400Hz 下残差 ~√(dt/2τ)≈
 /// 1/20），真实位置误差（慢变）几乎无衰减地保留；速度反馈本身不经
-/// 此滤波——对真实运动的阻尼响应保持全带宽。τ=0.5s 时位置环收敛
-/// 仅多 ~0.5s 滞后，返航 10s 收敛窗不受影响（rth_boundary_full 等
-/// 既有场景判定均为 10s 内 <0.5m）。
-pub const CFG_POS_VSP_TAU_S: f32 = 0.5;
+/// 此滤波——对真实运动的阻尼响应保持全带宽。τ=0.6s（CI 实测 0.5s
+/// 时未挑选种子 5Hz 仍有 1/120 贴线 2.52m，0.6s 后余量恢复）；位置
+/// 环收敛多 ~0.6s 滞后，由冷启动直通（见 update() 注释）补偿返航
+/// 起步段，rth_boundary_full 等 10s 收敛窗不受影响。
+pub const CFG_POS_VSP_TAU_S: f32 = 0.6;
 
 /// 水平位置保持/朝目标飞行的两级控制器
 ///
@@ -119,11 +120,24 @@ impl PosHoldCtrl {
          * 逐帧独立定位噪声的差分噪声（±1.5m/帧 → 位置 P 项 ±1.5 m/s
          * 假设定点 → ±15° 倾角抖动）在此大幅对消；真实位置误差慢变，
          * 几乎无衰减。update() 恒由固定 400Hz 控制拍调用，dt 取
-         * CFG_CONTROL_DT（位置环没有变步长路径）。 */
+         * CFG_CONTROL_DT（位置环没有变步长路径）。
+         * 冷启动直通：engage/disengage 把低通状态清零，状态恰为
+         * (0,0) 时本拍设定点直接写入（不从 0 爬升）——返航切入时
+         * 设定点本就是限幅满值 2.0 m/s，从 0 爬升会白丢 ~0.5s 起步
+         * 行程（CI 实测 rth_boundary_full 10s 末 0.54m 超标的成因之
+         * 一）；定点锁定时刻的一次性噪声跳变在 ~τ 内衰减，不影响末
+         * 2s 统计窗。 */
         let (sx0, sy0) = self.vsp_smooth.get();
-        let alpha_vsp = CFG_CONTROL_DT / (CFG_POS_VSP_TAU_S + CFG_CONTROL_DT);
-        let vsx_s = sx0 + (vsp_x - sx0) * alpha_vsp;
-        let vsy_s = sy0 + (vsp_y - sy0) * alpha_vsp;
+        let vsx_s;
+        let vsy_s;
+        if sx0 == 0.0 && sy0 == 0.0 {
+            vsx_s = vsp_x;
+            vsy_s = vsp_y;
+        } else {
+            let alpha_vsp = CFG_CONTROL_DT / (CFG_POS_VSP_TAU_S + CFG_CONTROL_DT);
+            vsx_s = sx0 + (vsp_x - sx0) * alpha_vsp;
+            vsy_s = sy0 + (vsp_y - sy0) * alpha_vsp;
+        }
         self.vsp_smooth.set((vsx_s, vsy_s));
         let vsp_x = vsx_s;
         let vsp_y = vsy_s;
@@ -191,15 +205,25 @@ mod tests {
         assert!(roll.abs() < 1e-4, "纯 x 方向误差不应给 roll，got {}", roll);
         // 增益链核对：误差 1m → vsp 1m/s → dv 1m/s → tilt 10°
         assert!((pitch.abs() - 10.0).abs() < 1e-3, "got {}", pitch);
-        // 低通在起作用：第一拍输出应远小于稳态（0.5s τ @400Hz →
-        // alpha≈0.00624，首拍 ≈ 10°×0.00624≈0.06°）
+        // 冷启动直通：engage 后第一拍即全输出（返航切入时设定点本就
+        // 是限幅满值，从 0 爬升会白丢起步行程）
         let mut c2 = PosHoldCtrl::new();
         c2.engage(1.0, 0.0);
         let (p_first, _) = c2.update(pv, 0.0, 30.0);
         assert!(
-            p_first.abs() < 1.0,
-            "速度设定点低通应让首拍输出远小于稳态，got {}",
+            (p_first.abs() - 10.0).abs() < 1e-3,
+            "冷启动直通应让首拍即达稳态输出，got {}",
             p_first
+        );
+        // 平滑在起作用：目标误差跳变（pv.x 0→0.5，vsp 1.0→0.5）后，
+        // 输出按 τ=0.6s 缓慢逼近新稳态（首拍仍 ≈ 旧值 10°×0.997），
+        // 而不是一拍跳到新稳态 5°
+        let pv2 = PosVel { x: 0.5, y: 0.0, vx: 0.0, vy: 0.0 };
+        let (p_step, _) = c2.update(pv2, 0.0, 30.0);
+        assert!(
+            p_step.abs() > 9.0,
+            "设定点跳变后首拍应被低通平滑（仍≈旧稳态），got {}",
+            p_step
         );
     }
 
