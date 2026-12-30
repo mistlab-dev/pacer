@@ -118,20 +118,7 @@ impl PosHoldCtrl {
             None => return (0.0, 0.0),
         };
 
-        /* 1. 位置误差 → 速度设定点（限幅） */
-        let ex = tx - pv.x;
-        let ey = ty - pv.y;
-        let mut vsp_x = CFG_POS_P_TO_VEL * ex;
-        let mut vsp_y = CFG_POS_P_TO_VEL * ey;
-        // 统一按速度向量限幅（不是逐轴，防斜向合成超速）
-        let vsp_norm = sqrtf(vsp_x * vsp_x + vsp_y * vsp_y);
-        if vsp_norm > CFG_POS_VEL_MAX_MPS {
-            let k = CFG_POS_VEL_MAX_MPS / vsp_norm;
-            vsp_x *= k;
-            vsp_y *= k;
-        }
-
-        /* 1.5 #79 复验五：位置反馈的 innovation 门控更新（替代复验四
+        /* 1. #79 复验五：位置反馈的 innovation 门控更新（替代复验四
          * 之前尝试的设定点低通——设定点平滑给返航等真实机动加纯滞后
          * （CI 实测 τ=0.6 全程平滑 rth_boundary_full 10s 末 0.75m 超
          * 标），且帧间拍会把平滑状态拉回原始值使压制失效）。
@@ -166,6 +153,19 @@ impl PosHoldCtrl {
         self.innov_pred.set((nx + pv.vx * CFG_CONTROL_DT, ny + pv.vy * CFG_CONTROL_DT));
         self.innov_cold.set(false);
         let pv = PosVel { x: nx, y: ny, vx: pv.vx, vy: pv.vy };
+
+        /* 2. 位置误差 → 速度设定点（限幅；用门控后的信任位置） */
+        let ex = tx - pv.x;
+        let ey = ty - pv.y;
+        let mut vsp_x = CFG_POS_P_TO_VEL * ex;
+        let mut vsp_y = CFG_POS_P_TO_VEL * ey;
+        // 统一按速度向量限幅（不是逐轴，防斜向合成超速）
+        let vsp_norm = sqrtf(vsp_x * vsp_x + vsp_y * vsp_y);
+        if vsp_norm > CFG_POS_VEL_MAX_MPS {
+            let k = CFG_POS_VEL_MAX_MPS / vsp_norm;
+            vsp_x *= k;
+            vsp_y *= k;
+        }
 
         /* 2. 速度误差 → 目标加速度方向（世界系） */
         let dvx = vsp_x - pv.vx;
