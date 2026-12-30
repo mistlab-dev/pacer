@@ -287,6 +287,31 @@ impl<M: Mixer> ControlLoop<M> {
         }
     }
 
+    /// #79 复验六（产品阻塞 1）：RMC 速度失效状态的每拍接线（固件
+    /// main.rs 与仿真 Rig::tick 共用，pacer-core 单一实现）。
+    ///
+    /// `lost` = PosBoundary::rmc_speed_lost(now_us)（曾收到 RMC 但超
+    /// 过 1s 无新速度）；`pos` 是位置输入边界（本方法同时切换它的返
+    /// 航模式）。
+    ///
+    /// 语义（产品复验六指定）：
+    /// - **定点保持（Flying）**：RMC 速度失效 → 降级模式（位置环增益
+    ///   ×CFG_POS_DEGRADED_GAIN_SCALE、速度设定点低通、小死区、差分
+    ///   限幅 ±0.2m/s + 1.0s 低通）——带噪声 GPS 的帧间差分假速度下
+    ///   正常增益闭环不稳定，降级参数保住噪声定点（已通过的
+    ///   gps_pos_hold_noise_rmc_lost 结果不退化）。
+    /// - **返航（Rth）**：不降级——位置环正常增益、速度设定点直通；
+    ///   速度反馈由 PosBoundary::set_rth_mode 切到返航专用差分路径
+    ///   （±4m/s 限幅 + EMA k=2/3）。返航是失联应急功能，10s 返航
+    ///   标准不能被降级拖慢（复验复现：降级作用于返航时无噪声 10s
+    ///   收敛 0.869/0.625m > 0.5m）。
+    /// - 其余状态：按 lost 置位（等待期不用位置环，无行为影响）。
+    pub fn apply_rmc_speed_state(&mut self, pos: &mut crate::pos_boundary::PosBoundary, lost: bool) {
+        let rth = self.flight.state == FlightState::Rth;
+        pos.set_rth_mode(rth);
+        self.pos_hold.set_degraded(lost && !rth);
+    }
+
     pub fn state(&self) -> FlightState {
         self.flight.state
     }
@@ -456,7 +481,13 @@ impl<M: Mixer> ControlLoop<M> {
                 if self.pos_hold.target.is_some() && input.pos.is_some() {
                     pos_hold_active = true;
                     let pv = input.pos.unwrap();
-                    let (tp, tr) = self.pos_hold.update(pv, att.yaw, self.tilt_max);
+                    let (tp, tr) = self.pos_hold.update(
+                        pv,
+                        att.yaw,
+                        self.tilt_max,
+                        dt,
+                        crate::position::CFG_POS_VSP_LP_TAU_S,
+                    );
                     // 目标角（度）→ 折算成 Angle 模式杆量
                     self.att_ctrl.set_input(
                         eff_thr,
@@ -693,7 +724,21 @@ impl<M: Mixer> ControlLoop<M> {
                         } else {
                             self.hover_throttle_estimate(dt, a_vert)
                         };
-                        let (tp, tr) = self.pos_hold.update(pv, att.yaw, crate::config::CFG_RTH_TILT_MAX_DEG);
+                        let (tp, tr) = {
+                            // #79 复验六（产品阻塞 1）：返航中不降级——
+                            // 位置环正常增益、速度设定点直通（lp_tau_s=0）。
+                            // 进入返航当拍 apply_rmc_speed_state 仍按上一
+                            // 拍状态（LostLinkWait）置位降级，这里统一豁免
+                            // （set_degraded 同值不清低通状态）。
+                            self.pos_hold.set_degraded(false);
+                            self.pos_hold.update(
+                                pv,
+                                att.yaw,
+                                crate::config::CFG_RTH_TILT_MAX_DEG,
+                                dt,
+                                0.0,
+                            )
+                        };
                         // 目标角（度）→ 折算成 Angle 模式杆量，与 Flying
                         // 分支 pos_hold 接管路径同构
                         self.att_ctrl.set_input(
@@ -2024,6 +2069,52 @@ mod tests {
         // 开关开同样不影响返航目标
         c.apply_pos_hold_switch(true, Some(pos));
         assert!(c.pos_hold.target.is_some());
+    }
+
+    /// #79 复验六（产品阻塞 1）：RMC 速度失效降级的返航豁免——
+    /// Flying 定点保持降级；Rth 返航不降级（位置环正常增益、速度设
+    /// 定点直通）且位置边界切返航模式（速度反馈走返航专用差分路径）。
+    #[test]
+    fn rmc_speed_degraded_exempts_rth() {
+        let mut c = ControlLoop::new();
+        fly(&mut c);
+        let pos = crate::position::PosVel { x: 2.0, y: 0.0, vx: 0.0, vy: 0.0 };
+        let lost = TickInput {
+            sample: Some(level_sample()),
+            rc: fly_pose(),
+            remote_valid: false,
+            battery_raw: Some(bat_ok()),
+            tof_mm: None,
+            baro_asl_m: None,
+            pos: Some(pos),
+        };
+        let frames =
+            ((crate::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0
+                + crate::config::CFG_LOSTLINK_WAIT_SEC
+                + 0.1) / DT) as usize;
+        for _ in 0..frames {
+            let _ = c.step(lost, DT);
+        }
+        assert_eq!(c.state(), FlightState::Rth);
+        // 返航中 RMC 速度失效：不降级 + 位置边界返航模式开
+        let mut pb = crate::pos_boundary::PosBoundary::new(true);
+        c.apply_rmc_speed_state(&mut pb, true);
+        assert!(
+            !c.pos_hold.degraded,
+            "返航中不得进入降级模式（10s 返航标准）"
+        );
+        assert!(pb.rth_mode(), "返航中位置边界应切返航专用差分路径");
+        // 同一失效状态在 Flying 定点保持下降级生效
+        c.flight.state = FlightState::Flying;
+        c.apply_rmc_speed_state(&mut pb, true);
+        assert!(
+            c.pos_hold.degraded,
+            "Flying 定点保持 RMC 速度失效应降级"
+        );
+        assert!(!pb.rth_mode(), "退出返航后位置边界应切回定点路径");
+        // 速度恢复：降级清除
+        c.apply_rmc_speed_state(&mut pb, false);
+        assert!(!c.pos_hold.degraded);
     }
 
     /// #76：Flying 中开关语义与原固件一致——关=清目标；开=有定位时
