@@ -456,7 +456,13 @@ impl<M: Mixer> ControlLoop<M> {
                 if self.pos_hold.target.is_some() && input.pos.is_some() {
                     pos_hold_active = true;
                     let pv = input.pos.unwrap();
-                    let (tp, tr) = self.pos_hold.update(pv, att.yaw, self.tilt_max);
+                    let (tp, tr) = self.pos_hold.update(
+                        pv,
+                        att.yaw,
+                        self.tilt_max,
+                        dt,
+                        crate::position::CFG_POS_VSP_LP_TAU_S,
+                    );
                     // 目标角（度）→ 折算成 Angle 模式杆量
                     self.att_ctrl.set_input(
                         eff_thr,
@@ -693,7 +699,13 @@ impl<M: Mixer> ControlLoop<M> {
                         } else {
                             self.hover_throttle_estimate(dt, a_vert)
                         };
-                        let (tp, tr) = self.pos_hold.update(pv, att.yaw, crate::config::CFG_RTH_TILT_MAX_DEG);
+                        let (tp, tr) = self.pos_hold.update(
+                            pv,
+                            att.yaw,
+                            crate::config::CFG_RTH_TILT_MAX_DEG,
+                            dt,
+                            0.0,
+                        );
                         // 目标角（度）→ 折算成 Angle 模式杆量，与 Flying
                         // 分支 pos_hold 接管路径同构
                         self.att_ctrl.set_input(

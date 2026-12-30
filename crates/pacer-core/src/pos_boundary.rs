@@ -14,7 +14,7 @@
 use crate::gps::{GpsFix, HomePoint, local_pos_from_fix};
 use crate::math_util::clampf;
 use crate::position::PosVel;
-use crate::config::{CFG_RMC_LOST_DIFF_TAU_S, CFG_RMC_SPEED_FILTER_TAU_S, CFG_RMC_SPEED_TIMEOUT_S};
+use crate::config::{CFG_RMC_LOST_DIFF_TAU_S, CFG_RMC_SPEED_TIMEOUT_S};
 
 /// 位置样本状态（#37 口径；与 #16/#22 边界语义平行）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,15 +63,9 @@ pub struct PosBoundary {
     last_rmc_us: Option<u64>,
     /// #79 复验四：是否曾经收到过 RMC 速度。区分两条差分路径：
     /// 从未收到 RMC → 既有 EMA(k=2/3) 原路径（逐位不变）；曾收到但
-    /// 超时 → 产品指定的 0.6s 低通差分。
+    /// 超时 → 产品指定的低通差分（复验五追加：差分速度先限幅到
+    /// CFG_RMC_LOST_DIFF_V_MAX_MPS=±0.2m/s 再走 1.0s 低通）。
     rmc_ever_seen: bool,
-    /// #79 复验四：RMC 速度低通开关（默认**关**=push_speed 立即更新
-    /// 速度——产品第 1 条的字面要求）。开启后按
-    /// CFG_RMC_SPEED_FILTER_TAU_S（0.2s，产品明示许可）低通，仅
-    /// 「RMC 速度带测量误差」的评估场景使用（补充场景
-    /// gps_pos_hold_noise_speed 显式开启）；主场景/分拍场景仿真
-    /// RMC=真值速度，不需要滤波（滤波滞后会削弱相位裕度）。
-    speed_filter_on: bool,
 }
 
 impl PosBoundary {
@@ -85,7 +79,6 @@ impl PosBoundary {
             unhealthy_count: 0,
             last_rmc_us: None,
             rmc_ever_seen: false,
-            speed_filter_on: false,
         }
     }
 
@@ -130,12 +123,19 @@ impl PosBoundary {
         self.last_rmc_us
     }
 
-    /// #79 复验四：RMC 速度低通开关（默认关）。开启后 push_speed 按
-    /// CFG_RMC_SPEED_FILTER_TAU_S（0.2s）一阶低通——仅评估「RMC 速
-    /// 度带测量误差」的场景使用（真实 GPS 对地速度有 ±0.1m/s 量级
-    /// 噪声）。关闭时 push_speed 立即更新（产品第 1 条字面要求）。
-    pub fn set_speed_filter(&mut self, on: bool) {
-        self.speed_filter_on = on;
+    /// #79 复验五：RMC 速度是否已失效（曾收到过 RMC 速度，但距最后
+    /// 一条已超过 CFG_RMC_SPEED_TIMEOUT_S）。供上层把定点控制器切到
+    /// 降级模式（PosHoldCtrl::set_degraded）——降级时位置环增益缩放
+    /// CFG_POS_DEGRADED_GAIN_SCALE、差分限幅收紧（见 config.rs）。
+    /// 从未收到 RMC 的模块恒 false（走既有差分 EMA 路径，不降级）。
+    pub fn rmc_speed_lost(&self, now_us: u64) -> bool {
+        match self.last_rmc_us {
+            Some(t_us) => {
+                now_us.saturating_sub(t_us)
+                    > (CFG_RMC_SPEED_TIMEOUT_S * 1_000_000.0) as u64
+            }
+            None => false,
+        }
     }
 
     /// #79 复验四：喂入一条**新到达的 RMC 对地速度**（m/s）与航向
@@ -152,10 +152,10 @@ impl PosBoundary {
     ///   时按 RMC 活跃路径直接采用 fix 携带的速度（即最新 RMC）；
     /// - v < 0.1 m/s 置 0（悬停，course 静止时不可信）；航向缺失时
     ///   由调用方按 0.0 传入（take_new_rmc_speed 已兜底）；
-    /// - 速度低通仅在 set_speed_filter(true) 时启用（τ=
-    ///   CFG_RMC_SPEED_FILTER_TAU_S=0.2s，产品明示许可；按相邻两条
-    ///   RMC 实际帧距计算 alpha）。主场景仿真 RMC=真值速度、开关默
-    ///   认关：立即更新，逐位不受影响。
+    /// - **立即更新，无滤波**（#79 复验五产品第 3 条：删除只给评估
+    ///   场景用的 set_speed_filter 开关，固件/主场景/分拍/速度噪声
+    ///   场景走同一套速度处理；RMC 对地速度是独立测量，量级 ≤ 真实
+    ///   机体速度，不经过差分限幅）。
     pub fn push_speed(&mut self, speed_mps: f32, course_deg: f32, now_us: u64) {
         if !self.installed {
             return;
@@ -169,35 +169,12 @@ impl PosBoundary {
                 speed_mps * crate::math_util::sinf(rad),
             )
         };
-        // 低通系数先算（要用上一条 RMC 的时刻，须在刷新 last_rmc_us 前）
-        let filter_alpha = if self.speed_filter_on {
-            match self.last_rmc_us {
-                Some(prev_us) => {
-                    let dt = now_us.saturating_sub(prev_us) as f32 / 1_000_000.0;
-                    if dt > 0.0 && dt < 2.0 {
-                        dt / (CFG_RMC_SPEED_FILTER_TAU_S + dt)
-                    } else {
-                        1.0
-                    }
-                }
-                None => 1.0,
-            }
-        } else {
-            1.0
-        };
         self.rmc_ever_seen = true;
         self.last_rmc_us = Some(now_us);
         if let Some((pos, _)) = self.last_pos.as_mut() {
             // 只更新速度分量；位置坐标 x/y 与时间戳保持不变
-            if self.speed_filter_on {
-                // 低通（评估场景开关）
-                pos.vx += (target_vx - pos.vx) * filter_alpha;
-                pos.vy += (target_vy - pos.vy) * filter_alpha;
-            } else {
-                // 立即更新（默认；产品第 1 条）
-                pos.vx = target_vx;
-                pos.vy = target_vy;
-            }
+            pos.vx = target_vx;
+            pos.vy = target_vy;
         }
         // last_pos = None（RMC 先到、GGA 还没到）：只记状态，速度在
         // 随后的 push_fix 里按 RMC 活跃路径从 fix 采用（fix 即这条
@@ -272,6 +249,31 @@ impl PosBoundary {
                             }
                             None => None,
                         };
+                        // #79 复验五（产品阻塞 2）：RMC 超时回退差分时，
+                        // 差分速度再限幅到 CFG_RMC_LOST_DIFF_V_MAX_MPS
+                        // （±0.2 m/s）——每帧独立 ±1.5m 位置噪声的帧间
+                        // 差分折 ±7.5~15m/s 假速度，POS_DIFF_V_MAX_MPS=4
+                        // 只削尖峰、仍留 ±4m/s 等幅随机符号，仅 0.6s 低
+                        // 通时输出 std ~0.87m/s 灌进速度环（10°/(m/s)）
+                        // 打出 ~9° 随机倾角，产品复验五实测 5Hz 6/20、
+                        // 10Hz 8/20 超限（max 3.44/3.60m）。噪声差分远大
+                        // 于任何合理限幅（输出≈符号随机饱和方波、真实速
+                        // 度增益缩水 ~19 倍）——限幅取小值（±0.2）纯粹压
+                        // 噪声，真实漂移信息由上层降级模式（位置环增益
+                        // CFG_POS_DEGRADED_GAIN_SCALE）兜底。只作用于
+                        // 「曾收到 RMC 但超时」的回退分支；从未收到 RMC
+                        // 的既有路径与 RMC 活跃路径不变。
+                        let raw_v = if self.rmc_ever_seen {
+                            let lim = crate::config::CFG_RMC_LOST_DIFF_V_MAX_MPS;
+                            raw_v.map(|(vx, vy)| {
+                                (
+                                    clampf(vx, -lim, lim),
+                                    clampf(vy, -lim, lim),
+                                )
+                            })
+                        } else {
+                            raw_v
+                        };
                         // 帧距（差分路径滤波系数用；首帧无 last_frame）
                         let frame_dt = match self.last_frame {
                             Some(((_, _), pt_us)) => {
@@ -335,8 +337,11 @@ impl PosBoundary {
                             //      原 EMA k=2/3（等效 tau≈0.15s），既有场景
                             //      数值逐位不变；
                             //   b) 曾收到 RMC 但超时（#79 复验四第 2 条，产品
-                            //      指定）：更强的 0.6s 低通（alpha=dt/(τ+dt)
-                            //      按实际帧距计算）——压制随机符号差分噪声。
+                            //      指定）：更强的低通（τ=CFG_RMC_LOST_DIFF_
+                            //      TAU_S=1.0s，复验五按产品授权从 0.6s 加强；
+                            //      alpha=dt/(τ+dt) 按实际帧距计算）——压制
+                            //      随机符号差分噪声（限幅 ±0.5 后输出 std
+                            //      5Hz ~0.09 / 10Hz ~0.06 m/s）。
                             (None, Some((rvx, rvy)), Some((prev, _))) => {
                                 if self.rmc_ever_seen && frame_dt > 0.0 {
                                     let alpha =
@@ -553,15 +558,17 @@ mod tests {
         );
         // 速度字段缺失（只接 GGA 的模块）→ 回退差分路径：0.1s 北移
         // 0.2m（0.0000018° 纬度）→ 差分 vx=2.0。注意：此路径是
-        // 「RMC 超时回退」分支——先用 0.6s 低通（alpha=0.1/0.7≈0.143）：
-        // vx = 0 + 2.0×0.143 ≈ 0.286。从未收到 RMC 的模块走原 EMA
-        // （0.66），由 no_rmc_ever_keeps_legacy_ema 单测覆盖。
+        // 「RMC 超时回退」分支——复验五（产品阻塞 2）差分速度先限幅
+        // 到 CFG_RMC_LOST_DIFF_V_MAX_MPS=0.2，再用 1.0s 低通
+        // （alpha=0.1/1.1≈0.0909）：vx = 0 + 0.2×0.0909 ≈ 0.0182。
+        // 从未收到 RMC 的模块走原 EMA（0.66），由 no_rmc_ever_keeps_
+        // legacy_ema 单测覆盖。
         let f1 = fix(48.0000153, 11.0, true);
         b.push_fix(&f1, home(), 1_200_000);
         let p2 = b.take(1_200_000).expect("应有可用位置");
         assert!(
-            (p2.vx - 0.286).abs() < 0.1,
-            "RMC 历史存在时字段缺失应走 0.6s 低通差分（vx≈0.286），got {}",
+            (p2.vx - 0.0182).abs() < 0.01,
+            "RMC 历史存在时字段缺失应走限幅±0.2+1.0s 低通差分（vx≈0.0182），got {}",
             p2.vx
         );
     }
@@ -733,32 +740,50 @@ mod tests {
         );
     }
 
-    /// #79 复验四：速度低通开关（set_speed_filter）——关闭时 push_speed
-    /// 立即到位；开启时按 τ=0.2s 低通逐帧逼近（α=dt/(0.2+dt)）。
+    /// #79 复验五：push_speed 恒立即更新（删除只给评估场景用的低通
+    /// 开关，生产共用路径）——速度阶跃 2→4 后 0.2s 的下一帧 vy=4。
     #[test]
-    fn push_speed_filter_toggle_semantics() {
-        // 关（默认）：立即更新
+    fn push_speed_always_immediate_update() {
         let mut b = PosBoundary::new(true);
         let f0 = fix(48.0, 11.0, true);
         b.push_fix(&f0, home(), 1_000_000);
         b.push_speed(2.0, 90.0, 1_000_000);
         let p = b.take(1_000_000).expect("应有可用位置");
-        assert!((p.vy - 2.0).abs() < 1e-6, "默认应立即更新，got vy={}", p.vy);
-        // 开：低通逼近（α=0.2/(0.2+0.2)=0.5 @0.2s 帧距）
-        let mut b2 = PosBoundary::new(true);
-        let f1 = fix(48.0, 11.0, true);
-        b2.push_fix(&f1, home(), 1_000_000);
-        b2.set_speed_filter(true);
-        b2.push_speed(2.0, 90.0, 1_000_000); // 首条 α=1 → 直接到位
-        let p1 = b2.take(1_000_000).expect("应有可用位置");
-        assert!((p1.vy - 2.0).abs() < 1e-6, "首条低通不过滤，got vy={}", p1.vy);
-        // 速度阶跃 2→4：0.2s 后 vy = 2 + (4-2)×0.5 = 3（低通中点）
-        b2.push_speed(4.0, 90.0, 1_200_000);
-        let p2 = b2.take(1_200_000).expect("应有可用位置");
+        assert!((p.vy - 2.0).abs() < 1e-6, "应立即更新，got vy={}", p.vy);
+        // 速度阶跃 2→4：0.2s 后 vy=4（立即，无低通残留）
+        b.push_speed(4.0, 90.0, 1_200_000);
+        let p2 = b.take(1_200_000).expect("应有可用位置");
         assert!(
-            (p2.vy - 3.0).abs() < 1e-3,
-            "低通开启时 0.2s 帧距 α=0.5，vy 应=3.0，got {}",
+            (p2.vy - 4.0).abs() < 1e-6,
+            "删除开关后应恒立即更新，vy 应=4.0，got {}",
             p2.vy
+        );
+    }
+
+    /// #79 复验五（产品阻塞 2）：RMC 超时回退差分时，差分速度先限幅
+    /// 到 CFG_RMC_LOST_DIFF_V_MAX_MPS=0.2 再走 1.0s 低通——位置噪声
+    /// 跳变 1.5m/0.1s 折 15m/s 假速度，POS_DIFF_V_MAX_MPS=4 限幅后仍
+    /// 是 ±4，回退分支再限到 ±0.2。
+    #[test]
+    fn rmc_timeout_diff_speed_clamped_before_lowpass() {
+        let mut b = PosBoundary::new(true);
+        // 建立 RMC 活跃态（push_speed），首帧位置
+        let mut f0 = fix(48.0, 11.0, true);
+        f0.speed_mps = Some(0.0);
+        f0.course_deg = Some(0.0);
+        b.push_speed(0.0, 0.0, 0);
+        b.push_fix(&f0, home(), 0);
+        // 2s 后 RMC 已超时（CFG_RMC_SPEED_TIMEOUT_S=1.0），坐标跳 15m
+        // → 差分 75m/s → POS_DIFF 限 4 → 回退分支再限 0.2
+        let mut f1 = fix(48.000135, 11.0, true);
+        f1.speed_mps = Some(0.0);
+        f1.course_deg = Some(0.0);
+        b.push_fix(&f1, home(), 2_000_000);
+        let p = b.take(2_000_000).expect("应有可用位置");
+        assert!(
+            p.vx.abs() <= 0.2 + 1e-4,
+            "RMC 超时回退差分应限幅 ±0.2，got vx={}",
+            p.vx
         );
     }
 

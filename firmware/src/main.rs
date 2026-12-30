@@ -3825,6 +3825,12 @@ mod app {
         // 点目标不受手动开关影响**——旧实现 pos_hold_on=false（默认）
         // 时每拍 disengage，把返航刚锁定的原点目标清掉，飞机显示返航
         // 却飞不回去（#76 缺陷）。
+        // #79 复验五：RMC 速度失效（曾收到 RMC 但超 1s 无新速度）→
+        // 定点控制器切降级模式（位置环增益缩放 CFG_POS_DEGRADED_
+        // GAIN_SCALE）；恢复/从未收到 RMC 时保持正常模式。与仿真
+        // Rig::tick 同一实现。
+        ctrl.pos_hold
+            .set_degraded(pos.rmc_speed_lost(now_us));
         ctrl.apply_pos_hold_switch(pos_hold_on, pos.take(now_us));
         let out = ctrl.step(
             TickInput {
