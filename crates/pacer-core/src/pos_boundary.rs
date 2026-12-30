@@ -179,7 +179,7 @@ impl PosBoundary {
         let a = accel.unwrap();
         // 机体加速度去重力（按姿态估计的小角投影，与 synth_sample 的
         // 重力投影互逆）：ah_b ≈ accel.xy + G·(sin p, −sin r·cos p)
-        let (sr, cr) = (sinf(deg2rad(roll_deg)), cosf(deg2rad(roll_deg)));
+        let sr = sinf(deg2rad(roll_deg));
         let (sp_, cp) = (sinf(deg2rad(pitch_deg)), cosf(deg2rad(pitch_deg)));
         let g = crate::altitude::G;
         let ah_bx = a.x + g * sp_;
@@ -251,27 +251,8 @@ impl PosBoundary {
     ///   局部坐标无意义，不得编造位置）；
     /// - fix 有效 + 家点在 → 局部平面坐标 Fresh。
     pub fn push_fix(&mut self, fix: &GpsFix, home: Option<HomePoint>, now_us: u64) -> PosStatus {
-        // 无 IMU 通道的既有调用点（单测/旧链路）：估计器拿不到加速度
-        // → vest_acc 低通状态保持、积分停摆，回退分支退化为「位置
-        // innovation 校正 + 冻结速度」——仅单测速度语义使用；固件与
-        // 仿真走 push_fix_with_imu（每拍 tick_imu 积分）。
-        self.push_fix_with_imu(fix, home, now_us, 0.0, 0.0, 0.0, Vec3::ZERO)
-    }
-
-    /// #79 复验五：带 IMU 通道的定位喂入（固件/仿真同一链路）。
-    /// `roll_deg`/`pitch_deg`/`yaw_deg` 为姿态估计，`accel` 为本拍机
-    /// 体加速度（含重力）。帧沿做一次估计器位置校正（innovation），
-    /// 帧间积分由 tick_imu 每拍推进。
-    pub fn push_fix_with_imu(
-        &mut self,
-        fix: &GpsFix,
-        home: Option<HomePoint>,
-        now_us: u64,
-        roll_deg: f32,
-        pitch_deg: f32,
-        yaw_deg: f32,
-        accel: Vec3,
-    ) -> PosStatus {
+        // 帧沿校正不需要 IMU（积分在 tick_imu 每拍推进）——固件/仿真
+        // 同一签名；估计器的 IMU 通道只在 tick_imu。
         if !self.installed {
             self.last_status = PosStatus::NotInstalled;
             return self.last_status;

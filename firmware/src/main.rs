@@ -3799,21 +3799,7 @@ mod app {
         match gps.status() {
             pacer_core::gps_boundary::GpsStatus::Fresh => {
                 if let Some(fix) = gps.take() {
-                    // #79 复验五：带 IMU 通道的定位喂入（帧沿估计器位置
-                    // 校正用；姿态/加速度与控制层同源）
-                    let att = ctrl.attitude();
-                    let accel = sample
-                        .map(|s| s.accel)
-                        .unwrap_or(pacer_core::imu_types::Vec3::ZERO);
-                    pos.push_fix_with_imu(
-                        fix,
-                        gps.home(),
-                        now_us,
-                        att.roll,
-                        att.pitch,
-                        att.yaw,
-                        accel,
-                    );
+                    pos.push_fix(fix, gps.home(), now_us);
                 }
                 // #79 复验四：本批解析出了新 RMC 对地速度 → 立即更新
                 // 速度反馈（真实串口逐字节到达，GGA 与 RMC 常分属不同
@@ -3835,8 +3821,8 @@ mod app {
         // #79 复验五：互补速度估计器的每拍积分（固件/仿真同一链路）。
         // 仅在「曾收到 RMC 速度且已超时」的回退工况推进；姿态/加速度
         // 与控制层同源（ESKF 估计 + 本拍 IMU 样本，丢帧拍跳过积分）。
-        // 必须在 push_fix 之后调用：帧沿校正（push_fix_with_imu）先
-        // 锚定测量位置，帧间积分由本方法推进。
+        // 必须在 push_fix 之后调用：帧沿校正（push_fix）先锚定测量
+        // 位置，帧间积分由本方法推进。
         {
             let att = ctrl.attitude();
             pos.tick_imu(

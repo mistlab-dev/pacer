@@ -790,22 +790,7 @@ impl Rig {
                 match self.gps_boundary.status() {
                     pacer_core::gps_boundary::GpsStatus::Fresh => {
                         if let Some(fix) = self.gps_boundary.take() {
-                            // #79 复验五：带 IMU 通道的定位喂入（帧沿估
-                            // 计器位置校正用；姿态/加速度与控制层同源
-                            // ——与固件 main.rs 同一链路）
-                            let att = self.ctrl.attitude();
-                            let accel = sample
-                                .map(|s| s.accel)
-                                .unwrap_or(pacer_core::imu_types::Vec3::ZERO);
-                            self.pos_boundary.push_fix_with_imu(
-                                fix,
-                                self.gps_boundary.home(),
-                                now_us,
-                                att.roll,
-                                att.pitch,
-                                att.yaw,
-                                accel,
-                            );
+                            self.pos_boundary.push_fix(fix, self.gps_boundary.home(), now_us);
                         }
                         // #79 复验四：本批有新 RMC 速度 → 立即更新速度
                         // 反馈（与固件 main.rs 同一链路；push_speed 只
