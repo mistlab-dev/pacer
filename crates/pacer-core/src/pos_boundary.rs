@@ -17,6 +17,7 @@ use crate::math_util::{clampf, cosf, deg2rad, sinf};
 use crate::position::PosVel;
 use crate::config::{
     CFG_CONTROL_DT, CFG_RMC_SPEED_TIMEOUT_S, CFG_VEST_ACC_TAU_S, CFG_VEST_CORR_GAIN,
+    CFG_VEST_OUT_TAU_S,
 };
 
 /// 位置样本状态（#37 口径；与 #16/#22 边界语义平行）
@@ -75,6 +76,13 @@ pub struct PosBoundary {
     /// 帧沿校正）。悬停 ESKF 姿态精度 ~0.05°（osc_probe 实测）→ 重
     /// 力泄漏 ~0.007 m/s²，12s 积分漂移 ~0.08 m/s，位置校正可压住。
     vest: (f32, f32),
+    /// 估计器输出的低通副本（世界系 vx/vy m/s）：帧沿位置校正每帧
+    /// 注入 ±K×1.5m≈±0.45 m/s 的校正噪声（稳态 std ~0.18 m/s → 速
+    /// 度环倾角抖动 ~1.8°，CI 实测回退闭环仍有 3~7/20 超限），输出
+    /// 低通（CFG_VEST_OUT_TAU_S）后残差 ~0.01 m/s（倾角 <0.1°）；
+    /// 真实速度响应延迟 ~0.5s，阻尼仍存在（悬停漂移是慢过程，位置
+    /// 环 P 项主导拉回）。
+    vest_out: (f32, f32),
     /// 估计器帧沿锚定的测量位置（innovation 校正基准）
     vest_pos: (f32, f32),
     /// 世界系水平加速度低通状态（m/s²）
@@ -93,6 +101,7 @@ impl PosBoundary {
             last_rmc_us: None,
             rmc_ever_seen: false,
             vest: (0.0, 0.0),
+            vest_out: (0.0, 0.0),
             vest_pos: (0.0, 0.0),
             vest_acc: (0.0, 0.0),
         }
@@ -115,6 +124,7 @@ impl PosBoundary {
         self.last_rmc_us = None;
         self.rmc_ever_seen = false;
         self.vest = (0.0, 0.0);
+        self.vest_out = (0.0, 0.0);
         self.vest_pos = (0.0, 0.0);
         self.vest_acc = (0.0, 0.0);
     }
@@ -196,6 +206,11 @@ impl PosBoundary {
         self.vest_acc = (ax_s, ay_s);
         let (vx0, vy0) = self.vest;
         self.vest = (vx0 + ax_s * CFG_CONTROL_DT, vy0 + ay_s * CFG_CONTROL_DT);
+        // 输出低通：帧沿校正噪声（±0.45 m/s/帧）被压制到 ~0.01 m/s
+        let alpha_o = CFG_CONTROL_DT / (CFG_VEST_OUT_TAU_S + CFG_CONTROL_DT);
+        let (ox0, oy0) = self.vest_out;
+        self.vest_out = (ox0 + (self.vest.0 - ox0) * alpha_o,
+                         oy0 + (self.vest.1 - oy0) * alpha_o);
     }
 
     /// #79 复验四：喂入一条**新到达的 RMC 对地速度**（m/s）与航向
@@ -229,8 +244,10 @@ impl PosBoundary {
         };
         self.rmc_ever_seen = true;
         self.last_rmc_us = Some(now_us);
-        // 估计器同步到 RMC 速度（RMC 活跃期估计器不积分，状态跟随）
+        // 估计器同步到 RMC 速度（RMC 活跃期估计器不积分，状态跟随；
+        // 输出低通副本同步——RMC 速度本身无校正噪声）
         self.vest = (target_vx, target_vy);
+        self.vest_out = (target_vx, target_vy);
         if let Some((pos, _)) = self.last_pos.as_mut() {
             // 只更新速度分量；位置坐标 x/y 与时间戳保持不变
             pos.vx = target_vx;
@@ -400,10 +417,11 @@ impl PosBoundary {
                                     let vx1 = vx0 + CFG_VEST_CORR_GAIN * (lp.x - pred_x);
                                     let vy1 = vy0 + CFG_VEST_CORR_GAIN * (lp.y - pred_y);
                                     self.vest = (vx1, vy1);
+                                    // 输出用低通副本（帧沿校正噪声被压制）
                                     // 无 IMU 通道（accel 恒零）时积分停摆，
                                     // 估计器退化为「校正后冻结」——仍优于
                                     // 噪声主导的差分（速度不再随机游走）
-                                    (self.vest.0, self.vest.1)
+                                    (self.vest_out.0, self.vest_out.1)
                                 } else {
                                     // EMA 平滑差分量化抖动：k 取 2/3（等效
                                     // tau≈0.15s）——太慢的平滑给速度环引入
