@@ -121,16 +121,22 @@ impl PosHoldCtrl {
          * 假设定点 → ±15° 倾角抖动）在此大幅对消；真实位置误差慢变，
          * 几乎无衰减。update() 恒由固定 400Hz 控制拍调用，dt 取
          * CFG_CONTROL_DT（位置环没有变步长路径）。
-         * 冷启动直通：engage/disengage 把低通状态清零，状态恰为
-         * (0,0) 时本拍设定点直接写入（不从 0 爬升）——返航切入时
-         * 设定点本就是限幅满值 2.0 m/s，从 0 爬升会白丢 ~0.5s 起步
-         * 行程（CI 实测 rth_boundary_full 10s 末 0.54m 超标的成因之
-         * 一）；定点锁定时刻的一次性噪声跳变在 ~τ 内衰减，不影响末
-         * 2s 统计窗。 */
+         * 两个直通旁路（平滑只对「未饱和的噪声抖动段」有价值）：
+         * - 冷启动：engage/disengage 把低通状态清零，状态恰为 (0,0)
+         *   时本拍设定点直接写入——返航切入时设定点本就是限幅满值，
+         *   从 0 爬升会白丢 ~0.5s 起步行程（CI 实测 rth_boundary_full
+         *   10s 末超标的成因之一）；定点锁定时刻的一次性噪声跳变在
+         *   ~τ 内衰减，不影响末 2s 统计窗。
+         * - 设定点饱和：|vsp| 已达 CFG_POS_VEL_MAX_MPS（位置误差
+         *   ≥2m，返航/大误差拉回段）时限幅已削掉全部细节，平滑只剩
+         *   纯滞后——直通保持满速拉回（CI 实测 τ=0.6 全程平滑时
+         *   rth_boundary_full 收敛尾巴变慢、10s 末 0.75m）。误差回到
+         *   2m 以内（定点保持的噪声工况）后平滑照常生效。 */
         let (sx0, sy0) = self.vsp_smooth.get();
+        let vsp_lim = sqrtf(vsp_x * vsp_x + vsp_y * vsp_y);
         let vsx_s;
         let vsy_s;
-        if sx0 == 0.0 && sy0 == 0.0 {
+        if (sx0 == 0.0 && sy0 == 0.0) || vsp_lim >= CFG_POS_VEL_MAX_MPS - 1e-6 {
             vsx_s = vsp_x;
             vsy_s = vsp_y;
         } else {

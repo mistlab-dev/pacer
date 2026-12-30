@@ -3855,7 +3855,7 @@ pub fn gps_pos_hold_noise_rmc_lost() -> Report {
         name: "gps_pos_hold_noise_rmc_lost",
         ok: ok_all,
         detail: format!(
-            "RMC 停发后的噪声 GPS 定点保持（位置噪声同主场景 ±1.5m、同 20 种子；前 30 周期 GGA+RMC、之后只发有效 GGA；超时回退=差分限幅±0.3m/s+1.5s低通+速度设定点低通）。{}",
+            "RMC 停发后的噪声 GPS 定点保持（位置噪声同主场景 ±1.5m、同 20 种子；前 30 周期 GGA+RMC、之后只发有效 GGA；超时回退=差分限幅±0.1m/s+1.5s低通+速度设定点低通）。{}",
             out
         ),
         frames: Vec::new(),
