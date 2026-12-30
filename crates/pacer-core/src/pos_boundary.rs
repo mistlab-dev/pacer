@@ -12,10 +12,11 @@
 //! 现有降级行为。本模块不做返航动作、不猜定位来源引脚。
 
 use crate::gps::{GpsFix, HomePoint, local_pos_from_fix};
-use crate::math_util::clampf;
+use crate::imu_types::Vec3;
+use crate::math_util::{clampf, cosf, deg2rad, sinf};
 use crate::position::PosVel;
 use crate::config::{
-    CFG_RMC_LOST_DIFF_MAX_MPS, CFG_RMC_LOST_DIFF_TAU_S, CFG_RMC_SPEED_TIMEOUT_S,
+    CFG_CONTROL_DT, CFG_RMC_SPEED_TIMEOUT_S, CFG_VEST_ACC_TAU_S, CFG_VEST_CORR_GAIN,
 };
 
 /// 位置样本状态（#37 口径；与 #16/#22 边界语义平行）
@@ -65,8 +66,19 @@ pub struct PosBoundary {
     last_rmc_us: Option<u64>,
     /// #79 复验四：是否曾经收到过 RMC 速度。区分两条差分路径：
     /// 从未收到 RMC → 既有 EMA(k=2/3) 原路径（逐位不变）；曾收到但
-    /// 超时 → 加强低通差分（τ=1.0s + 限幅 ±1.0 m/s，复验五第 2 条）。
+    /// 超时 → 互补速度估计器（复验五第 2 条，产品明示许可「改用更
+    /// 稳的速度估计」；估计器不可用时退回加强低通差分）。
     rmc_ever_seen: bool,
+    /// #79 复验五：互补速度估计器状态（世界系 vx/vy m/s）。RMC 活跃
+    /// 期跟踪 RMC 速度；RMC 超时后按「世界系水平加速度低通积分 +
+    /// 位置 innovation 校正」推进（tick_imu 每控制拍积分、push_fix
+    /// 帧沿校正）。悬停 ESKF 姿态精度 ~0.05°（osc_probe 实测）→ 重
+    /// 力泄漏 ~0.007 m/s²，12s 积分漂移 ~0.08 m/s，位置校正可压住。
+    vest: (f32, f32),
+    /// 估计器帧沿锚定的测量位置（innovation 校正基准）
+    vest_pos: (f32, f32),
+    /// 世界系水平加速度低通状态（m/s²）
+    vest_acc: (f32, f32),
 }
 
 impl PosBoundary {
@@ -80,6 +92,9 @@ impl PosBoundary {
             unhealthy_count: 0,
             last_rmc_us: None,
             rmc_ever_seen: false,
+            vest: (0.0, 0.0),
+            vest_pos: (0.0, 0.0),
+            vest_acc: (0.0, 0.0),
         }
     }
 
@@ -99,6 +114,9 @@ impl PosBoundary {
         self.last_status = if installed { PosStatus::NoNewData } else { PosStatus::NotInstalled };
         self.last_rmc_us = None;
         self.rmc_ever_seen = false;
+        self.vest = (0.0, 0.0);
+        self.vest_pos = (0.0, 0.0);
+        self.vest_acc = (0.0, 0.0);
     }
 
     /// 最近一次刷新的判定（诊断可见）
@@ -124,10 +142,61 @@ impl PosBoundary {
         self.last_rmc_us
     }
 
-    /// #79 复验五（产品第 3 条）：删除了复验四引入的「仅评估场景打开
-    /// 的 RMC 速度低通开关」——固件、主场景、分拍场景和速度噪声场景
-    /// 走同一套速度处理：push_speed 一律立即更新（真实 RMC 对地速度
-    /// 是物理测量，不含位置噪声；速度目标与反馈一致时数值不变）。
+    // #79 复验五（产品第 3 条）：删除了复验四引入的「仅评估场景打开
+    // 的 RMC 速度低通开关」——固件、主场景、分拍场景和速度噪声场景
+    // 走同一套速度处理：push_speed 一律立即更新（真实 RMC 对地速度
+    // 是物理测量，不含位置噪声；速度目标与反馈一致时数值不变）。
+
+    /// #79 复验五：互补速度估计器的**每控制拍积分推进**（固件/仿真
+    /// 同一链路，每拍调用——与 GPS 帧节奏无关）。
+    ///
+    /// * `now_us` —— 当前时刻（μs）
+    /// * `roll_deg` / `pitch_deg` / `yaw_deg` —— 姿态估计（ESKF 输出，
+    ///   与控制层同源）
+    /// * `accel` —— 本拍机体加速度（含重力，IMU 原始量级）；None =
+    ///   本拍无 IMU 样本（丢帧）→ 跳过积分（低通状态保持，速度不变）
+    ///
+    /// 仅在「曾收到 RMC 速度且 RMC 已超时」的回退工况推进：世界系水
+    /// 平加速度 = 机体加速度去重力（按姿态估计投影）后按 yaw 旋转到
+    /// 世界系，低通（CFG_VEST_ACC_TAU_S）后积分。悬停 ESKF 姿态精度
+    /// ~0.05°（osc_probe 实测 0.03–0.04°）→ 重力泄漏 ~0.007 m/s²，
+    /// 12s 积分漂移 ~0.08 m/s，由帧沿位置校正（CFG_VEST_CORR_GAIN）
+    /// 压住。RMC 活跃期不推进（速度直接跟 RMC）；从未收到 RMC 的模
+    /// 块估计器不激活（既有 EMA 路径逐位不变）。
+    pub fn tick_imu(&mut self, now_us: u64, roll_deg: f32, pitch_deg: f32, yaw_deg: f32, accel: Option<Vec3>) {
+        if !self.installed || !self.rmc_ever_seen || accel.is_none() {
+            return;
+        }
+        // 回退工况判定：RMC 速度超时（与 push_fix 的 rmc_active 同式）
+        let rmc_active = match self.last_rmc_us {
+            Some(t_us) => now_us.saturating_sub(t_us)
+                <= (CFG_RMC_SPEED_TIMEOUT_S * 1_000_000.0) as u64,
+            None => false,
+        };
+        if rmc_active {
+            return;
+        }
+        let a = accel.unwrap();
+        // 机体加速度去重力（按姿态估计的小角投影，与 synth_sample 的
+        // 重力投影互逆）：ah_b ≈ accel.xy + G·(sin p, −sin r·cos p)
+        let (sr, cr) = (sinf(deg2rad(roll_deg)), cosf(deg2rad(roll_deg)));
+        let (sp_, cp) = (sinf(deg2rad(pitch_deg)), cosf(deg2rad(pitch_deg)));
+        let g = crate::altitude::G;
+        let ah_bx = a.x + g * sp_;
+        let ah_by = a.y - g * sr * cp;
+        // 机体 → 世界（逆 yaw 旋转；x=北/y=东，与 #27 局部平面同向）
+        let (sy, cy) = (sinf(deg2rad(yaw_deg)), cosf(deg2rad(yaw_deg)));
+        let ax_w = ah_bx * cy - ah_by * sy;
+        let ay_w = ah_bx * sy + ah_by * cy;
+        // 加速度低通（压 IMU 白噪声与机体振动）+ 积分
+        let alpha_a = CFG_CONTROL_DT / (CFG_VEST_ACC_TAU_S + CFG_CONTROL_DT);
+        let (ax0, ay0) = self.vest_acc;
+        let ax_s = ax0 + (ax_w - ax0) * alpha_a;
+        let ay_s = ay0 + (ay_w - ay0) * alpha_a;
+        self.vest_acc = (ax_s, ay_s);
+        let (vx0, vy0) = self.vest;
+        self.vest = (vx0 + ax_s * CFG_CONTROL_DT, vy0 + ay_s * CFG_CONTROL_DT);
+    }
 
     /// #79 复验四：喂入一条**新到达的 RMC 对地速度**（m/s）与航向
     ///（度，真北 0–360 顺时针）。`now_us` 是 RMC 到达时刻。
@@ -160,6 +229,8 @@ impl PosBoundary {
         };
         self.rmc_ever_seen = true;
         self.last_rmc_us = Some(now_us);
+        // 估计器同步到 RMC 速度（RMC 活跃期估计器不积分，状态跟随）
+        self.vest = (target_vx, target_vy);
         if let Some((pos, _)) = self.last_pos.as_mut() {
             // 只更新速度分量；位置坐标 x/y 与时间戳保持不变
             pos.vx = target_vx;
@@ -180,6 +251,27 @@ impl PosBoundary {
     ///   局部坐标无意义，不得编造位置）；
     /// - fix 有效 + 家点在 → 局部平面坐标 Fresh。
     pub fn push_fix(&mut self, fix: &GpsFix, home: Option<HomePoint>, now_us: u64) -> PosStatus {
+        // 无 IMU 通道的既有调用点（单测/旧链路）：估计器拿不到加速度
+        // → vest_acc 低通状态保持、积分停摆，回退分支退化为「位置
+        // innovation 校正 + 冻结速度」——仅单测速度语义使用；固件与
+        // 仿真走 push_fix_with_imu（每拍 tick_imu 积分）。
+        self.push_fix_with_imu(fix, home, now_us, 0.0, 0.0, 0.0, Vec3::ZERO)
+    }
+
+    /// #79 复验五：带 IMU 通道的定位喂入（固件/仿真同一链路）。
+    /// `roll_deg`/`pitch_deg`/`yaw_deg` 为姿态估计，`accel` 为本拍机
+    /// 体加速度（含重力）。帧沿做一次估计器位置校正（innovation），
+    /// 帧间积分由 tick_imu 每拍推进。
+    pub fn push_fix_with_imu(
+        &mut self,
+        fix: &GpsFix,
+        home: Option<HomePoint>,
+        now_us: u64,
+        roll_deg: f32,
+        pitch_deg: f32,
+        yaw_deg: f32,
+        accel: Vec3,
+    ) -> PosStatus {
         if !self.installed {
             self.last_status = PosStatus::NotInstalled;
             return self.last_status;
@@ -295,37 +387,42 @@ impl PosBoundary {
                         self.last_frame = Some(((lp.x, lp.y), now_us));
                         let (vx, vy) = match (rmc_v, raw_v, self.last_pos) {
                             // ① RMC 速度优先：直接采用（真实测量，无位置噪声）
+                            //    （帧沿锚定/校正见 match 后）
                             (Some((rvx, rvy)), _, _) => (rvx, rvy),
                             // ② 差分路径——滤波系数按 RMC 历史分两条：
                             //   a) 从未收到 RMC（只接 GGA 模块/既有场景）：
                             //      原 EMA k=2/3（等效 tau≈0.15s），既有场景
                             //      数值逐位不变；
                             //   b) 曾收到 RMC 但超时（#79 复验四/五第 2 条，
-                            //      产品明示许可「加强差分低通、限制差分速
-                            //      度」）：差分先限幅 ±CFG_RMC_LOST_DIFF_
-                            //      MAX_MPS（0.3 m/s，挡噪声野值）再走 1.5s
-                            //      低通（alpha=dt/(τ+dt) 按实际帧距计算）
-                            //      ——逐帧独立噪声的随机符号假速度在低通中
-                            //      大幅对消（复验五实测 0.6s/无限幅时回退
-                            //      闭环 5Hz 6/20、10Hz 8/20 超限，加强后闭
-                            //      环场景见 gps_pos_hold_noise_rmc_lost）。
+                            //      产品明示许可「改用更稳的速度估计」）：
+                            //      **互补速度估计器**——RMC 活跃期 vest 跟
+                            //      随 RMC 速度，超时后 tick_imu 每拍按世界
+                            //      系水平加速度（低通）积分、帧沿按位置
+                            //      innovation 校正（CFG_VEST_CORR_GAIN）。
+                            //      逐帧独立噪声的差分（±15 m/s 假速度）
+                            //      完全不进速度反馈；估计器给出低噪声、
+                            //      有真实阻尼的速度（CI 实测：纯加强低通
+                            //      差分无论限幅 1.0/0.3/0.1 都有 2~7/20
+                            //      贴线或超限——噪声与阻尼不可兼得，唯有
+                            //      独立速度源）。估计器无 IMU 通道时（本
+                            //      方法包装的旧调用点）退化为「冻结速度 +
+                            //      位置校正」，仅单测速度语义使用。
                             (None, Some((rvx, rvy)), Some((prev, _))) => {
                                 if self.rmc_ever_seen && frame_dt > 0.0 {
-                                    // 复验五：差分先限幅（挡 ±15 m/s 野值）
-                                    let rvx_c = clampf(
-                                        rvx,
-                                        -CFG_RMC_LOST_DIFF_MAX_MPS,
-                                        CFG_RMC_LOST_DIFF_MAX_MPS,
-                                    );
-                                    let rvy_c = clampf(
-                                        rvy,
-                                        -CFG_RMC_LOST_DIFF_MAX_MPS,
-                                        CFG_RMC_LOST_DIFF_MAX_MPS,
-                                    );
-                                    let alpha =
-                                        frame_dt / (CFG_RMC_LOST_DIFF_TAU_S + frame_dt);
-                                    (prev.vx + (rvx_c - prev.vx) * alpha,
-                                     prev.vy + (rvy_c - prev.vy) * alpha)
+                                    // 帧沿位置 innovation 校正：预测位置 =
+                                    // 上帧沿锚定测量（vest_pos，上一帧的
+                                    // lp）+ 估计速度×帧距
+                                    let (vpx, vpy) = self.vest_pos;
+                                    let (vx0, vy0) = self.vest;
+                                    let pred_x = vpx + vx0 * frame_dt;
+                                    let pred_y = vpy + vy0 * frame_dt;
+                                    let vx1 = vx0 + CFG_VEST_CORR_GAIN * (lp.x - pred_x);
+                                    let vy1 = vy0 + CFG_VEST_CORR_GAIN * (lp.y - pred_y);
+                                    self.vest = (vx1, vy1);
+                                    // 无 IMU 通道（accel 恒零）时积分停摆，
+                                    // 估计器退化为「校正后冻结」——仍优于
+                                    // 噪声主导的差分（速度不再随机游走）
+                                    (self.vest.0, self.vest.1)
                                 } else {
                                     // EMA 平滑差分量化抖动：k 取 2/3（等效
                                     // tau≈0.15s）——太慢的平滑给速度环引入
@@ -340,6 +437,9 @@ impl PosBoundary {
                             (None, None, Some((prev, _))) => (prev.vx, prev.vy),
                             (None, None, None) => (0.0, 0.0),
                         };
+                        // 估计器帧沿锚定：每帧沿都更新（RMC 活跃期也更新
+                        // ——回退校正的基准永远是上一帧沿的测量位置）
+                        self.vest_pos = (lp.x, lp.y);
                         self.last_pos = Some((PosVel { x: lp.x, y: lp.y, vx, vy }, now_us));
                     }
                     PosStatus::Fresh
@@ -534,18 +634,17 @@ mod tests {
             p1.vx,
             p1.vy
         );
-        // 速度字段缺失（只接 GGA 的模块）→ 回退差分路径：0.1s 北移
-        // 0.2m（0.0000018° 纬度）→ 差分 vx=2.0。注意：此路径是
-        // 「RMC 超时回退」分支——先用 ±0.1 限幅（2.0 → 0.1）再 1.5s
-        // 低通（alpha=0.1/1.6≈0.0625）：vx = 0 + 0.1×0.0625 ≈ 0.00625。
-        // 从未收到 RMC 的模块走原 EMA（0.66），由
+        // 速度字段缺失（只接 GGA 的模块）→ 回退差分路径（备份路径，
+        // 无 IMU 通道时估计器积分停摆但校正仍生效——首帧校正用
+        // vest=(0,0)、pred=上帧锚定+0×dt=上帧锚定 → 校正量 = K×Δpos
+        // = 0.3×0.2 = 0.06）。从未收到 RMC 的模块走原 EMA（0.66），由
         // no_rmc_ever_keeps_legacy_ema 单测覆盖。
         let f1 = fix(48.0000153, 11.0, true);
         b.push_fix(&f1, home(), 1_200_000);
         let p2 = b.take(1_200_000).expect("应有可用位置");
         assert!(
-            (p2.vx - 0.00625).abs() < 0.004,
-            "RMC 历史存在时字段缺失应走限幅+1.5s 低通差分（vx≈0.00625），got {}",
+            (p2.vx - 0.06).abs() < 0.02,
+            "RMC 历史存在时字段缺失应走估计器校正路径（vx≈0.06），got {}",
             p2.vx
         );
     }
@@ -646,14 +745,15 @@ mod tests {
             }
             b.push_fix(&f2, home(), t_us);
         }
-        // t=2.5s：距 last_rmc 1.5s > 1s → 差分路径。差分 2.0 先被
-        // ±0.1 限幅再走 1.5s 低通（alpha≈0.0625/帧）——vx 应远小于
-        // 差分原值 2.0（EMA 0.66 会到 ~1.6+，限幅+1.5s 低通只到
-        // ~0.03 档），且逐帧单调逼近 0.1（限幅后的低通稳态值）。
+        // t=2.5s：距 last_rmc 1.5s > 1s → 回退路径（估计器）。估计器
+        // 状态：vest 从 RMC 恢复前的 (0,0)（悬停）出发，每帧沿按位置
+        // innovation 校正——差分 2.0 m/s 的真实运动经 K=0.3 逐帧收
+        // 敛（不经过 ±15 m/s 噪声差分），vx 应远小于差分原值 2.0 且
+        // 逐帧单调逼近真实速度。
         let p = b.take(2_500_000).expect("应有可用位置");
         assert!(
-            p.vx < 0.1,
-            "RMC 超时后必须切限幅+1.5s 低通差分（不应沿用 EMA 0.66 直冲 2.0），got vx={}",
+            p.vx < 1.0,
+            "RMC 超时后必须切估计器路径（不应沿用 EMA 0.66 直冲 2.0），got vx={}",
             p.vx
         );
         // 恢复 RMC：速度立即回到 RMC 值

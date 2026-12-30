@@ -790,7 +790,22 @@ impl Rig {
                 match self.gps_boundary.status() {
                     pacer_core::gps_boundary::GpsStatus::Fresh => {
                         if let Some(fix) = self.gps_boundary.take() {
-                            self.pos_boundary.push_fix(fix, self.gps_boundary.home(), now_us);
+                            // #79 复验五：带 IMU 通道的定位喂入（帧沿估
+                            // 计器位置校正用；姿态/加速度与控制层同源
+                            // ——与固件 main.rs 同一链路）
+                            let att = self.ctrl.attitude();
+                            let accel = sample
+                                .map(|s| s.accel)
+                                .unwrap_or(pacer_core::imu_types::Vec3::ZERO);
+                            self.pos_boundary.push_fix_with_imu(
+                                fix,
+                                self.gps_boundary.home(),
+                                now_us,
+                                att.roll,
+                                att.pitch,
+                                att.yaw,
+                                accel,
+                            );
                         }
                         // #79 复验四：本批有新 RMC 速度 → 立即更新速度
                         // 反馈（与固件 main.rs 同一链路；push_speed 只
@@ -805,6 +820,16 @@ impl Rig {
                     }
                     _ => self.pos_boundary.notify_loss(),
                 }
+                // #79 复验五：互补速度估计器每拍积分（与固件同一链路，
+                // 帧沿校正后推进；姿态/加速度与控制层同源）
+                let att = self.ctrl.attitude();
+                self.pos_boundary.tick_imu(
+                    now_us,
+                    att.roll,
+                    att.pitch,
+                    att.yaw,
+                    sample.map(|s| s.accel),
+                );
             }
         }
         // #17/#24：定位源。pos_via_boundary=true 时走边界链路（GPS fix
@@ -3855,7 +3880,7 @@ pub fn gps_pos_hold_noise_rmc_lost() -> Report {
         name: "gps_pos_hold_noise_rmc_lost",
         ok: ok_all,
         detail: format!(
-            "RMC 停发后的噪声 GPS 定点保持（位置噪声同主场景 ±1.5m、同 20 种子；前 30 周期 GGA+RMC、之后只发有效 GGA；超时回退=差分限幅±0.1m/s+1.5s低通+速度设定点低通）。{}",
+            "RMC 停发后的噪声 GPS 定点保持（位置噪声同主场景 ±1.5m、同 20 种子；前 30 周期 GGA+RMC、之后只发有效 GGA；超时回退=互补速度估计器+速度设定点低通）。{}",
             out
         ),
         frames: Vec::new(),
