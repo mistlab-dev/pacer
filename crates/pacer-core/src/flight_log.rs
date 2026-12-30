@@ -32,6 +32,26 @@
 
 use core::ops::{Index, IndexMut};
 
+/* ===================== DWT 周期计数 → 相对微秒 ===================== */
+
+/// #80（c-wind 复验阻塞项）：把「采集起始 DWT 原始 32 位周期计数」与
+/// 「样本时刻的同一原始周期计数」换算成相对微秒。
+///
+/// 关键：**先对原始周期计数做 `wrapping_sub`，再除 256**（256 MHz 主频
+/// → 256 周期 = 1 μs）。DWT CYCCNT 是 32 位、约 16.78 s 回绕一次；若
+/// 先除 256 再在微秒域做 32 位 `wrapping_sub`，微秒域实际只到 2^24−1
+/// （≈16.78 s）就归零，回绕周期与减法假设（2^32）不匹配，跨回绕点的
+/// 样本会算出 ~4.28e9 μs 的错误相对时标。
+///
+/// 固件用法：`imulog start` 时保存 `DWT::cycle_count()` 原始值；读取
+/// IMU 时保留生成该样本时间戳的同一个原始计数值；采集样本时对两个
+/// 原始计数调用本函数。采集上限 1.875 s 内最多跨一次回绕，
+/// `wrapping_sub` 正确处理。
+#[inline]
+pub fn rel_us_from_cycles(start_cycles: u32, sample_cycles: u32) -> u64 {
+    (sample_cycles.wrapping_sub(start_cycles) / 256) as u64
+}
+
 /* ========================== 飞行记录环形缓冲 ========================== */
 
 /// #40：最小飞行记录条目（10Hz 采样）。字段与原固件 `struct LogEntry`
@@ -876,5 +896,60 @@ mod tests {
         assert_eq!(sent, 0);
         assert_eq!(c.export_idx(), 0);
         assert_eq!(c.len(), 5);
+    }
+
+    /* ---------- DWT 周期计数 → 相对微秒（c-wind 复验阻塞项） ---------- */
+
+    /// 不回绕：普通递增周期计数，相对微秒 = (样本-起始)/256。
+    #[test]
+    fn rel_us_from_cycles_no_wrap() {
+        let start = 1_000_000u32;
+        assert_eq!(rel_us_from_cycles(start, start), 0);
+        assert_eq!(rel_us_from_cycles(start, start + 256), 1);
+        assert_eq!(rel_us_from_cycles(start, start + 256 * 2500), 2500);
+        assert_eq!(
+            rel_us_from_cycles(start, start + 256 * 1_875_000),
+            1_875_000
+        );
+    }
+
+    /// 恰好回绕：起始计数紧邻 2^32 边界，首个样本跨过零点——
+    /// wrapping_sub 得到小差值，相对微秒从 0 正常递增（不出现大数）。
+    #[test]
+    fn rel_us_from_cycles_exactly_wraps() {
+        // 距回绕点还差 256×1000 周期（1000 μs）时启动
+        let start = u32::MAX - 256 * 1000 + 1;
+        // +1000 μs 恰好回绕到 0
+        assert_eq!(rel_us_from_cycles(start, 0), 1000);
+        // 回绕后继续递增
+        assert_eq!(rel_us_from_cycles(start, 256), 1001);
+        assert_eq!(rel_us_from_cycles(start, 256 * 2500), 3500);
+        // 起始本身就在零点：回绕后样本从 0 重新接近 start
+        assert_eq!(rel_us_from_cycles(0, u32::MAX), (u32::MAX / 256) as u64);
+    }
+
+    /// 跨回绕（c-wind 复现步骤）：DWT = 2^32 − 256×5000 时开始采集，
+    /// 之后每隔 2500 μs 采一个样本（=256×2500 周期）。修复前（先除
+    /// 256 再微秒域 wrapping_sub）导出 0、2500、4278195080、
+    /// 4278197580；修复后必须为 0、2500、5000、7500。
+    #[test]
+    fn rel_us_from_cycles_across_wrap_matches_review_repro() {
+        let start = u32::MAX - 256 * 5000 + 1; // = 2^32 − 256×5000
+        let step = 256u32 * 2500; // 2500 μs
+        assert_eq!(rel_us_from_cycles(start, start), 0);
+        assert_eq!(
+            rel_us_from_cycles(start, start.wrapping_add(step)),
+            2500
+        );
+        assert_eq!(
+            rel_us_from_cycles(start, start.wrapping_add(2 * step)),
+            5000
+        );
+        assert_eq!(
+            rel_us_from_cycles(start, start.wrapping_add(3 * step)),
+            7500
+        );
+        // 自检：第 3 个样本确实跨过了 2^32 回绕点
+        assert!(start.wrapping_add(2 * step) < start);
     }
 }

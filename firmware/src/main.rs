@@ -1540,12 +1540,13 @@ mod app {
         /// #80：未解锁短时原始 IMU 采集状态（纯逻辑状态机；CLI imulog
         /// start/stop/clear 控制，400Hz 拍在已有 imu.read() 结果上喂入）
         imu_capture: RawImuCapture,
-        /// #80（c-wind 验收建议）：采集起始时标（DWT 微秒的 32 位原始值，
-        /// 配 wrapping_sub 换算相对微秒——直接 (count as u64)/256 拼成
-        /// u64 在采集跨 DWT 32 位回绕点（256MHz 下 ~16.7s）时相对时间
-        /// 会归零；32 位微秒域回绕 71.6 分钟，采集上限 1.875s 内最多跨
-        /// 一次回绕，wrapping_sub 正确处理）
-        imu_cap_start_us32: u32,
+        /// #80（c-wind 复验阻塞项）：采集起始 DWT **原始 32 位周期计数**
+        ///（不除 256）。喂样本时对（起始, 样本）两个原始计数先
+        /// `wrapping_sub` 再 /256（`flight_log::rel_us_from_cycles`）——
+        /// DWT CYCCNT 约 16.78 s 回绕一次，先除 256 会在微秒域得到
+        /// 2^24 回绕周期，与 32 位 wrapping_sub 假设不匹配（跨回绕点
+        /// 样本算出 ~4.28e9 μs 错误时标）；对原始计数回绕减法才是对的。
+        imu_cap_start_cycles: u32,
         /// MAVLink v2 帧缓冲（替换旧 telem_frame 20B 帧）
         mav_raw: MAVLinkV2MessageRaw,
         /// MAVLink 发送头（system/component/sequence，sequence 递增）
@@ -2299,8 +2300,9 @@ mod app {
     let log_buf: FlightLog = FlightLog::new();
     // #80：未解锁短时原始 IMU 采集状态机（CLI imulog 控制）
     let imu_capture: RawImuCapture = RawImuCapture::new();
-    // #80（c-wind 验收建议）：采集起始时标（start 时更新，32 位 μs 域）
-    let imu_cap_start_us32: u32 = 0;
+    // #80（c-wind 复验阻塞项）：采集起始 DWT 原始 32 位周期计数
+    //（start 时更新；喂样本先 wrapping_sub 再 /256）
+    let imu_cap_start_cycles: u32 = 0;
     let mav_raw = MAVLinkV2MessageRaw::new();
     let hb_last_tick: u32 = 0;
     // #53：$PDBG 调试帧——默认开启 20Hz（400Hz 拍每 20 拍一帧）
@@ -2393,7 +2395,7 @@ mod app {
             log_buf,
             log_export_idx,
             imu_capture,
-            imu_cap_start_us32,
+            imu_cap_start_cycles,
             mav_raw,
             mav_hdr,
             hb_last_tick,
@@ -2419,7 +2421,7 @@ mod app {
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, dbg_enabled, dbg_hz, dbg_seq, dbg_drop_count,
         delay, bias_off, bias_sec, mag_calib, mag_bias_valid,
         imu_last_fp, imu_stale_count, imu_auto_log, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx, imu_capture, imu_cap_start_us32, gps, tof, pos, pos_hold_on, prev_flight_state], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
+        log_export_idx, imu_capture, imu_cap_start_cycles, gps, tof, pos, pos_hold_on, prev_flight_state], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -2452,7 +2454,7 @@ mod app {
             log_buf,
             log_export_idx: log_export_idx_ref,
             imu_capture,
-            imu_cap_start_us32: imu_cap_start_us32_ref,
+            imu_cap_start_cycles: imu_cap_start_cycles_ref,
             gps,
             tof,
             pos,
@@ -2914,15 +2916,18 @@ mod app {
                                     } else if imu_capture.active() {
                                         cli_tx.push_str("\r\n[ERR] imulog already capturing\r\n> ");
                                     } else {
-                                        // c-wind 验收建议：记录 32 位起始时标
-                                        //（μs 域），喂样本时 wrapping_sub 换算
-                                        // 相对微秒——采集跨 DWT/μs 回绕点相对
-                                        // 时间不归零
-                                        *imu_cap_start_us32_ref =
-                                            cortex_m::peripheral::DWT::cycle_count() as u32 / 256;
+                                        // c-wind 复验阻塞项：保存 DWT 原始
+                                        // 32 位周期计数（不除 256）。喂样本
+                                        // 时对（起始, 样本）两个原始计数先
+                                        // wrapping_sub 再 /256——DWT 约
+                                        // 16.78s 回绕一次，先除 256 会在
+                                        // 微秒域得到 2^24 回绕周期，与 32 位
+                                        // wrapping_sub 假设不匹配
+                                        *imu_cap_start_cycles_ref =
+                                            cortex_m::peripheral::DWT::cycle_count();
                                         // start_us 基准归零：喂样本时固件直接传
-                                        // 相对微秒（wrapping_sub 换算，回绕安全），
-                                        // t_rel = t_abs - 0 = 传入值
+                                        // 相对微秒（rel_us_from_cycles 换算，
+                                        // 回绕安全），t_rel = t_abs - 0 = 传入值
                                         imu_capture.start(
                                             sec,
                                             1.0 / config::CFG_CONTROL_HZ as f32,
@@ -3711,13 +3716,20 @@ mod app {
      * 拍原始数据一字节未变 → 标记 imu 数据不健康（imu_ok=false，
      * 与 I2C 读失败同一处置）。 */
     let mut sample: Option<pacer_core::imu_types::ImuSample> = None;
+    // #80（c-wind 复验阻塞项）：与 sample.timestamp_us 同一时刻的 DWT
+    // 原始 32 位周期计数——imulog 相对时标必须用这个原始值先
+    // wrapping_sub 再 /256（先除 256 会在微秒域得到 2^24 回绕周期，
+    // 跨 DWT 回绕点的样本时标错误）
+    let mut sample_cycles: Option<u32> = None;
     if imu_ok {
         let mut s = pacer_core::imu_types::ImuSample::default();
         match imu.read(&mut s) {
             Ok(()) => {
-                // 时间戳：DWT 周期计数换算微秒（256MHz → /256）
-                s.timestamp_us =
-                    (cortex_m::peripheral::DWT::cycle_count() as u64) / 256;
+                // 时间戳：DWT 周期计数换算微秒（256MHz → /256）；
+                // 同一原始计数值留给 imulog 采集换算相对微秒
+                let cyc = cortex_m::peripheral::DWT::cycle_count() as u32;
+                s.timestamp_us = (cyc as u64) / 256;
+                sample_cycles = Some(cyc);
                 // 健康检查：原始 accel/gyro 六字节指纹与上拍完全一致
                 let fp = [
                     s.accel.x.to_bits(), s.accel.y.to_bits(), s.accel.z.to_bits(),
@@ -3815,20 +3827,24 @@ mod app {
         // 发生在 push_sample 内（active 置 false），下一拍 tick() 直接
         // 返回 false——写满提示只能从 push_sample 的停止沿报出。
         else if imu_capture.active() {
-            if let Some(s) = sample {
+            if let (Some(s), Some(sample_cyc)) = (sample, sample_cycles) {
                 // 磁有效位与 mag_calib 同口径：ST1 DRDY=1 且 ST2 HOFL=0
                 let (st1, st2) = imu.mag_st1_st2();
                 let mag_valid = st1 & 0x01 != 0 && st2 & 0x08 == 0;
-                // 相对微秒：32 位 μs 域 wrapping_sub（回绕安全，c-wind
-                // 验收建议）；start_us 基准=0，t_rel=传入值
-                let t_rel_us = (s.timestamp_us as u32)
-                    .wrapping_sub(*imu_cap_start_us32_ref);
+                // 相对微秒（c-wind 复验阻塞项）：对（起始, 样本）两个
+                // DWT 原始 32 位周期计数先 wrapping_sub 再 /256
+                //（pacer-core 小函数，单测覆盖不回绕/恰好回绕/跨回绕）；
+                // start_us 基准=0，t_rel=传入值
+                let t_rel_us = pacer_core::flight_log::rel_us_from_cycles(
+                    *imu_cap_start_cycles_ref,
+                    sample_cyc,
+                );
                 if imu_capture.push_sample(
                     s.accel,
                     s.gyro,
                     s.mag,
                     mag_valid,
-                    t_rel_us as u64,
+                    t_rel_us,
                 ) {
                     // 写满停止沿：与 tick() 停止沿同格式提示
                     let mut s = String::<96>::new();
