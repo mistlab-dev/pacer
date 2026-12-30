@@ -58,3 +58,28 @@ jobs:
               print("::error::e_entry 不在 Flash 应用区，链接脚本/memory.x 没生效，镜像不可启动")
               sys.exit(1)
           PY
+
+  # #80：上位机 Python 测试（只依赖标准库，不需要 pyserial）。
+  # 独立 job：任一测试失败即 CI 失败（无 continue-on-error / || true）。
+  # pacer-replay 端到端（转换 CSV → cargo run -p pacer-replay）需要 Rust
+  # 工具链，本 job 一并安装并跑（PACER_RUN_REPLAY_E2E=1 打开该用例）。
+  python-tests:
+    name: Python 测试 / 上位机脚本
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      # pacer-replay 端到端用例需要 cargo（构建宿主回放程序）
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: "-D warnings"
+      - name: 既有 Python 测试（$PDBG 监视器 / 3D 姿态查看器）
+        run: |
+          python3 scripts/test_pacer_monitor.py
+          python3 scripts/test_pacer_attitude_viewer.py
+      - name: #80 新增 Python 测试（imulog/log 导出转换）
+        env:
+          PACER_RUN_REPLAY_E2E: "1"
+        run: python3 scripts/test_pacer_imu_export.py

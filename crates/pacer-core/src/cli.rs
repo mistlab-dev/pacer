@@ -84,6 +84,12 @@ pub enum CliCmd {
     Confirm,
     /// #40：导出并清空最小飞行记录（RAM 环形缓冲），命令字 "log"
     Log,
+    /// #80：未解锁短时原始 IMU 采集
+    /// `imulog` = 分批导出已采集数据；`imulog start [sec]` = 开始采集
+    /// （仅 Disarmed）；`imulog stop` = 停止采集；`imulog clear` = 丢弃数据
+    ImuLog {
+        action: ImuLogAction,
+    },
     /// #22：GPS 输入边界状态查询，命令字 "gps"（上板复核真机读数用）
     Gps,
     /// #24：水平位置保持开关，命令字 "pos"（查询 / on=锁定当前位置 /
@@ -142,6 +148,20 @@ pub enum MagCalibAction {
     Stop,
     /// `calib mag cancel` — 放弃本次采集，不改已有偏置
     Cancel,
+}
+
+/// #80：`imulog` 子动作（Start 带时限秒 f32，故只 derive PartialEq）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImuLogAction {
+    /// `imulog`（无参数）— 分批导出已采集数据（断点续传）
+    Export,
+    /// `imulog start [sec]` — 开始采集（仅 Disarmed；sec=时限秒，
+    /// 0/缺省=不限时写满为止）
+    Start(f32),
+    /// `imulog stop` — 停止采集（数据保留，可供导出）
+    Stop,
+    /// `imulog clear` — 丢弃已采集数据并复位导出断点
+    Clear,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -222,6 +242,24 @@ pub fn parse(line: &str) -> Option<CliCmd> {
         "confirm" => Some(CliCmd::Confirm),
         // #40：导出最小飞行记录
         "log" => Some(CliCmd::Log),
+        // #80：未解锁短时原始 IMU 采集
+        "imulog" => {
+            let action = match argv.len() {
+                1 => ImuLogAction::Export,
+                2 if argv[1] == "start" => ImuLogAction::Start(0.0),
+                2 if argv[1] == "stop" => ImuLogAction::Stop,
+                2 if argv[1] == "clear" => ImuLogAction::Clear,
+                3 if argv[1] == "start" => {
+                    let sec = parse_f32(argv[2])?;
+                    if !(0.0..=30.0).contains(&sec) {
+                        return None;
+                    }
+                    ImuLogAction::Start(sec)
+                }
+                _ => return None,
+            };
+            Some(CliCmd::ImuLog { action })
+        }
         "mode" => {
             if argv.len() < 2 {
                 Some(CliCmd::Mode { rate: None })
@@ -565,6 +603,23 @@ mod tests {
         // 非法参数与其他命令同风格：Unknown 回显命令名
         assert!(matches!(parse("pos +0.5"), Some(CliCmd::Unknown(_))));
         assert!(matches!(parse("pos a b"), Some(CliCmd::Unknown(_))));
+    }
+
+    /// #80：未解锁短时原始 IMU 采集命令
+    #[test]
+    fn imulog_command() {
+        assert_eq!(parse("imulog"), Some(CliCmd::ImuLog { action: ImuLogAction::Export }));
+        assert_eq!(parse("imulog start"), Some(CliCmd::ImuLog { action: ImuLogAction::Start(0.0) }));
+        assert_eq!(parse("imulog start 2.5"), Some(CliCmd::ImuLog { action: ImuLogAction::Start(2.5) }));
+        assert_eq!(parse("imulog start 0"), Some(CliCmd::ImuLog { action: ImuLogAction::Start(0.0) }));
+        assert_eq!(parse("imulog stop"), Some(CliCmd::ImuLog { action: ImuLogAction::Stop }));
+        assert_eq!(parse("imulog clear"), Some(CliCmd::ImuLog { action: ImuLogAction::Clear }));
+        // 非法参数
+        assert!(parse("imulog start 31").is_none());
+        assert!(parse("imulog start -1").is_none());
+        assert!(parse("imulog start abc").is_none());
+        assert!(parse("imulog foo").is_none());
+        assert!(parse("imulog start 1 2").is_none());
     }
 
     /// #33：磁质量查询命令
