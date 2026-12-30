@@ -3829,8 +3829,11 @@ mod app {
         // 定点控制器切降级模式（位置环增益缩放 CFG_POS_DEGRADED_
         // GAIN_SCALE）；恢复/从未收到 RMC 时保持正常模式。与仿真
         // Rig::tick 同一实现。
-        ctrl.pos_hold
-            .set_degraded(pos.rmc_speed_lost(now_us));
+        // #79 复验六（产品阻塞 1）：降级定点只作用于 Flying 状态的
+        // 定点保持——切换在 pacer-core 共用逻辑 set_pos_degraded 内
+        // 按当前飞行状态判定（返航等其他状态恒正常模式，进入/退出
+        // 返航自动切换）。
+        ctrl.set_pos_degraded(pos.rmc_speed_lost(now_us));
         ctrl.apply_pos_hold_switch(pos_hold_on, pos.take(now_us));
         let out = ctrl.step(
             TickInput {
@@ -3866,6 +3869,12 @@ mod app {
             },
             CONTROL_DT,
         );
+        // #79 复验六（产品阻塞 1）：返航模式驱动位置边界的差分回退
+        // 路径——Rth 中 RMC 速度超时的差分回退走返航专用路径（±4 m/s
+        // 尖峰限幅 + EMA k=2/3），不用定点降级的 ±0.2 m/s 限幅 +
+        // 1.0s 低通；进出返航由 out.state（pacer-core 状态机输出）
+        // 驱动，下一拍的 push_fix 生效。与仿真 Rig::tick 同一接线。
+        pos.set_rth_mode(out.state == FlightState::Rth);
         // #79：解锁沿记录回家点（与仿真同一逻辑）——上一拍 Disarmed 且
         // 本拍 Armed 时，按质量规则（合格定位 + 数据未过期）把当前 fix
         // 坐标记为 home。解析器/边界层都不自动记 home（#79：不再把上

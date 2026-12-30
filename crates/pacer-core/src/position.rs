@@ -134,6 +134,12 @@ impl PosHoldCtrl {
 
     /// #79 复验五：设置降级定点模式（RMC 速度失效时由上层调用）。
     /// 模式切换时清低通状态（增益突变，低通从新值重新起步）。
+    ///
+    /// #79 复验六（产品阻塞 1）：降级模式只作用于 **Flying 状态下的
+    /// 定点保持**——上层（固件/仿真共用逻辑）按当前飞行状态决定本
+    /// 标志（Rth/其他状态恒传 false），控制层不再按 update 路径隐式
+    /// 区分：Rth 返航不乘 0.12 增益、不强推 1.5s 低通、不用降级死区，
+    /// 位置环正常增益 + 速度设定点直通（lp_tau_s 传 0 即直通）。
     pub fn set_degraded(&mut self, degraded: bool) {
         if self.degraded != degraded {
             self.degraded = degraded;

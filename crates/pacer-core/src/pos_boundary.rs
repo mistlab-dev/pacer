@@ -66,6 +66,14 @@ pub struct PosBoundary {
     /// 超时 → 产品指定的低通差分（复验五追加：差分速度先限幅到
     /// CFG_RMC_LOST_DIFF_V_MAX_MPS=±0.2m/s 再走 1.0s 低通）。
     rmc_ever_seen: bool,
+    /// #79 复验六（产品阻塞 1）：返航（Rth）模式。返航中 RMC 速度
+    /// 超时的差分回退走**返航专用路径**（±4 m/s 尖峰限幅 + EMA k=2/3
+    /// ——即「从未收到 RMC」的既有路径），不用定点降级的 ±0.2 m/s
+    /// 限幅 + 1.0s 低通：返航是失联应急功能、真实漂移速度优先，且
+    /// 噪声定点场景噪声=0（无噪声差分假速度可压）。定点保持的降级
+    /// 行为不变。由上层（固件/仿真共用 pacer-core 逻辑）在进入/
+    /// 退出返航时切换。
+    rth_mode: bool,
 }
 
 impl PosBoundary {
@@ -79,6 +87,7 @@ impl PosBoundary {
             unhealthy_count: 0,
             last_rmc_us: None,
             rmc_ever_seen: false,
+            rth_mode: false,
         }
     }
 
@@ -98,6 +107,7 @@ impl PosBoundary {
         self.last_status = if installed { PosStatus::NoNewData } else { PosStatus::NotInstalled };
         self.last_rmc_us = None;
         self.rmc_ever_seen = false;
+        self.rth_mode = false;
     }
 
     /// 最近一次刷新的判定（诊断可见）
@@ -136,6 +146,22 @@ impl PosBoundary {
             }
             None => false,
         }
+    }
+
+    /// #79 复验六（产品阻塞 1）：返航（Rth）模式开关。**必须由固件
+    /// 与仿真共用的 pacer-core 逻辑在进入/退出返航时切换**——返航中
+    /// RMC 速度超时的差分回退走返航专用路径（±4 m/s 尖峰限幅 + EMA
+    /// k=2/3，即「从未收到 RMC」的既有路径），不用定点降级的 ±0.2
+    /// m/s 限幅 + 1.0s 低通（返航应急速度优先、位置环正常增益，噪声
+    /// 场景噪声=0 无假速度可压）。RMC 活跃时两条路径同走 RMC 速度，
+    /// 不受本开关影响。
+    pub fn set_rth_mode(&mut self, rth_mode: bool) {
+        self.rth_mode = rth_mode;
+    }
+
+    /// #79 复验六：当前是否处于返航模式（诊断可见）
+    pub fn rth_mode(&self) -> bool {
+        self.rth_mode
     }
 
     /// #79 复验四：喂入一条**新到达的 RMC 对地速度**（m/s）与航向
@@ -263,7 +289,15 @@ impl PosBoundary {
                         // CFG_POS_DEGRADED_GAIN_SCALE）兜底。只作用于
                         // 「曾收到 RMC 但超时」的回退分支；从未收到 RMC
                         // 的既有路径与 RMC 活跃路径不变。
-                        let raw_v = if self.rmc_ever_seen {
+                        //
+                        // #79 复验六（产品阻塞 1）：**返航（Rth）模式不
+                        // 走本降级限幅**——差分速度沿用 POS_DIFF_V_MAX_
+                        // MPS=±4 m/s 尖峰限幅与 EMA k=2/3（即「从未收到
+                        // RMC」的既有返航路径）：返航是失联应急功能、
+                        // 真实漂移速度优先，位置环用正常增益（不乘 0.12、
+                        // 不强推 1.5s 低通）；定点噪声场景噪声=0，本开关
+                        // 不改变定点降级行为。
+                        let raw_v = if self.rmc_ever_seen && !self.rth_mode {
                             let lim = crate::config::CFG_RMC_LOST_DIFF_V_MAX_MPS;
                             raw_v.map(|(vx, vy)| {
                                 (
@@ -342,8 +376,12 @@ impl PosBoundary {
                             //      alpha=dt/(τ+dt) 按实际帧距计算）——压制
                             //      随机符号差分噪声（限幅 ±0.5 后输出 std
                             //      5Hz ~0.09 / 10Hz ~0.06 m/s）。
+                            //      #79 复验六（产品阻塞 1）：返航模式豁免
+                            //      ——返航中 RMC 超时回退差分走既有 EMA
+                            //      k=2/3（±4 m/s 尖峰限幅路径），不用 1.0s
+                            //      低通（应急速度优先、位置环正常增益）。
                             (None, Some((rvx, rvy)), Some((prev, _))) => {
-                                if self.rmc_ever_seen && frame_dt > 0.0 {
+                                if self.rmc_ever_seen && !self.rth_mode && frame_dt > 0.0 {
                                     let alpha =
                                         frame_dt / (CFG_RMC_LOST_DIFF_TAU_S + frame_dt);
                                     (prev.vx + (rvx - prev.vx) * alpha,
@@ -810,6 +848,76 @@ mod tests {
             "低速无航向不得回退差分（1.5m 噪声跳变会折成假速度），got ({},{})",
             p1.vx,
             p1.vy
+        );
+    }
+
+    /// #79 复验六（产品阻塞 1 第 2 条）：返航模式（set_rth_mode）下
+    /// RMC 超时的差分回退走**返航专用路径**——±4 m/s 尖峰限幅
+    /// （POS_DIFF_V_MAX_MPS）+ EMA k=2/3（即「从未收到 RMC」的既有
+    /// 返航路径），不用定点降级的 ±0.2 m/s 限幅 + 1.0s 低通。真实
+    /// 漂移 2 m/s（0.1s 帧 0.2m）在返航路径应畅通通过（EMA 后逼近
+    /// 2.0），在定点降级路径被 ±0.2 限幅压到 ~0.018m/s 档。
+    #[test]
+    fn rth_mode_diff_fallback_uses_legacy_ema_path() {
+        // ① 非 RTH（定点降级路径）：2 m/s 差分被 ±0.2 限幅 + 1.0s 低通
+        let mut b = PosBoundary::new(true);
+        let f0 = fix(48.0, 11.0, true);
+        b.push_speed(0.0, 0.0, 0); // 建立 rmc_ever_seen
+        b.push_fix(&f0, home(), 0);
+        // 2s 后 RMC 已超时；每 0.1s 北移 0.2m（真实 2 m/s）
+        let mut vx_last = 0.0f32;
+        for i in 1..16u64 {
+            let t_us = i * 100_000;
+            let lat = 48.0 + (0.02 * i as f32 / 111_320.0) as f64;
+            b.push_fix(&fix(lat, 11.0, true), home(), t_us);
+            if let Some(p) = b.take(t_us) {
+                vx_last = p.vx;
+            }
+        }
+        assert!(
+            vx_last < 0.5,
+            "定点路径（非 RTH）差分应被 ±0.2 限幅+1.0s 低通压制，got vx={}",
+            vx_last
+        );
+        // ② RTH 模式：同一差分输入走 EMA k=2/3（±4 限幅路径）——
+        // 0.1s 帧距下 EMA 逐帧逼近 2.0，第 15 帧应 > 1.5
+        let mut b2 = PosBoundary::new(true);
+        b2.set_rth_mode(true);
+        b2.push_speed(0.0, 0.0, 0);
+        b2.push_fix(&f0, home(), 0);
+        let mut vx_rth = 0.0f32;
+        for i in 1..16u64 {
+            let t_us = i * 100_000;
+            let lat = 48.0 + (0.02 * i as f32 / 111_320.0) as f64;
+            b2.push_fix(&fix(lat, 11.0, true), home(), t_us);
+            if let Some(p) = b2.take(t_us) {
+                vx_rth = p.vx;
+            }
+        }
+        assert!(
+            vx_rth > 1.5,
+            "RTH 模式差分回退应走 EMA k=2/3（逼近真实 2m/s），got vx={}",
+            vx_rth
+        );
+    }
+
+    /// #79 复验六：RMC 活跃时返航模式与定点模式的速度反馈一致
+    /// （都走 RMC 对地速度——set_rth_mode 只改超时差分回退路径）。
+    #[test]
+    fn rth_mode_does_not_affect_active_rmc_speed() {
+        let mut b = PosBoundary::new(true);
+        b.set_rth_mode(true);
+        let mut f = fix(48.0, 11.0, true);
+        f.speed_mps = Some(2.0);
+        f.course_deg = Some(90.0);
+        b.push_speed(2.0, 90.0, 1_000_000);
+        b.push_fix(&f, home(), 1_000_000);
+        let p = b.take(1_000_000).expect("应有可用位置");
+        assert!(
+            (p.vy - 2.0).abs() < 1e-4 && p.vx.abs() < 1e-4,
+            "RMC 活跃时 RTH 模式速度反馈仍=RMC 对地速度，got ({},{})",
+            p.vx,
+            p.vy
         );
     }
 }

@@ -244,6 +244,22 @@ impl<M: Mixer> ControlLoop<M> {
         self.pos_hold.engage(x, y);
     }
 
+    /// #79 复验六（产品阻塞 1）：降级定点模式的每拍接线（固件与仿真
+    /// **共用同一份 pacer-core 逻辑**）。`rmc_speed_lost` 是位置边界的
+    /// RMC 速度失效判定（PosBoundary::rmc_speed_lost）。
+    ///
+    /// 语义：降级定点（位置环增益 ×CFG_POS_DEGRADED_GAIN_SCALE、
+    /// 降级死区、强推 CFG_POS_VSP_LP_TAU_S 低通）**只作用于 Flying
+    /// 状态下的定点保持**——RMC 速度失效的带噪声定点闭环要靠降级
+    /// 稳定；但返航（Rth）是失联应急功能，必须用正常增益 + 速度设
+    /// 定点直通（lp_tau_s=0）保证 10s 回家标准，等待/降落等状态无
+    /// 定点闭环本就无效。进入/退出返航由本函数按当前状态自动切换，
+    /// 调用方不再自己按状态分支。
+    pub fn set_pos_degraded(&mut self, rmc_speed_lost: bool) {
+        let degraded = rmc_speed_lost && self.flight.state == FlightState::Flying;
+        self.pos_hold.set_degraded(degraded);
+    }
+
     /// 退出水平位置环，交回遥控
     pub fn disengage_pos_hold(&mut self) {
         self.pos_hold.disengage();
