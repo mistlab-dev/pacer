@@ -3654,7 +3654,7 @@ fn err_stats(errs: &[f32]) -> (f32, f32, f32, usize) {
 /// 不含位置噪声，位置差分把每帧独立抖动放大 Δpos/Δt 成 ±15m/s 假
 /// 速度，限幅后仍主导速度反馈——产品复验实测旧差分链路 5Hz 10/20、
 /// 10Hz 14/20 超限）。#79 复验五：位置环速度设定点低通
-///（CFG_POS_INNOV_DIRECT_M 门控拒收）压制逐帧独立噪声的假设定点，使官方 20 种子
+///（innovation 三档自适应设定点低通）压制逐帧独立噪声的假设定点，使官方 20 种子
 /// 与 ≥100 个未挑选种子（gps_pos_hold_noise_wide）全部低于阈值。
 pub fn gps_pos_hold_noise() -> Report {
     let seeds: [u32; 20] = GPS_NOISE_SEEDS;
@@ -3837,7 +3837,7 @@ pub fn gps_pos_hold_noise_slow_bias() -> Report {
 /// 锁定后先正常接收 GGA+RMC（前 30 个 GPS 周期，与产品复验口径一致），
 /// 之后停止 RMC、继续发送有效 GGA——位置边界按 1s 超时窗判定旧速度
 /// 失效，切到「差分限幅 ±1.0 m/s + 1.0s 低通」的回退速度反馈；速度
-/// innovation 门控（CFG_POS_INNOV_DIRECT_M）压制逐帧独立噪声的假设定点。官方
+/// innovation 三档自适应设定点低通压制逐帧独立噪声的假设定点。官方
 /// 20 个种子 × 5Hz/10Hz，全部末 2s 最大误差 < 2.5m。
 pub fn gps_pos_hold_noise_rmc_lost() -> Report {
     let seeds: [u32; 20] = GPS_NOISE_SEEDS;
