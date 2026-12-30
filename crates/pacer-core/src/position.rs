@@ -44,26 +44,20 @@ pub struct PosVel {
     pub vy: f32,
 }
 
-/// #79 复验五（产品第 1 条）：位置环速度设定点低通时间常数（s）。
-/// 逐帧独立的 ±1.5m 定位噪声会让位置 P 项逐帧产生 ±1.5 m/s 的假速
-/// 度设定点（→ ±15° 目标倾角抖动），控制器照单全收时真实位置被噪声
-/// 驱动着随机游走（产品复验：官方 20 种子贴线 2.48m、未挑选种子
-/// 最大 2.9m 超限）。对**速度设定点**（限幅后、与速度反馈相减前）做
-/// 一阶低通：独立噪声在低通后大幅对消（400Hz 下残差 ~√(dt/2τ)≈
-/// 1/20），真实位置误差（慢变）几乎无衰减地保留；速度反馈本身不经
-/// 此滤波——对真实运动的阻尼响应保持全带宽。τ=0.6s（CI 实测 0.5s
-/// 时未挑选种子 5Hz 仍有 1/120 贴线 2.52m，0.6s 后余量恢复）；位置
-/// 环收敛多 ~0.6s 滞后，由冷启动直通（见 update() 注释）补偿返航
-/// 起步段，rth_boundary_full 等 10s 收敛窗不受影响。
-pub const CFG_POS_VSP_TAU_S: f32 = 0.5;
-
-/// #79 复验五：innovation 门控的直通门限（m）。位置反馈相对「上帧
-/// 反馈 + 速度反馈外推」的跳变超过此值 → 判为逐帧独立噪声的帧沿跳
+/// #79 复验五：innovation 门控的直通门限（m）。位置反馈相对「信任
+/// 位置 + 速度反馈外推」的跳变超过此值 → 判为逐帧独立噪声的帧沿跳
 /// 变（物理上不可能的真实运动：真实帧沿变化 ≤ CFG_POS_VEL_MAX_MPS
-/// ×帧距 = 2.0×0.2s = 0.4m @5Hz / 0.2m @10Hz），速度设定点走低通；
-/// ≤ 此值 → 直通（真实运动/静止，返航真值反馈全程直通无滞后）。
+/// ×帧距 = 2.0×0.2s = 0.4m @5Hz / 0.2m @10Hz），位置反馈走拒收分支；
+/// ≤ 此值 → 接受（真实运动/静止，返航真值反馈全程接受零滞后）。
 /// 门限 0.5m 在两种帧率下都落在「真实 ≤0.4 / 噪声 ~1.5–2.1」之间。
 pub const CFG_POS_INNOV_DIRECT_M: f32 = 0.5;
+
+/// #79 复验五：innovation 门控拒收分支的信任位置收敛时间常数（s）。
+/// 噪声帧沿被拒后信任位置按此向测量缓慢收敛：τ=1.5s、帧距 0.2s →
+/// 每噪声帧泄漏 ~12%×1.5m≈0.18m 且强相关，位置反馈噪声 ~0.05–0.1m
+///（原始 ±1.5m）；真实漂移仍被跟踪（不冻结），跟踪延迟 ~1.5s 由位
+/// 置环 P 项消化（返航真值反馈全程接受、不受影响）。
+pub const CFG_POS_REJECT_TAU_S: f32 = 1.5;
 
 /// 水平位置保持/朝目标飞行的两级控制器
 ///
@@ -73,14 +67,22 @@ pub const CFG_POS_INNOV_DIRECT_M: f32 = 0.5;
 pub struct PosHoldCtrl {
     /// 锁定的目标位置（世界系，m）；None = 未锁定
     pub target: Option<(f32, f32)>,
-    /// #79 复验五：速度设定点低通状态（世界系 vx/vy m/s）。update()
-    /// 以固定控制拍频调用（CFG_CONTROL_DT），一阶低通在此推进。
+    /// #79 复验五：innovation 门控的**信任反馈位置**（世界系 m）。
+    /// 逐帧独立的定位噪声会让位置 P 项逐帧产生 ±1.5 m/s 的假设定点
+    /// （→ ±15° 目标倾角抖动），控制器照单全收时真实位置被噪声驱动
+    /// 着随机游走（产品复验：官方 20 种子贴线 2.48m、未挑选种子最大
+    /// 2.9m 超限）。位置反馈按 innovation 门控更新：跳变 ≤
+    /// CFG_POS_INNOV_DIRECT_M（真实帧沿 ≤ VEL_MAX×帧距=0.4m@5Hz）→
+    /// 接受（真实运动/静止零延迟）；> 门限（噪声帧沿 ~1.5–2.1m，物
+    /// 理上不可能的真实运动）→ 拒收，信任位置按
+    /// CFG_POS_REJECT_TAU_S 缓慢收敛（噪声泄漏 ~12%/帧且强相关，位
+    /// 置反馈噪声 ~0.05–0.1 m，比原始 ±1.5m 低一个量级以上）。返航
+    /// 真值反馈全程接受、零滞后。
     /// Cell 保持 update(&self) 签名不变（调用方持 &self）。
-    vsp_smooth: Cell<(f32, f32)>,
-    /// #79 复验五：innovation 门控的预测位置（上帧反馈 + 速度反馈×
-    /// 控制拍外推）。
+    trust: Cell<(f32, f32)>,
+    /// innovation 门控的预测位置（信任位置 + 速度反馈×控制拍外推）
     innov_pred: Cell<(f32, f32)>,
-    /// #79 复验五：engage/disengage 后首拍直通（预测未建立）。
+    /// engage/disengage 后首拍接受（预测未建立）
     innov_cold: Cell<bool>,
 }
 
@@ -88,7 +90,7 @@ impl PosHoldCtrl {
     pub fn new() -> Self {
         PosHoldCtrl {
             target: None,
-            vsp_smooth: Cell::new((0.0, 0.0)),
+            trust: Cell::new((0.0, 0.0)),
             innov_pred: Cell::new((0.0, 0.0)),
             innov_cold: Cell::new(true),
         }
@@ -97,17 +99,12 @@ impl PosHoldCtrl {
     /// 锁定当前位置为目标（进入定点）
     pub fn engage(&mut self, x: f32, y: f32) {
         self.target = Some((x, y));
-        // 新目标从零设定点起步（不清会把上一段定点的低通残量带进新目标，
-        // 产生一次指向旧目标的假输出）
-        self.vsp_smooth.set((0.0, 0.0));
-        // 首拍直通（预测位置未建立）
+        // 信任位置在首拍重建（innov_cold）
         self.innov_cold.set(true);
     }
 
     pub fn disengage(&mut self) {
         self.target = None;
-        // 低通残量一并清零（下次 engage 从零起步）
-        self.vsp_smooth.set((0.0, 0.0));
         self.innov_cold.set(true);
     }
 
@@ -134,49 +131,41 @@ impl PosHoldCtrl {
             vsp_y *= k;
         }
 
-        /* 1.5 #79 复验五：速度设定点低通（CFG_POS_VSP_TAU_S），按
-         * **位置反馈 innovation 门控**逐拍切换直通/平滑。
+        /* 1.5 #79 复验五：位置反馈的 innovation 门控更新（替代复验四
+         * 之前尝试的设定点低通——设定点平滑给返航等真实机动加纯滞后
+         * （CI 实测 τ=0.6 全程平滑 rth_boundary_full 10s 末 0.75m 超
+         * 标），且帧间拍会把平滑状态拉回原始值使压制失效）。
          *
          * 逐帧独立定位噪声的差分噪声（±1.5m/帧 → 位置 P 项 ±1.5 m/s
          * 假设定点 → ±15° 倾角抖动）会让真实位置被噪声驱动着随机游走
-         * （产品复验：官方 20 种子贴线 2.48m、未挑选种子最大 2.9m）；
-         * 但全程平滑又给返航等真实机动加纯滞后（CI 实测 τ=0.6 全程
-         * 平滑时 rth_boundary_full 10s 末 0.75m 超标）。
-         *
-         * 门控判据：位置反馈相对「上帧反馈 + 速度反馈外推」的跳变
-         *（innovation）。真实帧沿变化 ≤ CFG_POS_VEL_MAX_MPS×帧距
-         *（5Hz 0.4m / 10Hz 0.2m，速度反馈≈真实速度）；逐帧独立噪声
-         * 的帧沿跳变 ~1.5–2.1m——物理上不可能的真实运动。innovation
-         * ≤ CFG_POS_INNOV_DIRECT_M（0.5m）→ 直通（真实运动/静止，返
-         * 航全程真值反馈 innovation≈0 恒直通、无滞后）；> 0.5m → 平
-         * 滑（噪声跳变被压制）。噪声帧沿泄漏直通的概率 ~2%（两帧独
-         * 立噪声之差恰好小于门限），单帧踢腿在 ~τ 内衰减。
-         * engage/disengage 后首拍（pred 未建立）直通。update() 恒由
+         * （产品复验：官方 20 种子贴线 2.48m、未挑选种子最大 2.9m）。
+         * 门控判据：位置反馈相对「信任位置 + 速度反馈外推」的跳变。
+         * 真实帧沿变化 ≤ CFG_POS_VEL_MAX_MPS×帧距（5Hz 0.4m / 10Hz
+         * 0.2m，速度反馈≈真实速度）；逐帧独立噪声的帧沿跳变 ~1.5–
+         * 2.1m——物理上不可能的真实运动。跳变 ≤
+         * CFG_POS_INNOV_DIRECT_M（0.5m）→ 接受（真实运动/静止零延迟，
+         * 返航真值反馈全程接受）；> 门限 → 拒收，信任位置按
+         * CFG_POS_REJECT_TAU_S 缓慢收敛（噪声泄漏 ~12%/帧且强相关，
+         * 位置反馈噪声比原始 ±1.5m 低一个量级以上）。update() 恒由
          * 固定 400Hz 控制拍调用，dt 取 CFG_CONTROL_DT。 */
-        let (px0, py0) = self.innov_pred.get();
-        let innov_dx = pv.x - px0;
-        let innov_dy = pv.y - py0;
+        let (tx0, ty0) = self.trust.get();
+        let (ppx, ppy) = self.innov_pred.get();
+        let innov_dx = pv.x - ppx;
+        let innov_dy = pv.y - ppy;
         let innov = sqrtf(innov_dx * innov_dx + innov_dy * innov_dy);
-        let (sx0, sy0) = self.vsp_smooth.get();
-        let vsx_s;
-        let vsy_s;
-        if self.innov_cold.get() || innov <= CFG_POS_INNOV_DIRECT_M {
-            // 直通：真实运动/静止/首拍
-            vsx_s = vsp_x;
-            vsy_s = vsp_y;
+        let (nx, ny) = if self.innov_cold.get() || innov <= CFG_POS_INNOV_DIRECT_M {
+            // 接受：真实运动/静止/首拍
+            (pv.x, pv.y)
         } else {
-            // 噪声跳变：平滑压制
-            let alpha_vsp = CFG_CONTROL_DT / (CFG_POS_VSP_TAU_S + CFG_CONTROL_DT);
-            vsx_s = sx0 + (vsp_x - sx0) * alpha_vsp;
-            vsy_s = sy0 + (vsp_y - sy0) * alpha_vsp;
-        }
-        self.vsp_smooth.set((vsx_s, vsy_s));
-        // 预测外推：锚定到当前反馈 + 速度反馈×控制拍（帧间 pv 不变 →
-        // innovation≈0 恒直通；帧沿跳变才被门控捕获）
-        self.innov_pred.set((pv.x + pv.vx * CFG_CONTROL_DT, pv.y + pv.vy * CFG_CONTROL_DT));
+            // 拒收：信任位置向测量缓慢收敛（不冻结——真实漂移仍被
+            // 跟踪，噪声跳变被强衰减）
+            let a_rj = CFG_CONTROL_DT / (CFG_POS_REJECT_TAU_S + CFG_CONTROL_DT);
+            (tx0 + (pv.x - tx0) * a_rj, ty0 + (pv.y - ty0) * a_rj)
+        };
+        self.trust.set((nx, ny));
+        self.innov_pred.set((nx + pv.vx * CFG_CONTROL_DT, ny + pv.vy * CFG_CONTROL_DT));
         self.innov_cold.set(false);
-        let vsp_x = vsx_s;
-        let vsp_y = vsy_s;
+        let pv = PosVel { x: nx, y: ny, vx: pv.vx, vy: pv.vy };
 
         /* 2. 速度误差 → 目标加速度方向（世界系） */
         let dvx = vsp_x - pv.vx;
@@ -228,7 +217,7 @@ mod tests {
         // 目标在 +x 方向 1m 处，静止悬停
         c.engage(1.0, 0.0);
         let pv = PosVel { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0 };
-        // 速度设定点低通（#79 复验五）：反复推进到稳态后核对增益链
+        // innovation 门控（#79 复验五）：反馈静止 → 接受，稳态核对增益链
         let mut pitch = 0.0;
         let mut roll = 0.0;
         for _ in 0..4000 {
@@ -241,30 +230,27 @@ mod tests {
         assert!(roll.abs() < 1e-4, "纯 x 方向误差不应给 roll，got {}", roll);
         // 增益链核对：误差 1m → vsp 1m/s → dv 1m/s → tilt 10°
         assert!((pitch.abs() - 10.0).abs() < 1e-3, "got {}", pitch);
-        // 冷启动直通：engage 后第一拍即全输出（返航切入时设定点本就
-        // 是限幅满值，从 0 爬升会白丢起步行程）
+        // 首拍即全输出（反馈接受零延迟，无设定点平滑）
         let mut c2 = PosHoldCtrl::new();
         c2.engage(1.0, 0.0);
         let (p_first, _) = c2.update(pv, 0.0, 30.0);
         assert!(
             (p_first.abs() - 10.0).abs() < 1e-3,
-            "冷启动直通应让首拍即达稳态输出，got {}",
+            "反馈接受应让首拍即达稳态输出，got {}",
             p_first
         );
-        // innovation 门控平滑：位置反馈跳变 1.0m（> CFG_POS_INNOV_
-        // DIRECT_M=0.5，物理上不可能的真实运动 → 判噪声帧沿）后，输
-        // 出按 τ=0.5s 缓慢逼近新稳态（首拍仍 ≈ 旧值 10°×0.995），而
-        // 不是一拍跳到新稳态 0°；随后反馈静止（innovation≈0）→ 直通
-        // 逐拍逼近。
+        // 噪声帧沿拒收：反馈跳变 1.0m（> CFG_POS_INNOV_DIRECT_M=0.5，
+        // 物理上不可能的真实运动）→ 信任位置按 τ=1.5s 缓慢收敛，首拍
+        // 输出仍 ≈ 旧稳态（10°×0.9984），不是一拍跳到新稳态 0°
         let pv2 = PosVel { x: 1.0, y: 0.0, vx: 0.0, vy: 0.0 };
         let (p_step, _) = c2.update(pv2, 0.0, 30.0);
         assert!(
-            p_step.abs() > 9.0,
-            "噪声帧沿（innovation 1.0m>0.5m）后首拍应被低通平滑（仍≈旧稳态），got {}",
+            p_step.abs() > 9.5,
+            "噪声帧沿（innovation 1.0m>0.5m）应被拒收（输出仍≈旧稳态），got {}",
             p_step
         );
-        // 反向验证：真实运动量级的反馈变化（0.4m = 2m/s×0.2s 帧沿，
-        // ≤ 门限）→ 直通，一拍到位
+        // 真实运动量级的反馈变化（0.4m = 2m/s×0.2s 帧沿，≤ 门限）→
+        // 接受，一拍到位
         let mut c3 = PosHoldCtrl::new();
         c3.engage(1.0, 0.0);
         let _ = c3.update(pv, 0.0, 30.0);
@@ -272,7 +258,7 @@ mod tests {
         let (p_real, _) = c3.update(pv3, 0.0, 30.0);
         assert!(
             (p_real.abs() - 6.0).abs() < 1e-3,
-            "真实运动量级跳变（0.4m≤0.5m 门限）应直通一拍到位（误差 0.6m→6°），got {}",
+            "真实运动量级跳变（0.4m≤0.5m 门限）应接受一拍到位（误差 0.6m→6°），got {}",
             p_real
         );
     }
