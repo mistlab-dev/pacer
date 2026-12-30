@@ -295,6 +295,13 @@ pub struct Rig {
     /// 语句停发/降级，GGA 继续带保留的旧速度字段）。None=不停发。
     /// 周期号 = tick_count / every（每帧一个解算周期）。
     pub gps_rmc_stop_after_period: Option<u32>,
+    /// #79 复验六（产品阻塞 2）：RMC 停发控制拍号（从 0 计）——
+    /// tick_count 超过此值后只发有效 GGA、不再发 RMC。与
+    /// gps_rmc_stop_after_period 二选一：周期号口径从仿真开始计（
+    /// 复验五原口径），拍号口径由场景在**锁定后**动态设置（复验六
+    /// 指定「从锁定时刻开始计时」——10Hz 下固定周期号会在锁定前就
+    /// 停发）。None=不启用。
+    pub gps_rmc_stop_at_tick: Option<u32>,
 }
 
 /// #79 复验四：GGA/RMC 到达节奏（产品复验四第 1 条补测试的三种输入）
@@ -378,6 +385,7 @@ impl Rig {
             gps_pending: None,
             gps_rmc_on: false,
             gps_rmc_stop_after_period: None,
+            gps_rmc_stop_at_tick: None,
         }
     }
 
@@ -495,7 +503,12 @@ impl Rig {
                 let rmc_active = self.gps_rmc_on
                     && self
                         .gps_rmc_stop_after_period
-                        .map_or(true, |p| period <= p);
+                        .map_or(true, |p| period <= p)
+                    // #79 复验六：锁定后动态停发（拍号口径，场景在锁定
+                    // 后设置 stop 时刻——「从锁定时刻开始计时」）
+                    && self
+                        .gps_rmc_stop_at_tick
+                        .map_or(true, |t| self.tick_count <= t);
                 let phase = self.tick_count % every;
                 match self.gps_split {
                     GpsSplitMode::SameTick => {
@@ -841,11 +854,13 @@ impl Rig {
         // （None）保持既有直灌行为不变。
         // #79 复验五：RMC 速度失效 → 定点控制器降级模式（与固件
         // main.rs 同一实现；pos_via_boundary=false 的直灌路径不降级
-        // ——真值速度无失效概念）。
+        // ——真值速度无失效概念）。#79 复验六：返航中不降级 + 速度
+        // 反馈切返航专用差分路径——接线统一走 pacer-core 共享逻辑
+        // apply_rmc_speed_state（与固件同一实现）。
         if self.pos_via_boundary {
+            let lost = self.pos_boundary.rmc_speed_lost(now_us);
             self.ctrl
-                .pos_hold
-                .set_degraded(self.pos_boundary.rmc_speed_lost(now_us));
+                .apply_rmc_speed_state(&mut self.pos_boundary, lost);
         }
         if let Some(on) = self.pos_hold_switch {
             self.ctrl.apply_pos_hold_switch(on, pos);
@@ -3580,25 +3595,34 @@ struct NoiseHoldCfg {
     /// 周期发 GGA+RMC、周期号 >p 后只发有效 GGA——复验口径「锁定后
     /// 先正常接收 GGA+RMC，再停止 RMC、继续发送有效 GGA」）。
     rmc_stop_after_period: Option<u32>,
+    /// #79 复验六（产品阻塞 2）：RMC 停发延迟（s，从**锁定时刻**起
+    /// 算）——锁定后继续正常接收 GGA+RMC 至少此时长再停发（拍号
+    /// 口径 gps_rmc_stop_at_tick 动态设置）。None=不停发。与
+    /// rmc_stop_after_period 互斥使用（本字段优先）。
+    rmc_stop_delay_after_lock_s: Option<f32>,
 }
 
 /// #79 复验五：跑一组噪声定点保持（给定种子集 × 两频率），返回
-/// (5Hz 误差表, 10Hz 误差表, 全部 engaged, 全部 flying)。
+/// (5Hz 误差表, 10Hz 误差表, 全部 engaged, 全部 flying, 降级时序全对)。
 fn run_noise_hold_seeds(
     cfg: &NoiseHoldCfg,
     seeds: &[u32],
-) -> (Vec<f32>, Vec<f32>, bool, bool) {
+) -> (Vec<f32>, Vec<f32>, bool, bool, bool) {
     run_noise_hold_seeds_ext(cfg, seeds)
 }
 
 /// #79 复验五：扩展版——种子列表长度任意（扫描场景用 ≥100 个未挑选
-/// 种子），支持 RMC 停发周期号。
+/// 种子），支持 RMC 停发周期号/锁定后停发延迟。
+/// 第 5 个返回值 = 降级时序断言（#79 复验六）：启用 RMC 停发的配置
+/// 下，锁定时尚未降级（停发前 RMC 正常）且保持结束时已降级（停发
+/// 超 1s 超时窗）；未启用停发的配置恒 true。
 fn run_noise_hold_seeds_ext(
     cfg: &NoiseHoldCfg,
     seeds: &[u32],
-) -> (Vec<f32>, Vec<f32>, bool, bool) {
+) -> (Vec<f32>, Vec<f32>, bool, bool, bool) {
     let mut all_engaged = true;
     let mut all_flying = true;
+    let mut all_degraded_ok = true;
     let mut errs_5 = Vec::new();
     let mut errs_10 = Vec::new();
     for hz in [5u32, 10] {
@@ -3627,6 +3651,17 @@ fn run_noise_hold_seeds_ext(
                 Some(t) => t,
                 None => continue,
             };
+            // #79 复验六（产品阻塞 2）：RMC 停发从锁定时刻起算——
+            // 锁定后继续正常接收 GGA+RMC ≥1s（这里 1.3s，与产品给的
+            // 例子一致：5Hz 原第 30 周期/10Hz 第 60 周期都=锁定后
+            // 1.3s）再停发。锁定时（停发前）必须尚未降级。
+            let mut deg_at_lock = true;
+            if let Some(delay_s) = cfg.rmc_stop_delay_after_lock_s {
+                deg_at_lock = !r.ctrl.pos_hold.degraded;
+                r.gps_rmc_stop_at_tick =
+                    Some(r.tick_count + (delay_s / DT) as u32);
+            }
+            all_degraded_ok &= deg_at_lock;
             // 保持 12s，统计末 2s 的真实位置误差
             r.run(10.0, fly_pose(), true, bat_ok());
             let mut worst_tail = 0.0f32;
@@ -3639,10 +3674,14 @@ fn run_noise_hold_seeds_ext(
                 }
             }
             all_flying &= r.last.state == FlightState::Flying;
+            // #79 复验六：保持结束时（停发已超 1s 超时窗）必须已降级
+            if cfg.rmc_stop_delay_after_lock_s.is_some() {
+                all_degraded_ok &= r.ctrl.pos_hold.degraded;
+            }
             sink.push(worst_tail);
         }
     }
-    (errs_5, errs_10, all_engaged, all_flying)
+    (errs_5, errs_10, all_engaged, all_flying, all_degraded_ok)
 }
 
 /// 误差表统计（min/中位/max/超限个数）——中位取排序后第 11 个值
@@ -3679,8 +3718,9 @@ pub fn gps_pos_hold_noise() -> Report {
         bias_std_m: 0.0,
         split: GpsSplitMode::SameTick,
         rmc_stop_after_period: None,
+        rmc_stop_delay_after_lock_s: None,
     };
-    let (errs_5, errs_10, all_engaged, all_flying) = run_noise_hold_seeds(&cfg, &seeds);
+    let (errs_5, errs_10, all_engaged, all_flying, _all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
     let mut ok_all = all_engaged && all_flying;
     let mut out = String::new();
     for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
@@ -3724,8 +3764,9 @@ pub fn gps_pos_hold_noise_split() -> Report {
             bias_std_m: 0.0,
             split,
             rmc_stop_after_period: None,
+            rmc_stop_delay_after_lock_s: None,
         };
-        let (errs_5, errs_10, all_engaged, all_flying) = run_noise_hold_seeds(&cfg, &seeds);
+        let (errs_5, errs_10, all_engaged, all_flying, _all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
         ok_all &= all_engaged && all_flying;
         for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
             let (e_min, e_med, e_max, over) = err_stats(errs);
@@ -3763,8 +3804,9 @@ pub fn gps_pos_hold_noise_speed() -> Report {
         bias_std_m: 0.0,
         split: GpsSplitMode::SameTick,
         rmc_stop_after_period: None,
+        rmc_stop_delay_after_lock_s: None,
     };
-    let (errs_5, errs_10, all_engaged, all_flying) = run_noise_hold_seeds(&cfg, &seeds);
+    let (errs_5, errs_10, all_engaged, all_flying, _all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
     let mut ok_all = all_engaged && all_flying;
     let mut out = String::new();
     for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
@@ -3803,8 +3845,9 @@ pub fn gps_pos_hold_noise_slow_bias() -> Report {
         bias_std_m: 0.5, // 慢变偏置 τ=6s、稳态 std 0.5m/轴
         split: GpsSplitMode::SameTick,
         rmc_stop_after_period: None,
+        rmc_stop_delay_after_lock_s: None,
     };
-    let (errs_5, errs_10, all_engaged, all_flying) = run_noise_hold_seeds(&cfg, &seeds);
+    let (errs_5, errs_10, all_engaged, all_flying, _all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
     let mut ok_all = all_engaged && all_flying;
     let mut out = String::new();
     // 噪声统计（seed=1、5Hz）：实际 std（米）/径向 RMS（m）/相邻帧相关
@@ -3825,7 +3868,16 @@ pub fn gps_pos_hold_noise_slow_bias() -> Report {
     let mean_y = ys.iter().sum::<f32>() / ys.len() as f32;
     let std_x = (xs.iter().map(|v| (v - mean_x).powi(2)).sum::<f32>() / xs.len() as f32).sqrt();
     let std_y = (ys.iter().map(|v| (v - mean_y).powi(2)).sum::<f32>() / ys.len() as f32).sqrt();
-    let rms = (xs.iter().map(|v| v * v).sum::<f32>() / xs.len() as f32).sqrt();
+    // #79 复验六（产品阻塞 3）：径向 RMS = sqrt(mean(x² + y²))——同
+    // 一组样本 x/y 双轴合成（旧实现只对 xs 求和，报告值 0.62m 偏小，
+    // 实际双轴口径 ~0.87m）。
+    let rms = (xs
+        .iter()
+        .zip(ys.iter())
+        .map(|(x, y)| x * x + y * y)
+        .sum::<f32>()
+        / xs.len() as f32)
+        .sqrt();
     let corr = gps_noise_lag1_corr(&xs);
     for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
         let (e_min, e_med, e_max, over) = err_stats(errs);
@@ -3847,14 +3899,16 @@ pub fn gps_pos_hold_noise_slow_bias() -> Report {
     }
 }
 
-/// #79 复验五（产品第 2 条指定闭环场景）：RMC 停发后定点保持闭环
-/// 稳定。锁定后先正常接收 GGA+RMC（前 30 个 GPS 周期，与产品复验
-/// 口径一致），之后停止 RMC、继续发送有效 GGA——位置边界按 1s 超时
-/// 窗判定旧速度失效，切到「差分限幅 ±0.2 m/s + 1.0s 低通」的回退
-/// 速度反馈 + 降级定点模式（RMC 速度失效 → 位置环增益 ×0.12、死区
-/// 0.03，见 CFG_POS_DEGRADED_GAIN_SCALE）；速度设定点低通压制逐帧
-/// 独立噪声的假设定点。官方 20 个种子 × 5Hz/10Hz，全部末 2s 最大
-/// 误差 < 2.5m。
+/// #79 复验五/六（产品指定闭环场景）：RMC 停发后定点保持闭环稳定。
+/// 锁定后先正常接收 GGA+RMC（**从锁定时刻起算 1.3s**，复验六指定
+/// 口径——锁定后继续正常接收 ≥1s 再停发；5Hz/10Hz 停发绝对时刻同
+/// 为 ~6.0s，即复验五的 5Hz 第 30 周期/10Hz 第 60 周期），之后停止
+/// RMC、继续发送有效 GGA——位置边界按 1s 超时窗判定旧速度失效，切
+/// 到「差分限幅 ±0.2 m/s + 1.0s 低通」的回退速度反馈 + 降级定点模
+/// 式（RMC 速度失效 → 位置环增益 ×0.12、死区 0.03，见 CFG_POS_
+/// DEGRADED_GAIN_SCALE）；速度设定点低通压制逐帧独立噪声的假设定
+/// 点。官方 20 个种子 × 5Hz/10Hz，全部末 2s 最大误差 < 2.5m；并断
+/// 言锁定时尚未降级、保持结束时已降级（复验六阻塞 2 的时序口径）。
 pub fn gps_pos_hold_noise_rmc_lost() -> Report {
     let seeds: [u32; 20] = GPS_NOISE_SEEDS;
     let cfg = NoiseHoldCfg {
@@ -3863,16 +3917,17 @@ pub fn gps_pos_hold_noise_rmc_lost() -> Report {
         speed_noise_mps: 0.0,
         bias_std_m: 0.0,
         split: GpsSplitMode::SameTick,
-        rmc_stop_after_period: Some(30),
+        rmc_stop_after_period: None,
+        rmc_stop_delay_after_lock_s: Some(1.3),
     };
-    let (errs_5, errs_10, all_engaged, all_flying) = run_noise_hold_seeds(&cfg, &seeds);
-    let mut ok_all = all_engaged && all_flying;
+    let (errs_5, errs_10, all_engaged, all_flying, all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
+    let mut ok_all = all_engaged && all_flying && all_degraded_ok;
     let mut out = String::new();
     for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
         let (e_min, e_med, e_max, over) = err_stats(errs);
         ok_all &= errs.len() == seeds.len() && over == 0;
         out.push_str(&format!(
-            "{}: 20种子 末2s最大误差 min {:.2}m / 中位 {:.2}m / max {:.2}m 超限 {}个 (阈值 2.5m，前30周期GGA+RMC后停发只发GGA){}; ",
+            "{}: 20种子 末2s最大误差 min {:.2}m / 中位 {:.2}m / max {:.2}m 超限 {}个 (阈值 2.5m，锁定后1.3s停发RMC只发GGA){}; ",
             tag, e_min, e_med, e_max, over,
             if over == 0 { "OK" } else { "FAIL" }
         ));
@@ -3881,7 +3936,99 @@ pub fn gps_pos_hold_noise_rmc_lost() -> Report {
         name: "gps_pos_hold_noise_rmc_lost",
         ok: ok_all,
         detail: format!(
-            "RMC 停发后的噪声 GPS 定点保持（位置噪声同主场景 ±1.5m、同 20 种子；前 30 周期 GGA+RMC、之后只发有效 GGA；超时回退=差分限幅±0.2m/s+1.0s低通+降级定点模式）。{}",
+            "RMC 停发后的噪声 GPS 定点保持（位置噪声同主场景 ±1.5m、同 20 种子；锁定后 1.3s 内 GGA+RMC 正常、之后只发有效 GGA——从锁定时刻起算，复验六口径；超时回退=差分限幅±0.2m/s+1.0s低通+降级定点模式；锁定时未降级+结束时已降级={}）。{}",
+            all_degraded_ok, out
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #79 复验六（产品阻塞 1 指定闭环场景）：RMC 停发后的返航。
+/// 按 rth_boundary_full 步骤（gps_rmc_on=true、位置噪声 0）：起飞 →
+/// 1.5m/s² 风推吹离 2.5s → 停遥控 → LostLinkWait → 超时转 Rth →
+/// 返航 10s 距家必须 < 0.5m（既有返航标准）。RMC 停发两种时机：
+/// ① 返航前（吹离后停发，进入返航时已处于 RMC 超时回退）；
+/// ② 返航中（进入返航后立即停发）。
+/// 返航中 RMC 超时的速度反馈走**返航专用差分路径**（±4m/s 限幅 +
+/// EMA k=2/3，PosBoundary::set_rth_mode），位置环正常增益、速度设
+/// 定点直通——降级模式只作用定点保持，不得拖慢返航（复验复现：
+/// 降级作用于返航时无噪声 10s 收敛 0.869/0.625m > 0.5m）。5Hz 与
+/// 10Hz 各跑两种时机，共 4 组断言。
+pub fn gps_rth_rmc_lost() -> Report {
+    let mut ok_all = true;
+    let mut out = String::new();
+    for hz in [5u32, 10] {
+        for stop in ["before_rth", "in_rth"] {
+            let mut r = Rig::new();
+            r.gps_mode = GpsInject::Normal;
+            r.gps_hz = hz;
+            r.gps_rmc_on = true; // GGA+RMC 标准流（位置噪声 0）
+            r.pos_via_boundary = true;
+            r.pos_hold_switch = Some(false); // 固件默认：手动定点关
+            r.arm_and_takeoff();
+            r.run(1.0, fly_pose(), true, bat_ok());
+            // 风推 +x 吹离起飞点（起飞点=家=局部坐标原点）
+            r.plant.dist_ax = 1.5;
+            r.run(2.5, fly_pose(), true, bat_ok());
+            r.plant.dist_ax = 0.0;
+            let drifted = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+            let stop_before = stop == "before_rth";
+            if stop_before {
+                // ① 返航前停发：继续发有效 GGA、不再发 RMC
+                r.gps_rmc_stop_at_tick = Some(r.tick_count);
+            }
+
+            // 停发遥控帧 → LostLinkWait（新鲜度判定，与固件同源）
+            r.rc_frame_period = None;
+            let _ = r.run(
+                pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+                fly_pose(),
+                true,
+                bat_ok(),
+            );
+            let entered_wait = r.last.state == FlightState::LostLinkWait;
+            // 等待超时且有定位 → Rth
+            r.run(pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2, fly_pose(), true, bat_ok());
+            let entered_rth = r.last.state == FlightState::Rth;
+            let target_kept = r.ctrl.pos_hold.target.is_some();
+            let rth_start = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+            // 返航中位置环必须正常增益（不降级）
+            let not_degraded_in_rth = !r.ctrl.pos_hold.degraded;
+            // 返航模式已切换（速度反馈走返航专用差分路径）
+            let rth_mode_on = r.pos_boundary.rth_mode();
+
+            if !stop_before {
+                // ② 返航中停发：进入返航后立即停发 RMC（GGA 继续）
+                r.gps_rmc_stop_at_tick = Some(r.tick_count);
+            }
+
+            // 返航 10s：距家应收敛到 0.5m 内（既有返航标准）
+            r.run(10.0, fly_pose(), true, bat_ok());
+            let rth_end = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+            let ok = drifted > 0.3
+                && entered_wait
+                && entered_rth
+                && target_kept
+                && not_degraded_in_rth
+                && rth_mode_on
+                && rth_end < 0.5;
+            ok_all &= ok;
+            out.push_str(&format!(
+                "{}Hz {}: 漂移{:.2}m → Rth(起点{:.2}m 未降级={} 返航模式={}) → 10s后距家{:.2}m (<0.5){}; ",
+                hz,
+                if stop_before { "返航前停发" } else { "返航中停发" },
+                drifted, rth_start, not_degraded_in_rth, rth_mode_on, rth_end,
+                if ok { "OK" } else { "FAIL" }
+            ));
+        }
+    }
+    Report {
+        name: "gps_rth_rmc_lost",
+        ok: ok_all,
+        detail: format!(
+            "RMC 停发后的返航（无位置噪声、GGA+RMC→只发GGA；返航中位置环正常增益不降级、速度反馈走返航专用差分路径±4m/s+EMA）。{}",
             out
         ),
         frames: Vec::new(),
@@ -3911,8 +4058,9 @@ pub fn gps_pos_hold_noise_wide() -> Report {
             bias_std_m: 0.0,
             split,
             rmc_stop_after_period: None,
+            rmc_stop_delay_after_lock_s: None,
         };
-        let (errs_5, errs_10, all_engaged, all_flying) =
+        let (errs_5, errs_10, all_engaged, all_flying, _deg_ok) =
             run_noise_hold_seeds(&cfg, &seeds);
         ok_all &= all_engaged && all_flying;
         for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
@@ -4057,6 +4205,7 @@ pub fn all() -> Vec<fn() -> Report> {
         gps_pos_hold_noise_slow_bias,
         gps_pos_hold_noise_rmc_lost,
         gps_pos_hold_noise_wide,
+        gps_rth_rmc_lost,
         gps_silence_1s_rth_fallback,
         mixer_desat_high_throttle,
         baro_alt_hold_8m,

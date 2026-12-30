@@ -66,6 +66,15 @@ pub struct PosBoundary {
     /// 超时 → 产品指定的低通差分（复验五追加：差分速度先限幅到
     /// CFG_RMC_LOST_DIFF_V_MAX_MPS=±0.2m/s 再走 1.0s 低通）。
     rmc_ever_seen: bool,
+    /// #79 复验六（产品阻塞 1）：返航模式。RMC 超时回退差分时，
+    /// 返航走**返航专用路径**（差分 ±POS_DIFF_V_MAX_MPS 限幅 + EMA
+    /// k=2/3，即既有只收 GGA 时的返航路径）而不是定点降级的
+    /// ±0.2m/s 限幅 + 1.0s 低通——返航是失联应急功能，10s 返航标准
+    /// 不能被噪声压制参数拖慢（无噪声时 ±0.2 限幅把真实返航速度
+    /// 反馈削平，位置环增益虽正常但速度反馈失真，10s 收敛不进
+    /// 0.5m）。由上层（固件/仿真经 ControlLoop::apply_rmc_speed_
+    /// state）在进入/退出返航时切换；定点保持路径不受本字段影响。
+    rth_mode: bool,
 }
 
 impl PosBoundary {
@@ -79,6 +88,7 @@ impl PosBoundary {
             unhealthy_count: 0,
             last_rmc_us: None,
             rmc_ever_seen: false,
+            rth_mode: false,
         }
     }
 
@@ -98,6 +108,7 @@ impl PosBoundary {
         self.last_status = if installed { PosStatus::NoNewData } else { PosStatus::NotInstalled };
         self.last_rmc_us = None;
         self.rmc_ever_seen = false;
+        self.rth_mode = false;
     }
 
     /// 最近一次刷新的判定（诊断可见）
@@ -136,6 +147,22 @@ impl PosBoundary {
             }
             None => false,
         }
+    }
+
+    /// #79 复验六（产品阻塞 1）：返航模式开关。返航中 RMC 速度超时
+    /// 回退差分时走**返航专用路径**（差分 ±POS_DIFF_V_MAX_MPS 限幅
+    /// + EMA k=2/3，与既有只收 GGA 的返航路径同一套参数），不使用
+    /// 定点降级的 ±0.2m/s 限幅 + 1.0s 低通（那组参数为压制噪声定点
+    /// 的假速度设计，无噪声返航下会把真实速度反馈削平、10s 收敛不
+    /// 进 0.5m）。进入/退出返航都要切换（由
+    /// ControlLoop::apply_rmc_speed_state 统一接线，固件/仿真共用）。
+    pub fn set_rth_mode(&mut self, rth: bool) {
+        self.rth_mode = rth;
+    }
+
+    /// 返航模式（诊断可见）
+    pub fn rth_mode(&self) -> bool {
+        self.rth_mode
     }
 
     /// #79 复验四：喂入一条**新到达的 RMC 对地速度**（m/s）与航向
@@ -263,7 +290,14 @@ impl PosBoundary {
                         // CFG_POS_DEGRADED_GAIN_SCALE）兜底。只作用于
                         // 「曾收到 RMC 但超时」的回退分支；从未收到 RMC
                         // 的既有路径与 RMC 活跃路径不变。
-                        let raw_v = if self.rmc_ever_seen {
+                        // #79 复验六（产品阻塞 1）：**返航模式豁免**——
+                        // 返航中 RMC 超时改走返航专用路径（±4m/s 限幅 +
+                        // EMA k=2/3，即既有只收 GGA 时的返航路径）：返航
+                        // 是失联应急功能、10s 返航标准不能被噪声压制参数
+                        // 拖慢（复验复现：无噪声时 ±0.2 限幅使 5Hz 0.869/
+                        // 10Hz 0.625m > 0.5m；eb29d767 同条件 0.070/0.020m）。
+                        let lost_fallback = self.rmc_ever_seen && !self.rth_mode;
+                        let raw_v = if lost_fallback {
                             let lim = crate::config::CFG_RMC_LOST_DIFF_V_MAX_MPS;
                             raw_v.map(|(vx, vy)| {
                                 (
@@ -333,17 +367,19 @@ impl PosBoundary {
                             // ① RMC 速度优先：直接采用（真实测量，无位置噪声）
                             (Some((rvx, rvy)), _, _) => (rvx, rvy),
                             // ② 差分路径——滤波系数按 RMC 历史分两条：
-                            //   a) 从未收到 RMC（只接 GGA 模块/既有场景）：
-                            //      原 EMA k=2/3（等效 tau≈0.15s），既有场景
-                            //      数值逐位不变；
-                            //   b) 曾收到 RMC 但超时（#79 复验四第 2 条，产品
-                            //      指定）：更强的低通（τ=CFG_RMC_LOST_DIFF_
-                            //      TAU_S=1.0s，复验五按产品授权从 0.6s 加强；
-                            //      alpha=dt/(τ+dt) 按实际帧距计算）——压制
-                            //      随机符号差分噪声（限幅 ±0.5 后输出 std
-                            //      5Hz ~0.09 / 10Hz ~0.06 m/s）。
+                            //   a) 从未收到 RMC（只接 GGA 模块/既有场景）
+                            //      或**返航模式**（#79 复验六：RMC 超时的
+                            //      返航专用路径同参数）：原 EMA k=2/3（等效
+                            //      tau≈0.15s），既有场景数值逐位不变；
+                            //   b) 曾收到 RMC 但超时的定点保持（#79 复验四
+                            //      第 2 条，产品指定）：更强的低通（τ=CFG_
+                            //      RMC_LOST_DIFF_TAU_S=1.0s，复验五按产品
+                            //      授权从 0.6s 加强；alpha=dt/(τ+dt) 按实际
+                            //      帧距计算）——压制随机符号差分噪声（限幅
+                            //      ±0.5 后输出 std 5Hz ~0.09 / 10Hz ~0.06
+                            //      m/s）。
                             (None, Some((rvx, rvy)), Some((prev, _))) => {
-                                if self.rmc_ever_seen && frame_dt > 0.0 {
+                                if lost_fallback && frame_dt > 0.0 {
                                     let alpha =
                                         frame_dt / (CFG_RMC_LOST_DIFF_TAU_S + frame_dt);
                                     (prev.vx + (rvx - prev.vx) * alpha,
@@ -810,6 +846,57 @@ mod tests {
             "低速无航向不得回退差分（1.5m 噪声跳变会折成假速度），got ({},{})",
             p1.vx,
             p1.vy
+        );
+    }
+
+    /// #79 复验六（产品阻塞 1）：返航模式下 RMC 超时回退差分走**返
+    /// 航专用路径**——差分 ±POS_DIFF_V_MAX_MPS=4 限幅 + EMA k=2/3
+    /// （既有只收 GGA 的返航路径同参数），不使用定点降级的 ±0.2m/s
+    /// 限幅 + 1.0s 低通。无噪声返航下 ±0.2 限幅会把真实速度反馈削
+    /// 平（复验复现 10s 收敛 0.869/0.625m > 0.5m）。
+    #[test]
+    fn rth_mode_rmc_timeout_uses_rth_diff_path() {
+        let mut b = PosBoundary::new(true);
+        // 建立 RMC 活跃态（push_speed），首帧位置（速度 0）
+        let mut f0 = fix(48.0, 11.0, true);
+        f0.speed_mps = Some(0.0);
+        f0.course_deg = Some(0.0);
+        b.push_speed(0.0, 0.0, 0);
+        b.push_fix(&f0, home(), 0);
+        // 切返航模式（进入 Rth 时由 apply_rmc_speed_state 调用）
+        b.set_rth_mode(true);
+        // 1.1s 后 RMC 已超时（>1s 窗；帧距 1.1s 在差分有效窗 0.05~2s
+        // 内），坐标北跳 15m → 差分 ~13.6m/s → POS_DIFF 限 ±4 → 返航
+        // 路径 EMA k=2/3：0 + 4×0.66 = 2.64（不是 ±0.2 限幅的 0.2，
+        // 也不是 1.0s 低通的 ~0.2 档）。
+        let mut f1 = fix(48.000135, 11.0, true);
+        f1.speed_mps = Some(0.0);
+        f1.course_deg = Some(0.0);
+        b.push_fix(&f1, home(), 1_100_000);
+        let p = b.take(1_100_000).expect("应有可用位置");
+        assert!(
+            p.vx > 2.0 && p.vx < 3.0,
+            "返航模式 RMC 超时差分应走 ±4 限幅 + EMA 0.66（首拍 ~2.64），got vx={}",
+            p.vx
+        );
+        // 退出返航：模式切回后，同工况差分限幅立即回到 ±0.2（定点降
+        // 级路径），低通状态连续、逐帧向 0.2 收敛（25 帧后 <0.5；返
+        // 航路径同工况 EMA 直冲 4.0，区分度明显）。每帧坐标跳 1.5m
+        // （0.1s 帧距 → 差分 15m/s）。
+        b.set_rth_mode(false);
+        let mut vx_last = p.vx;
+        for i in 1..=25u64 {
+            let lat = 48.0 + ((15.0 + 1.5 * i as f32) / 111_320.0) as f64;
+            let mut f2 = fix(lat, 11.0, true);
+            f2.speed_mps = Some(0.0);
+            f2.course_deg = Some(0.0);
+            b.push_fix(&f2, home(), 1_100_000 + i * 100_000);
+            vx_last = b.take(1_100_000 + i * 100_000).expect("应有可用位置").vx;
+        }
+        assert!(
+            vx_last > 0.1 && vx_last < 0.5,
+            "退出返航后 RMC 超时差分应回定点降级路径（±0.2 限幅 + 1.0s 低通，25帧后 ~0.43），got vx={}",
+            vx_last
         );
     }
 }

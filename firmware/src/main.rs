@@ -3827,10 +3827,11 @@ mod app {
         // 却飞不回去（#76 缺陷）。
         // #79 复验五：RMC 速度失效（曾收到 RMC 但超 1s 无新速度）→
         // 定点控制器切降级模式（位置环增益缩放 CFG_POS_DEGRADED_
-        // GAIN_SCALE）；恢复/从未收到 RMC 时保持正常模式。与仿真
-        // Rig::tick 同一实现。
-        ctrl.pos_hold
-            .set_degraded(pos.rmc_speed_lost(now_us));
+        // GAIN_SCALE）；恢复/从未收到 RMC 时保持正常模式。#79 复验六：
+        // 返航中不降级 + 速度反馈切返航专用差分路径——接线统一走
+        // pacer-core 共享逻辑 apply_rmc_speed_state（与仿真同一实现）。
+        let rmc_speed_lost = pos.rmc_speed_lost(now_us);
+        ctrl.apply_rmc_speed_state(&mut pos, rmc_speed_lost);
         ctrl.apply_pos_hold_switch(pos_hold_on, pos.take(now_us));
         let out = ctrl.step(
             TickInput {
