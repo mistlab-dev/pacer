@@ -561,7 +561,8 @@ class TestChecklistDoc(unittest.TestCase):
     def test_checklist_exists(self):
         path = next((p for p in self.DOC_CANDIDATES if os.path.exists(p)), None)
         self.assertIsNotNone(path, "仓库中必须有无桨台架核对清单 docs/bench-checklist.md")
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
         # 区分基础检查与新增传感器检查
         self.assertIn("基础检查", text)
         self.assertIn("新增传感器", text)
@@ -576,7 +577,8 @@ class TestChecklistDoc(unittest.TestCase):
 
     def test_checklist_mentions_script(self):
         path = next((p for p in self.DOC_CANDIDATES if os.path.exists(p)), None)
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
         self.assertIn("bench_check.py", text)
 
 
