@@ -497,10 +497,6 @@ impl Rig {
                         .gps_rmc_stop_after_period
                         .map_or(true, |p| period <= p);
                 let phase = self.tick_count % every;
-                let rmc_active = self.gps_rmc_on
-                    && self.gps_rmc_stop_after_period
-                        .map(|p| period <= p)
-                        .unwrap_or(true);
                 match self.gps_split {
                     GpsSplitMode::SameTick => {
                         if phase == 0 {
@@ -3671,7 +3667,7 @@ fn err_stats(errs: &[f32]) -> (f32, f32, f32, usize) {
 /// 不含位置噪声，位置差分把每帧独立抖动放大 Δpos/Δt 成 ±15m/s 假
 /// 速度，限幅后仍主导速度反馈——产品复验实测旧差分链路 5Hz 10/20、
 /// 10Hz 14/20 超限）。#79 复验五：位置环速度设定点低通
-///（CFG_POS_VSP_TAU_S）压制逐帧独立噪声的假设定点，使官方 20 种子
+///（CFG_POS_INNOV_DIRECT_M 门控拒收）压制逐帧独立噪声的假设定点，使官方 20 种子
 /// 与 ≥100 个未挑选种子（gps_pos_hold_noise_wide）全部低于阈值。
 pub fn gps_pos_hold_noise() -> Report {
     let seeds: [u32; 20] = GPS_NOISE_SEEDS;
