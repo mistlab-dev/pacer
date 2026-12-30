@@ -3831,7 +3831,7 @@ mod app {
         // 返航中不降级 + 速度反馈切返航专用差分路径——接线统一走
         // pacer-core 共享逻辑 apply_rmc_speed_state（与仿真同一实现）。
         let rmc_speed_lost = pos.rmc_speed_lost(now_us);
-        ctrl.apply_rmc_speed_state(&mut pos, rmc_speed_lost);
+        ctrl.apply_rmc_speed_state(pos, rmc_speed_lost);
         ctrl.apply_pos_hold_switch(pos_hold_on, pos.take(now_us));
         let out = ctrl.step(
             TickInput {
