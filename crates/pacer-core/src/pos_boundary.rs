@@ -417,10 +417,19 @@ impl PosBoundary {
                                     let vx1 = vx0 + CFG_VEST_CORR_GAIN * (lp.x - pred_x);
                                     let vy1 = vy0 + CFG_VEST_CORR_GAIN * (lp.y - pred_y);
                                     self.vest = (vx1, vy1);
-                                    // 输出用低通副本（帧沿校正噪声被压制）
-                                    // 无 IMU 通道（accel 恒零）时积分停摆，
-                                    // 估计器退化为「校正后冻结」——仍优于
-                                    // 噪声主导的差分（速度不再随机游走）
+                                    // 输出低通副本按帧距推进一步（帧沿校
+                                    // 正噪声 ±0.45 m/s 被衰减到 ~29% 且与
+                                    // tick_imu 的每拍低通叠加；无 IMU 通
+                                    // 道（accel 恒零）时积分停摆，估计器
+                                    // 退化为「校正+输出低通」——仍优于噪
+                                    // 声主导的差分（速度不再随机游走））
+                                    let alpha_o =
+                                        frame_dt / (CFG_VEST_OUT_TAU_S + frame_dt);
+                                    let (ox0, oy0) = self.vest_out;
+                                    self.vest_out = (
+                                        ox0 + (self.vest.0 - ox0) * alpha_o,
+                                        oy0 + (self.vest.1 - oy0) * alpha_o,
+                                    );
                                     (self.vest_out.0, self.vest_out.1)
                                 } else {
                                     // EMA 平滑差分量化抖动：k 取 2/3（等效
@@ -633,17 +642,18 @@ mod tests {
             p1.vx,
             p1.vy
         );
-        // 速度字段缺失（只接 GGA 的模块）→ 回退差分路径（备份路径，
-        // 无 IMU 通道时估计器积分停摆但校正仍生效——首帧校正用
+        // 速度字段缺失（只接 GGA 的模块）→ 回退估计器路径（备份：无
+        // IMU 通道时积分停摆，仅帧沿校正 + 输出低通）：首帧校正用
         // vest=(0,0)、pred=上帧锚定+0×dt=上帧锚定 → 校正量 = K×Δpos
-        // = 0.3×0.2 = 0.06）。从未收到 RMC 的模块走原 EMA（0.66），由
-        // no_rmc_ever_keeps_legacy_ema 单测覆盖。
+        // = 0.3×0.2 = 0.06；输出低通（τ=0.5s，帧距 0.2s → α≈0.286）
+        // 首帧输出 = 0 + 0.286×0.06 ≈ 0.017。从未收到 RMC 的模块走
+        // 原 EMA（0.66），由 no_rmc_ever_keeps_legacy_ema 单测覆盖。
         let f1 = fix(48.0000153, 11.0, true);
         b.push_fix(&f1, home(), 1_200_000);
         let p2 = b.take(1_200_000).expect("应有可用位置");
         assert!(
-            (p2.vx - 0.06).abs() < 0.02,
-            "RMC 历史存在时字段缺失应走估计器校正路径（vx≈0.06），got {}",
+            (p2.vx - 0.017).abs() < 0.01,
+            "RMC 历史存在时字段缺失应走估计器校正+输出低通路径（vx≈0.017），got {}",
             p2.vx
         );
     }
