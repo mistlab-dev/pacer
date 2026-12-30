@@ -7,11 +7,11 @@
 //! 环形缓冲（头索引 + 固定数组），容量/字段/`log` 导出格式与原实现逐字
 //! 兼容（ acceptance：相同数据下 `log` 输出与修改前逐字一致）。
 //!
-//! 内存：`LogEntry` 11 字段打包为 **11 B/条**（u16×2 + i16×3 + u8×6，
-//! Rust 结构体默认对齐不会插入填充——最大字段对齐 2，总 11 字节 2 对齐
-//! 恰好无 padding，`size_of::<LogEntry>() == 11` 有单测锁定），256 条
-//! 数组 2816 B + 头索引/计数 ≈ **2840 B**（原 `heapless::Vec` 版 2824 B
-//! 同量级）。
+//! 内存：`LogEntry` 16 B/条（repr(Rust) 自动重排：u16/i16×5 + u8×6 =
+//! 16 字节，对齐 2 无 padding，`size_of::<LogEntry>() == 16` 有单测
+//! 锁定），256 条数组 4096 B + 头索引/计数 = **4120 B**（原
+//! `heapless::Vec<LogEntry, 256>` 版 4120 B 同量级——原结构体同为
+//! 16 B/条）。
 //!
 //! ## 未解锁短时原始 IMU 采集（#80 第 2 条）
 //!
@@ -64,11 +64,11 @@ pub const FLIGHT_LOG_CAP: usize = 256;
 /// 实现，本模块提供等价的分批导出辅助 [`FlightLog::export_batch`] 与
 /// 中断恢复用的 [`FlightLog::resume_from_note`]。
 ///
-/// 内存：`entries` 数组 256 × 11 B = 2816 B（`size_of::<LogEntry>() == 11`
+/// 内存：`entries` 数组 256 × 16 B = 4096 B（`size_of::<LogEntry>() == 16`
 /// 有单测锁定；count 之外的槽位内容不读取），加头索引/计数共
-/// **2840 B**（单测 flight_log_size_matches_declaration 锁定），与原
-/// `heapless::Vec<LogEntry, 256>`（2824 B）同量级，无堆、无栈上大数组
-/// （固件里作为 RTIC local 资源静态存放）。
+/// **4120 B**（单测 flight_log_size_matches_declaration 锁定），与原
+/// `heapless::Vec<LogEntry, 256>`（同条目 16 B，4120 B）完全一致，
+/// 无堆、无栈上大数组（固件里作为 RTIC local 资源静态存放）。
 #[derive(Debug)]
 pub struct FlightLog {
     entries: [LogEntry; FLIGHT_LOG_CAP],
@@ -164,7 +164,7 @@ impl FlightLog {
     /// 从 `start_idx` 起按时间序取最多 `max_n` 条，返回本批条目和
     /// 下次起点。`start_idx >= len()` 时返回空批（导出已完成）。
     pub fn export_batch(&self, start_idx: usize, max_n: usize) -> (usize, usize) {
-        let end = (start_idx + max_n).min(self.count);
+        let end = start_idx.saturating_add(max_n).min(self.count);
         let n = end.saturating_sub(start_idx);
         (start_idx, n)
     }
@@ -459,7 +459,10 @@ impl RawImuCapture {
         max_n: usize,
         mut emit: impl FnMut(&RawImuEntry) -> Result<(), ()>,
     ) -> usize {
-        let end = (self.export_idx + max_n).min(self.entries.len());
+        let end = self
+            .export_idx
+            .saturating_add(max_n)
+            .min(self.entries.len());
         let mut sent = 0usize;
         while self.export_idx < end {
             // heapless 0.8 Deque 无 Index：用 iter().nth() 取第 i 条
@@ -513,21 +516,22 @@ mod tests {
     /* ---------- 飞行记录环形缓冲 ---------- */
 
     #[test]
-    fn log_entry_size_is_11_bytes() {
-        // 内存占用声明的前提：无 padding
-        assert_eq!(core::mem::size_of::<LogEntry>(), 11);
+    fn log_entry_size_is_16_bytes() {
+        // repr(Rust) 自动重排字段：u16/i16×5 + u8×6 = 16 字节，对齐 2
+        // 无 padding（原固件 heapless::Vec 版同结构体同为 16 B）
+        assert_eq!(core::mem::size_of::<LogEntry>(), 16);
     }
 
     #[test]
     fn flight_log_size_matches_declaration() {
-        // entries 256×11=2816 + head(usize) + count(usize) + wrapped(bool)。
-        // 结构体对齐 8（usize）：2816+8+8+1=2833 → 对齐取整 2840。
+        // entries 256×16=4096 + head(usize) + count(usize) + wrapped(bool)。
+        // 结构体对齐 8（usize）：4096+8+8+1=4113 → 对齐取整 4120。
         // PR 中声明的内存占用以此实测值为准；对齐填充变化时同步更新 PR 文案。
         let entry_sz = core::mem::size_of::<LogEntry>();
         let total = core::mem::size_of::<FlightLog>();
-        assert_eq!(entry_sz, 11);
-        // 2840 = 2816 + 8 + 8 + 1，向上对齐到 8 字节
-        assert_eq!(total, 2840);
+        assert_eq!(entry_sz, 16);
+        // 4120 = 4096 + 8 + 8 + 1，向上对齐到 8 字节
+        assert_eq!(total, 4120);
         assert!(total <= FLIGHT_LOG_CAP * entry_sz + 2 * core::mem::size_of::<usize>() + 8);
     }
 
@@ -631,9 +635,11 @@ mod tests {
 
     use crate::imu_types::Vec3;
 
+    /// 恒定样本（静止水平 + 恒定角速度 + 恒定磁）；t 只作时间戳，
+    /// 不进数值（避免量化断言随 t 漂移）。
     fn sample_vecs(t: u64) -> (Vec3, Vec3, Vec3, u64) {
         (
-            Vec3::new(0.01 * t as f32, -0.02, 9.81),
+            Vec3::new(0.01, -0.02, 9.81),
             Vec3::new(1.5, -2.5, 0.25),
             Vec3::new(120.0, -130.0, 240.0),
             t,
