@@ -1540,6 +1540,12 @@ mod app {
         /// #80：未解锁短时原始 IMU 采集状态（纯逻辑状态机；CLI imulog
         /// start/stop/clear 控制，400Hz 拍在已有 imu.read() 结果上喂入）
         imu_capture: RawImuCapture,
+        /// #80（c-wind 验收建议）：采集起始时标（DWT 微秒的 32 位原始值，
+        /// 配 wrapping_sub 换算相对微秒——直接 (count as u64)/256 拼成
+        /// u64 在采集跨 DWT 32 位回绕点（256MHz 下 ~16.7s）时相对时间
+        /// 会归零；32 位微秒域回绕 71.6 分钟，采集上限 1.875s 内最多跨
+        /// 一次回绕，wrapping_sub 正确处理）
+        imu_cap_start_us32: u32,
         /// MAVLink v2 帧缓冲（替换旧 telem_frame 20B 帧）
         mav_raw: MAVLinkV2MessageRaw,
         /// MAVLink 发送头（system/component/sequence，sequence 递增）
@@ -2293,6 +2299,8 @@ mod app {
     let log_buf: FlightLog = FlightLog::new();
     // #80：未解锁短时原始 IMU 采集状态机（CLI imulog 控制）
     let imu_capture: RawImuCapture = RawImuCapture::new();
+    // #80（c-wind 验收建议）：采集起始时标（start 时更新，32 位 μs 域）
+    let imu_cap_start_us32: u32 = 0;
     let mav_raw = MAVLinkV2MessageRaw::new();
     let hb_last_tick: u32 = 0;
     // #53：$PDBG 调试帧——默认开启 20Hz（400Hz 拍每 20 拍一帧）
@@ -2385,6 +2393,7 @@ mod app {
             log_buf,
             log_export_idx,
             imu_capture,
+            imu_cap_start_us32,
             mav_raw,
             mav_hdr,
             hb_last_tick,
@@ -2410,7 +2419,7 @@ mod app {
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, dbg_enabled, dbg_hz, dbg_seq, dbg_drop_count,
         delay, bias_off, bias_sec, mag_calib, mag_bias_valid,
         imu_last_fp, imu_stale_count, imu_auto_log, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx, imu_capture, gps, tof, pos, pos_hold_on, prev_flight_state], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
+        log_export_idx, imu_capture, imu_cap_start_us32, gps, tof, pos, pos_hold_on, prev_flight_state], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -2443,6 +2452,7 @@ mod app {
             log_buf,
             log_export_idx: log_export_idx_ref,
             imu_capture,
+            imu_cap_start_us32: imu_cap_start_us32_ref,
             gps,
             tof,
             pos,
@@ -2832,9 +2842,10 @@ mod app {
                             // 2. 不完整不清空——只有全部条目都发出去了
                             //    才清缓冲；半途而废的导出保留记录。
                             // #80：缓冲改为 pacer-core 写入不搬移的环形
-                            // （FlightLog），数据不被覆盖前移，导出断点
-                            // 在缓冲非满期间始终有效（resume_from_note
-                            // 校验越界）。
+                            // （FlightLog）。数据不被覆盖前移时断点始终
+                            // 有效（resume_from_note 校验越界）；写满后
+                            // 覆盖最旧条目时固件 push 侧作废断点（置 0，
+                            // 下次 log 从头导出）。
                             let n = log_buf.len();
                             // 环形覆盖（wrapped）时旧断点指向的条目已被
                             // 新数据占用：作废重置（与原实现"内容前移作废
@@ -2903,12 +2914,19 @@ mod app {
                                     } else if imu_capture.active() {
                                         cli_tx.push_str("\r\n[ERR] imulog already capturing\r\n> ");
                                     } else {
-                                        let start_us =
-                                            (cortex_m::peripheral::DWT::cycle_count() as u64) / 256;
+                                        // c-wind 验收建议：记录 32 位起始时标
+                                        //（μs 域），喂样本时 wrapping_sub 换算
+                                        // 相对微秒——采集跨 DWT/μs 回绕点相对
+                                        // 时间不归零
+                                        *imu_cap_start_us32_ref =
+                                            cortex_m::peripheral::DWT::cycle_count() as u32 / 256;
+                                        // start_us 基准归零：喂样本时固件直接传
+                                        // 相对微秒（wrapping_sub 换算，回绕安全），
+                                        // t_rel = t_abs - 0 = 传入值
                                         imu_capture.start(
                                             sec,
                                             1.0 / config::CFG_CONTROL_HZ as f32,
-                                            start_us,
+                                            0,
                                         );
                                         let mut s = String::<96>::new();
                                         // sec>0 时附时限；0/缺省=不限时写满为止
@@ -2965,6 +2983,20 @@ mod app {
                                     // 下次 imulog 从断点继续）。导出过程中
                                     // 解锁不影响（采集已结束才有数据可导，
                                     // 导出只走 TX 队列）。
+                                    // c-wind 验收阻塞 3：采集中拒绝导出
+                                    // （议题口径=采集结束后再分批导出；
+                                    // 采集中导出会与 push_sample/export
+                                    // 断点推进交错，且 Deque 边写边读
+                                    // 语义不清）。
+                                    if imu_capture.active() {
+                                        let mut s = String::<96>::new();
+                                        let _ = write!(
+                                            s,
+                                            "\r\n[ERR] capture still running ({} samples, send 'imulog stop' first)\r\n> ",
+                                            imu_capture.len()
+                                        );
+                                        cli_tx.push_str(s.as_str());
+                                    } else {
                                     let total = imu_capture.len();
                                     if total == 0 {
                                         cli_tx.push_str("\r\n--- imu capture empty (start with 'imulog start') ---\r\n> ");
@@ -3013,6 +3045,7 @@ mod app {
                                             cli_tx.push_str(s.as_str());
                                         }
                                     }
+                                    } // 采集中拒绝导出的 else 结束
                                 }
                             }
                         }
@@ -3778,18 +3811,34 @@ mod app {
             cli_tx.push_str(s.as_str());
         }
         // 本拍 IMU 读成功才喂（读失败/IMU 失效不产生样本）
-        if imu_capture.active() {
+        // c-wind 验收阻塞 3：tick() 在 push_sample 之前执行，缓冲写满
+        // 发生在 push_sample 内（active 置 false），下一拍 tick() 直接
+        // 返回 false——写满提示只能从 push_sample 的停止沿报出。
+        else if imu_capture.active() {
             if let Some(s) = sample {
                 // 磁有效位与 mag_calib 同口径：ST1 DRDY=1 且 ST2 HOFL=0
                 let (st1, st2) = imu.mag_st1_st2();
                 let mag_valid = st1 & 0x01 != 0 && st2 & 0x08 == 0;
-                imu_capture.push_sample(
+                // 相对微秒：32 位 μs 域 wrapping_sub（回绕安全，c-wind
+                // 验收建议）；start_us 基准=0，t_rel=传入值
+                let t_rel_us = (s.timestamp_us as u32)
+                    .wrapping_sub(*imu_cap_start_us32_ref);
+                if imu_capture.push_sample(
                     s.accel,
                     s.gyro,
                     s.mag,
                     mag_valid,
-                    s.timestamp_us,
-                );
+                    t_rel_us as u64,
+                ) {
+                    // 写满停止沿：与 tick() 停止沿同格式提示
+                    let mut s = String::<96>::new();
+                    let _ = write!(
+                        s,
+                        "\r\n[IMULOG] capture end (full): {} samples\r\n> ",
+                        imu_capture.len()
+                    );
+                    cli_tx.push_str(s.as_str());
+                }
             }
         }
     }
@@ -4145,8 +4194,13 @@ mod app {
                 fresh: fsm.stats().fresh as u8,
             };
             // #80：环形缓冲写入不搬移（FlightLog 内部覆盖最旧，O(1)）。
-            // 导出断点不再需要因数据前移作废（log 命令侧仅在 wrapped
-            // 且断点越界时重置）。
+            // 写满后继续 push 会覆盖最旧条目：逻辑下标整体前移，旧导出
+            // 断点指向的条目已被新数据占用——继续分批导出会静默跳过
+            // 条目（c-wind 验收阻塞 2）。与原实现「内容前移作废进度」
+            // 行为一致：覆盖发生时作废导出进度，下次 log 从头导出。
+            if log_buf.is_full() {
+                log_export_idx = 0;
+            }
             log_buf.push(entry);
         }
     }

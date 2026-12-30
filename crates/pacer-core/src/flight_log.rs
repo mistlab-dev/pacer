@@ -7,11 +7,11 @@
 //! 环形缓冲（头索引 + 固定数组），容量/字段/`log` 导出格式与原实现逐字
 //! 兼容（ acceptance：相同数据下 `log` 输出与修改前逐字一致）。
 //!
-//! 内存：`LogEntry` 11 字段打包为 **11 B/条**（u16×2 + i16×3 + u8×6，
-//! Rust 结构体默认对齐不会插入填充——最大字段对齐 2，总 11 字节 2 对齐
-//! 恰好无 padding，`size_of::<LogEntry>() == 11` 有单测锁定），256 条
-//! 数组 2816 B + 头索引/计数 ≈ **2840 B**（原 `heapless::Vec` 版 2824 B
-//! 同量级）。
+//! 内存：`LogEntry` 11 字段打包为 **16 B/条**（u16×5 + u8×6，Rust 结构体
+//! 默认对齐不会插入填充——最大字段对齐 2，总 16 字节 2 对齐恰好无
+//! padding，`size_of::<LogEntry>() == 16` 有单测锁定），256 条数组
+//! 4096 B + 头索引/计数 ≈ **4108 B（32 位 MCU）/ 4120 B（64 位宿主）**
+//! （原 `heapless::Vec` 版 2824 B 同量级，换 16B/条换来写满不搬移）。
 //!
 //! ## 未解锁短时原始 IMU 采集（#80 第 2 条）
 //!
@@ -64,9 +64,10 @@ pub const FLIGHT_LOG_CAP: usize = 256;
 /// 实现，本模块提供等价的分批导出辅助 [`FlightLog::export_batch`] 与
 /// 中断恢复用的 [`FlightLog::resume_from_note`]。
 ///
-/// 内存：`entries` 数组 256 × 11 B = 2816 B（`size_of::<LogEntry>() == 11`
+/// 内存：`entries` 数组 256 × 16 B = 4096 B（`size_of::<LogEntry>() == 16`
 /// 有单测锁定；count 之外的槽位内容不读取），加头索引/计数共
-/// **2840 B**（单测 flight_log_size_matches_declaration 锁定），与原
+/// **4108 B（32 位 MCU）/ 4120 B（64 位宿主）**（单测
+/// flight_log_size_matches_declaration 用跨位宽表达式锁定），与原
 /// `heapless::Vec<LogEntry, 256>`（2824 B）同量级，无堆、无栈上大数组
 /// （固件里作为 RTIC local 资源静态存放）。
 #[derive(Debug)]
@@ -124,6 +125,12 @@ impl FlightLog {
         self.count
     }
 
+    /// 是否已写满（写满后继续 push 覆盖最旧条目，调用方据此作废
+    /// 导出断点）
+    pub fn is_full(&self) -> bool {
+        self.count == FLIGHT_LOG_CAP
+    }
+
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
@@ -164,7 +171,8 @@ impl FlightLog {
     /// 从 `start_idx` 起按时间序取最多 `max_n` 条，返回本批条目和
     /// 下次起点。`start_idx >= len()` 时返回空批（导出已完成）。
     pub fn export_batch(&self, start_idx: usize, max_n: usize) -> (usize, usize) {
-        let end = (start_idx + max_n).min(self.count);
+        // 饱和加法：断点非 0 且 max_n=usize::MAX 时防溢出 panic
+        let end = start_idx.saturating_add(max_n).min(self.count);
         let n = end.saturating_sub(start_idx);
         (start_idx, n)
     }
@@ -369,9 +377,11 @@ impl RawImuCapture {
     /// 喂入一拍样本（固件在 400 Hz 拍上用已有 `imu.read()` 结果调用，
     /// 非阻塞、只写内存）。`mag_valid` = ST1 DRDY=1 且 ST2 HOFL=0。
     ///
-    /// 未在采集时调用是 no-op（计数丢弃）；采集期间缓冲满则丢样本并
-    /// 停止（原因 Full）。加速度 0.001 m/s²、陀螺 0.01 °/s 定点化，
-    /// 磁为原始 LSB。
+    /// 未在采集时调用是 no-op（计数丢弃），返回 false；采集期间缓冲满
+    /// 则丢样本并停止（原因 Full），返回 true（停止沿——固件据此输出
+    /// `[IMULOG] capture end (full)` 提示；tick() 在 push_sample 之前
+    /// 执行，写满当拍的停止沿只能从这里报出）。
+    /// 加速度 0.001 m/s²、陀螺 0.01 °/s 定点化，磁为原始 LSB。
     pub fn push_sample(
         &mut self,
         accel: crate::imu_types::Vec3,
@@ -379,9 +389,9 @@ impl RawImuCapture {
         mag: crate::imu_types::Vec3,
         mag_valid: bool,
         t_abs_us: u64,
-    ) {
+    ) -> bool {
         if !self.active {
-            return;
+            return false;
         }
         let t_rel = (t_abs_us.saturating_sub(self.start_us).min(u32::MAX as u64)) as u32;
         let e = RawImuEntry {
@@ -402,7 +412,9 @@ impl RawImuCapture {
             self.dropped = self.dropped.wrapping_add(1);
             self.active = false;
             self.stop_reason = Some(RawImuStop::Full);
+            return true;
         }
+        false
     }
 
     /// 每拍节拍累计 + 时限/解锁检查（固件在控制拍尾调用）。
@@ -459,7 +471,10 @@ impl RawImuCapture {
         max_n: usize,
         mut emit: impl FnMut(&RawImuEntry) -> Result<(), ()>,
     ) -> usize {
-        let end = (self.export_idx + max_n).min(self.entries.len());
+        let end = self
+            .export_idx
+            .saturating_add(max_n)
+            .min(self.entries.len());
         let mut sent = 0usize;
         while self.export_idx < end {
             // heapless 0.8 Deque 无 Index：用 iter().nth() 取第 i 条
@@ -513,22 +528,29 @@ mod tests {
     /* ---------- 飞行记录环形缓冲 ---------- */
 
     #[test]
-    fn log_entry_size_is_11_bytes() {
-        // 内存占用声明的前提：无 padding
-        assert_eq!(core::mem::size_of::<LogEntry>(), 11);
+    fn log_entry_size_is_16_bytes() {
+        // u16×5 + u8×6 = 10+6 = 16 B，最大字段对齐 2，无 padding
+        // （c-wind 验收：旧断言 11 B 与实际布局不符——5 个 2B 字段
+        // t_s/roll/pitch/alt_cm/tick_us + 6 个 1B 字段 state/thr/m2/m3/m4/fresh）
+        assert_eq!(core::mem::size_of::<LogEntry>(), 16);
     }
 
     #[test]
     fn flight_log_size_matches_declaration() {
-        // entries 256×11=2816 + head(usize) + count(usize) + wrapped(bool)。
-        // 结构体对齐 8（usize）：2816+8+8+1=2833 → 对齐取整 2840。
-        // PR 中声明的内存占用以此实测值为准；对齐填充变化时同步更新 PR 文案。
+        // entries 256×16=4096 + head(usize) + count(usize) + wrapped(bool)。
+        // 32 位 MCU：4096+4+4+1=4105 → 对齐 4 → 4108；
+        // 64 位宿主：4096+8+8+1=4113 → 对齐 8 → 4120。
+        // 断言用跨 32/64 位表达式（不硬编码单平台数值）：
+        // 结构体大小 = 数组 + 2×usize + bool 向上取整到 usize 对齐。
         let entry_sz = core::mem::size_of::<LogEntry>();
+        let usz = core::mem::size_of::<usize>();
         let total = core::mem::size_of::<FlightLog>();
-        assert_eq!(entry_sz, 11);
-        // 2840 = 2816 + 8 + 8 + 1，向上对齐到 8 字节
-        assert_eq!(total, 2840);
-        assert!(total <= FLIGHT_LOG_CAP * entry_sz + 2 * core::mem::size_of::<usize>() + 8);
+        assert_eq!(entry_sz, 16);
+        // 数组 + head + count + wrapped(bool)，向上取整到 usize 对齐：
+        // 32 位 4105→4108 / 64 位 4113→4120
+        let raw = FLIGHT_LOG_CAP * entry_sz + 2 * usz + 1;
+        assert_eq!(total, raw.div_ceil(usz) * usz);
+        assert!(total <= FLIGHT_LOG_CAP * entry_sz + 3 * usz);
     }
 
     #[test]
@@ -575,6 +597,24 @@ mod tests {
         log.push(entry(257));
         assert_eq!(log.get(0).unwrap().t_s, 2);
         assert_eq!(log.get(255).unwrap().t_s, 257);
+    }
+
+    #[test]
+    fn flight_log_is_full_and_wrap_resets_export_semantics() {
+        // c-wind 验收阻塞 2：写满后继续 push 覆盖最旧条目，固件 push 侧
+        // 以 is_full() 判断作废导出断点（与原实现「内容前移作废进度」
+        // 行为一致）。本单测锁定 is_full 语义与覆盖后时间序正确性。
+        let mut log = FlightLog::new();
+        assert!(!log.is_full());
+        for i in 0..256u16 {
+            log.push(entry(i));
+        }
+        assert!(log.is_full());
+        assert_eq!(log.len(), FLIGHT_LOG_CAP);
+        // 覆盖一条后仍满
+        log.push(entry(256));
+        assert!(log.is_full());
+        assert_eq!(log.get(0).unwrap().t_s, 1);
     }
 
     #[test]
@@ -737,19 +777,51 @@ mod tests {
 
     #[test]
     fn raw_imu_quantization_and_timestamp_relative() {
+        // c-wind 验收：旧用例 sample_vecs(5_005_000) 的 ax=0.01×5005000
+        // 远超 i16 量程（×1000 后饱和 32767），与断言 ax==10 矛盾。
+        // 改为构造明确固定向量验证正常量程定点换算。
         let mut c = RawImuCapture::new();
         c.start(0.0, 0.0025, 5_000_000);
-        let (a, g, m, _) = sample_vecs(5_005_000);
-        c.push_sample(a, g, m, true, 5_005_000);
+        c.push_sample(
+            Vec3::new(0.01, -0.02, 9.81),
+            Vec3::new(1.5, -2.5, 0.25),
+            Vec3::new(120.0, -130.0, 240.0),
+            true,
+            5_005_000,
+        );
         let e = c.get(0).unwrap();
         assert_eq!(e.t_rel_us, 5000);
         // 0.01 m/s² × 1000 = 10
         assert_eq!(e.ax, 10);
+        assert_eq!(e.ay, -20);
         assert_eq!(e.az, 9810);
         // 1.5 °/s × 100 = 150
         assert_eq!(e.gx, 150);
+        assert_eq!(e.gy, -250);
+        assert_eq!(e.gz, 25);
         assert_eq!(e.mx, 120);
+        assert_eq!(e.my, -130);
+        assert_eq!(e.mz, 240);
         assert_eq!(e.flags, 1);
+    }
+
+    #[test]
+    fn raw_imu_quantization_saturates_out_of_range() {
+        // 超量程饱和：×1000 后超 i16::MAX 截到 32767（不回绕）
+        let mut c = RawImuCapture::new();
+        c.start(0.0, 0.0025, 0);
+        c.push_sample(
+            Vec3::new(500.0, -500.0, 9.81),
+            Vec3::new(400.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            false,
+            0,
+        );
+        let e = c.get(0).unwrap();
+        assert_eq!(e.ax, i16::MAX);
+        assert_eq!(e.ay, i16::MIN);
+        assert_eq!(e.gx, i16::MAX);
+        assert_eq!(e.flags, 0);
     }
 
     #[test]
