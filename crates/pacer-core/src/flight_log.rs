@@ -7,11 +7,11 @@
 //! 环形缓冲（头索引 + 固定数组），容量/字段/`log` 导出格式与原实现逐字
 //! 兼容（ acceptance：相同数据下 `log` 输出与修改前逐字一致）。
 //!
-//! 内存：`LogEntry` 11 字段打包为 **16 B/条**（u16×5 + u8×6，Rust 结构体
-//! 默认对齐不会插入填充——最大字段对齐 2，总 16 字节 2 对齐恰好无
-//! padding，`size_of::<LogEntry>() == 16` 有单测锁定），256 条数组
-//! 4096 B + 头索引/计数 ≈ **4108 B（32 位 MCU）/ 4120 B（64 位宿主）**
-//! （原 `heapless::Vec` 版 2824 B 同量级，换 16B/条换来写满不搬移）。
+//! 内存：`LogEntry` 16 B/条（repr(Rust) 自动重排：u16/i16×5 + u8×6 =
+//! 16 字节，对齐 2 无 padding，`size_of::<LogEntry>() == 16` 有单测
+//! 锁定），256 条数组 4096 B + 头索引/计数 = **4120 B（64 位宿主）/
+//! 4108 B（32 位 MCU）**（原 `heapless::Vec<LogEntry, 256>` 版结构体
+//! 同为 16 B/条，同量级）。
 //!
 //! ## 未解锁短时原始 IMU 采集（#80 第 2 条）
 //!
@@ -66,10 +66,10 @@ pub const FLIGHT_LOG_CAP: usize = 256;
 ///
 /// 内存：`entries` 数组 256 × 16 B = 4096 B（`size_of::<LogEntry>() == 16`
 /// 有单测锁定；count 之外的槽位内容不读取），加头索引/计数共
-/// **4108 B（32 位 MCU）/ 4120 B（64 位宿主）**（单测
+/// **4120 B（64 位宿主）/ 4108 B（32 位 MCU）**（单测
 /// flight_log_size_matches_declaration 用跨位宽表达式锁定），与原
-/// `heapless::Vec<LogEntry, 256>`（2824 B）同量级，无堆、无栈上大数组
-/// （固件里作为 RTIC local 资源静态存放）。
+/// `heapless::Vec<LogEntry, 256>`（同条目 16 B）完全一致，
+/// 无堆、无栈上大数组（固件里作为 RTIC local 资源静态存放）。
 #[derive(Debug)]
 pub struct FlightLog {
     entries: [LogEntry; FLIGHT_LOG_CAP],
@@ -529,25 +529,22 @@ mod tests {
 
     #[test]
     fn log_entry_size_is_16_bytes() {
-        // u16×5 + u8×6 = 10+6 = 16 B，最大字段对齐 2，无 padding
-        // （c-wind 验收：旧断言 11 B 与实际布局不符——5 个 2B 字段
-        // t_s/roll/pitch/alt_cm/tick_us + 6 个 1B 字段 state/thr/m2/m3/m4/fresh）
+        // repr(Rust) 自动重排字段：u16/i16×5 + u8×6 = 16 字节，对齐 2
+        // 无 padding（原固件 heapless::Vec 版同结构体同为 16 B）
         assert_eq!(core::mem::size_of::<LogEntry>(), 16);
     }
 
     #[test]
     fn flight_log_size_matches_declaration() {
         // entries 256×16=4096 + head(usize) + count(usize) + wrapped(bool)。
+        // 断言用跨 32/64 位表达式（不硬编码单平台数值，c-wind 验收要求）：
         // 32 位 MCU：4096+4+4+1=4105 → 对齐 4 → 4108；
         // 64 位宿主：4096+8+8+1=4113 → 对齐 8 → 4120。
-        // 断言用跨 32/64 位表达式（不硬编码单平台数值）：
-        // 结构体大小 = 数组 + 2×usize + bool 向上取整到 usize 对齐。
         let entry_sz = core::mem::size_of::<LogEntry>();
         let usz = core::mem::size_of::<usize>();
         let total = core::mem::size_of::<FlightLog>();
         assert_eq!(entry_sz, 16);
-        // 数组 + head + count + wrapped(bool)，向上取整到 usize 对齐：
-        // 32 位 4105→4108 / 64 位 4113→4120
+        // 数组 + head + count + wrapped(bool)，向上取整到 usize 对齐
         let raw = FLIGHT_LOG_CAP * entry_sz + 2 * usz + 1;
         assert_eq!(total, raw.div_ceil(usz) * usz);
         assert!(total <= FLIGHT_LOG_CAP * entry_sz + 3 * usz);
@@ -671,9 +668,11 @@ mod tests {
 
     use crate::imu_types::Vec3;
 
+    /// 恒定样本（静止水平 + 恒定角速度 + 恒定磁）；t 只作时间戳，
+    /// 不进数值（避免量化断言随 t 漂移）。
     fn sample_vecs(t: u64) -> (Vec3, Vec3, Vec3, u64) {
         (
-            Vec3::new(0.01 * t as f32, -0.02, 9.81),
+            Vec3::new(0.01, -0.02, 9.81),
             Vec3::new(1.5, -2.5, 0.25),
             Vec3::new(120.0, -130.0, 240.0),
             t,
