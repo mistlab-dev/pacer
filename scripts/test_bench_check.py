@@ -310,7 +310,8 @@ class TestReadonlyWhitelist(unittest.TestCase):
 
     def test_no_arbitrary_command_entry(self):
         # 脚本不提供发送任意命令的入口：run_check 只发 READONLY_COMMANDS
-        src = open(os.path.join(HERE, "bench_check.py"), encoding="utf-8").read()
+        with open(os.path.join(HERE, "bench_check.py"), encoding="utf-8") as fh:
+            src = fh.read()
         self.assertNotIn("input(", src, "脚本不得从 stdin 读任意命令")
         # backend.write 只出现在 collect 之前的白名单循环里
         writes = [m.start() for m in re.finditer(r"backend\.write\(", src)]
@@ -328,7 +329,8 @@ class TestReadonlyWhitelist(unittest.TestCase):
 
     def test_magtest_scan_disarmed_only_documented(self):
         # magtest/scan 固件侧仅 Disarmed 允许——脚本注释须说明
-        src = open(os.path.join(HERE, "bench_check.py"), encoding="utf-8").read()
+        with open(os.path.join(HERE, "bench_check.py"), encoding="utf-8") as fh:
+            src = fh.read()
         self.assertIn("仅 Disarmed", src)
 
 
