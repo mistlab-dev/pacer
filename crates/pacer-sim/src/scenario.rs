@@ -35,6 +35,8 @@ pub enum TofInject {
 /// #22：GPS 注入模式。Off=未装传感器（默认，与现网一致）；Normal=
 /// 10Hz 有效 GGA 流；ChecksumErr=坏校验帧；InvalidFix=quality=0 帧；
 /// Silence=字节流停止。不健康特征由 GpsBoundary（固件同一实现）判别。
+/// #79：LowSats=卫星数不足（sats=3，定位有效但质量不合格）；
+/// HighHdop=HDOP 过大（2.5）；MissingQuality=质量字段缺失（短句）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpsInject {
     Off,
@@ -42,14 +44,77 @@ pub enum GpsInject {
     ChecksumErr,
     InvalidFix,
     Silence,
+    LowSats,
+    HighHdop,
+    MissingQuality,
 }
 
 /// #22：模拟 GPS 原点（度）——任意中纬度参考点，仅合成数据用
 pub const GPS_LAT0: f32 = 48.0;
 pub const GPS_LON0: f32 = 11.0;
 
+/// #79 复验四：慢变偏置时间常数（s）。民用 GPS 误差以秒级相关偏置为
+/// 主（电离层/星历/钟差慢变）。补充场景 gps_pos_hold_noise_slow_bias
+/// 用（偏置 τ=6s、每轴稳态 std 0.5m，叠加独立 ±0.30m 抖动——产品复
+/// 验四指定口径；该场景不代替主场景）。
+pub const GPS_NOISE_BIAS_TAU_S: f32 = 6.0;
+/// #79 复验四：慢变偏置补充场景的帧间独立抖动幅度（m，每轴均匀
+/// ±此值）。与产品复验口径一致（±0.30）；主场景逐帧独立 ±1.5m 直接
+/// 由 gps_noise_m 注入，不用此常量。
+pub const GPS_NOISE_JITTER_M: f32 = 0.30;
+
+/// #79 复验五（产品第 1 条）：GPS 噪声独立流种子派生——splitmix32
+/// 雪崩混合，与共享 Noise 流（SIM_SEED 原样）解耦。**只改 GPS 噪声
+/// 自己的派生，不改共享 `Noise::new()`（含其内部的 `seed | 1`）**。
+///
+/// **种子碰撞修复（复验五产品阻塞 1）**：改用 splitmix32 雪崩混合
+/// 派生（产品指定改法——修 `gps_noise_seed()` 本身，不靠改种子表）。
+/// 上一版只把种子表的 2 换成 71：表内两两不同但派生碰撞仍在（2/3
+/// 异或派生仅差最低位被 `Noise::new()` 的 `seed | 1` 抹平），且官方
+/// 20 种子 max 2.48m 贴线、产品实测 180 个未挑选种子出现 2.9m 超限
+/// ——不能说明控制在未挑选噪声下满足 <2.5m。本版派生改 splitmix32
+/// （任意相邻种子派生值雪崩分离），种子表恢复官方 20 个素数（含 2）；
+/// 配合定点控制整改（PosHoldCtrl 速度设定点低通 + 位置环增益 0.8 +
+/// RMC 停发降级模式）把未挑选种子扫描压到阈值内。验收不仅看这组：
+/// 另以 ≥100 个未挑选种子闭环场景（gps_pos_hold_noise_scan 1000..1099
+/// 与 gps_pos_hold_noise_wide 1..=120）共同验证。不改共享
+/// `Noise::new()`。
+pub fn gps_noise_seed(base: u32) -> u32 {
+    let mut z = base.wrapping_add(0x9E37_79B9);
+    z = (z ^ (z >> 16)).wrapping_mul(0x21F0_AAAD);
+    z = (z ^ (z >> 15)).wrapping_mul(0x735A_2D97);
+    z ^ (z >> 15)
+}
+
+/// #79 复验四：噪声/速度场景共用固定种子表（20 个素数，两两不同）。
+/// 复验五：恢复官方 20 个素数（含 1 与 2）——碰撞由派生函数
+/// splitmix32 修复（见 gps_noise_seed），不再靠替换表项回避；验收
+/// 不仅看这组，另以 ≥100 个未挑选种子闭环场景共同验证。
+pub const GPS_NOISE_SEEDS: [u32; 20] = [
+    1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67,
+];
+
+/// #79 复验四：RMC 速度噪声独立流种子派生（补充场景 gps_pos_hold_
+/// noise_speed 用：速度每轴独立均匀 ±0.10 m/s，**与位置噪声不同的
+/// 随机状态**）。splitmix32 混合（独立流任意派生均可，用雪崩混合
+/// 避免与位置流同相位）。
+pub fn gps_speed_noise_seed(base: u32) -> u32 {
+    let mut z = base ^ 0x1E5F_B9A7;
+    z = z.wrapping_add(0x9E37_79B9);
+    z = (z ^ (z >> 16)).wrapping_mul(0x21F0_AAAD);
+    z = (z ^ (z >> 15)).wrapping_mul(0x735A_2D97);
+    z ^ (z >> 15)
+}
+
 /// 构造一条带校验和的 GGA 语句（合成数据；浮点格式与 NMEA ddmm.mmmm 约定）
+/// #79：补上定位质量字段——卫星数 sats 与 HDOP hdop（默认 10 颗 / 0.9
+/// 合格；质量拒绝场景传 sats=0/hdop 缺失构造不合格帧）。
 pub fn gga_sentence(lat_deg: f32, lon_deg: f32, quality: u8) -> String {
+    gga_sentence_q(lat_deg, lon_deg, quality, 10, "0.9")
+}
+
+/// #79：带质量字段的 GGA 构造（hdop 传空串 = 字段缺失）
+pub fn gga_sentence_q(lat_deg: f32, lon_deg: f32, quality: u8, sats: u8, hdop: &str) -> String {
     // ddmm.mmmmm：lat 2 位度、lon 3 位度
     let lat_abs = lat_deg.abs();
     let lon_abs = lon_deg.abs();
@@ -60,7 +125,26 @@ pub fn gga_sentence(lat_deg: f32, lon_deg: f32, quality: u8) -> String {
     let lat_h = if lat_deg >= 0.0 { 'N' } else { 'S' };
     let lon_h = if lon_deg >= 0.0 { 'E' } else { 'W' };
     let body = format!(
-        "GPGGA,123519,{:02}{:08.5},{},{:03}{:08.5},{},{:02},08,0.9,545.4,M,46.9,M,,",
+        "GPGGA,123519,{:02}{:08.5},{},{:03}{:08.5},{},{:02},{:02},{},545.4,M,46.9,M,,",
+        lat_d, lat_m, lat_h, lon_d, lon_m, lon_h, quality, sats, hdop
+    );
+    let cs = pacer_core::gps::nmea_checksum(&body);
+    format!("${}*{:02X}\r\n", body, cs)
+}
+
+/// #79：带质量字段缺失的 GGA 构造（短句，只有 quality——字段缺失不
+/// 合格路径的测试数据）
+pub fn gga_sentence_missing_quality(lat_deg: f32, lon_deg: f32, quality: u8) -> String {
+    let lat_abs = lat_deg.abs();
+    let lon_abs = lon_deg.abs();
+    let lat_d = lat_abs as u32;
+    let lon_d = lon_abs as u32;
+    let lat_m = (lat_abs - lat_d as f32) * 60.0;
+    let lon_m = (lon_abs - lon_d as f32) * 60.0;
+    let lat_h = if lat_deg >= 0.0 { 'N' } else { 'S' };
+    let lon_h = if lon_deg >= 0.0 { 'E' } else { 'W' };
+    let body = format!(
+        "GPGGA,123519,{:02}{:08.5},{},{:03}{:08.5},{},{:02}",
         lat_d, lat_m, lat_h, lon_d, lon_m, lon_h, quality
     );
     let cs = pacer_core::gps::nmea_checksum(&body);
@@ -164,6 +248,72 @@ pub struct Rig {
     /// #78：Frozen 注入锁定的气压值（切换到 Frozen 模式的首帧锁定）
     frozen_pa: Option<f32>,
     tick_count: u32,
+    /// #79：上一拍飞行状态（解锁沿检测：Disarmed→Armed 时按质量规则
+    /// 记录回家点，与固件同一逻辑）。
+    prev_flight_state: FlightState,
+    /// #79：GPS 注入帧率（Hz，默认 10）。Normal/InvalidFix/ChecksumErr
+    /// 模式按此节奏发帧；0 视为 10（防除零）。
+    pub gps_hz: u32,
+    /// #79：GPS 注入坐标噪声幅度（m，每轴均匀 ±此值，逐帧独立，默认
+    /// 0=无噪声）。>0 时每帧坐标叠加独立伪随机水平偏移（带噪声定点
+    /// 保持场景用；模型见 gps_fix_coord 注释）。
+    pub gps_noise_m: f32,
+    /// #79 复验三：GPS 噪声独立随机流（与共享 Noise 解耦，逐帧推进——
+    /// 产品指定：不得用 tick_count 当种子，相邻帧相关须 |ρ|<0.15）。
+    /// 只在 gps_noise_m > 0 时推进；既有场景（noise=0）不触碰、逐位
+    /// 不变。种子 = gps_noise_seed(SIM_SEED 派生)。
+    gps_rng: Noise,
+    /// #79 复验三：慢变偏置状态（一阶低通输出，m，世界系 x/y）。仅
+    /// 补充场景（gps_noise_bias_std_m > 0）演化；主场景不触碰。
+    gps_noise_bias: (f32, f32),
+    /// #79 复验四：慢变偏置每轴稳态标准差（m；>0 启用，τ=
+    /// GPS_NOISE_BIAS_TAU_S 一阶低通演化）。产品复验四指定口径：补充
+    /// 场景 gps_pos_hold_noise_slow_bias 用 0.5；主场景 0（不启用）。
+    pub gps_noise_bias_std_m: f32,
+    /// #79 复验四：RMC 对地速度噪声幅度（m/s，每轴独立均匀 ±此值；
+    /// 与位置噪声不同的随机状态 gps_speed_rng）。0=无噪声（主场景/
+    /// 既有场景不变；RMC 速度=plant 真值——见 rmc_bytes 注释）。
+    /// 补充场景 gps_pos_hold_noise_speed 用 0.10（产品复验四指定）。
+    pub gps_speed_noise_mps: f32,
+    /// #79 复验四：RMC 速度噪声独立随机流（种子 gps_speed_noise_seed
+    /// 派生，与位置噪声流/共享流解耦）。只在 gps_speed_noise_mps > 0
+    /// 时推进。
+    gps_speed_rng: Noise,
+    /// #79 复验四：GGA/RMC 分拍到达模式（产品复验四第 1 条——真实
+    /// 串口逐字节到达，同一周期的 GGA 与 RMC 可分属不同控制拍）。
+    pub gps_split: GpsSplitMode,
+    /// #79 复验四：分拍模式下缓存的本周期语句字节（GGA 先到→缓存
+    /// RMC；RMC 先到→缓存 GGA），下一拍发出。坐标/速度取自同一解算
+    /// 周期（噪声流每周期只推进一次，三种模式可比）。
+    gps_pending: Option<Vec<u8>>,
+    /// #79 复验四：注入 RMC 对地速度/航向（标准 NMEA 流每周期连发
+    /// $GNGGA+$GNRMC）。false=只发 GGA（既有场景/既有数值不变）；
+    /// true=每帧补一条 RMC（速度=plant 真速度、航向=真航向）。
+    pub gps_rmc_on: bool,
+    /// #79 复验五（产品阻塞 2）：RMC 停发场景——GPS 解算周期号（从
+    /// 0 计）超过此值后只发有效 GGA、不再发 RMC（模拟真实 GPS 速度
+    /// 语句停发/降级，GGA 继续带保留的旧速度字段）。None=不停发。
+    /// 周期号 = tick_count / every（每帧一个解算周期）。
+    pub gps_rmc_stop_after_period: Option<u32>,
+    /// #79 复验六（产品阻塞 2）：RMC 停发控制拍号（从 0 计）——
+    /// tick_count 超过此值后只发有效 GGA、不再发 RMC。与
+    /// gps_rmc_stop_after_period 二选一：周期号口径从仿真开始计（
+    /// 复验五原口径），拍号口径由场景在**锁定后**动态设置（复验六
+    /// 指定「从锁定时刻开始计时」——10Hz 下固定周期号会在锁定前就
+    /// 停发）。None=不启用。
+    pub gps_rmc_stop_at_tick: Option<u32>,
+}
+
+/// #79 复验四：GGA/RMC 到达节奏（产品复验四第 1 条补测试的三种输入）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpsSplitMode {
+    /// 同拍：GGA+RMC 拼在同一批字节（旧实现/主场景口径）
+    #[default]
+    SameTick,
+    /// GGA 先到、RMC 下一拍（2.5ms 后）到——产品复现的阻塞工况
+    GgaThenRmc,
+    /// RMC 先到、GGA 下一拍到——结果也必须使用最新 RMC
+    RmcThenGga,
 }
 
 /// #78：气压注入模式（同 TofInject/GpsInject 家族口径）
@@ -189,7 +339,8 @@ impl Rig {
         )
     }
 
-    /// 临时诊断：指定种子构造（诊断后删）
+    /// 指定种子构造（#79 复验三：20 种子噪声场景用；new() 默认走
+    /// SIM_SEED 环境变量，既有场景不受影响）。
     pub fn new_with_seed(seed: u32) -> Self {
         let mut ctrl = ControlLoop::new();
         ctrl.set_imu_ok(true);
@@ -222,6 +373,19 @@ impl Rig {
             baro_boundary: BaroBoundary::new(false),
             frozen_pa: None,
             tick_count: 0,
+            prev_flight_state: FlightState::Disarmed,
+            gps_hz: 10,
+            gps_noise_m: 0.0,
+            gps_rng: Noise::new(gps_noise_seed(seed)),
+            gps_noise_bias: (0.0, 0.0),
+            gps_noise_bias_std_m: 0.0,
+            gps_speed_noise_mps: 0.0,
+            gps_speed_rng: Noise::new(gps_speed_noise_seed(seed)),
+            gps_split: GpsSplitMode::SameTick,
+            gps_pending: None,
+            gps_rmc_on: false,
+            gps_rmc_stop_after_period: None,
+            gps_rmc_stop_at_tick: None,
         }
     }
 
@@ -307,26 +471,97 @@ impl Rig {
     /// 坐标从 plant 真值位置（世界平面 m）换算：lat = LAT0 + x/111320，
     /// lon = LON0 + y/(111320·cos lat)（等距柱面近似，与 gps.rs
     /// local_pos_from_fix 同族）。
+    /// #79：帧率由 gps_hz 控制（默认 10Hz）；gps_noise_m > 0 时每帧
+    /// 坐标叠加该幅度的伪随机水平偏移（带噪声定点保持场景用，噪声
+    /// 走共享 Noise 流、不消耗既有 IMU/ToF 噪声序列——用独立 LCG，
+    /// 保证既有场景逐位不变）。
     fn gps_bytes(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
+        // 帧间隔拍数：400Hz 控制 / gps_hz（0 视为 10 防除零）
+        let hz = if self.gps_hz == 0 { 10 } else { self.gps_hz };
+        let every = (400 / hz).max(1);
         match self.gps_mode {
-            GpsInject::Off => {}
-            GpsInject::Silence => {}
+            GpsInject::Off => {
+                // #79 复验四：断流/关闭时清分拍缓存（防止恢复 Normal
+                // 后发出滞留的旧周期语句）
+                self.gps_pending = None;
+            }
+            GpsInject::Silence => {
+                self.gps_pending = None;
+            }
             GpsInject::Normal => {
-                if self.tick_count % 40 == 0 {
-                    // 10Hz GGA：plant 位置 → 度
-                    let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
-                    let lon = GPS_LON0
-                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
-                    let s = gga_sentence(lat, lon, 1);
-                    out.extend_from_slice(s.as_bytes());
+                // #79 复验四：GGA/RMC 到达节奏（gps_split）。三种模式
+                // 下噪声流每周期都只推进一次（坐标/速度取自同一解算
+                // 周期），分拍只是把同周期语句拆到相邻两拍发出——与
+                // 真实串口逐字节到达一致。
+                // #79 复验五（产品第 2 条闭环场景）：RMC 停发——
+                // gps_rmc_stop_after_period=Some(p) 时前 p 个解算周期发
+                // GGA+RMC、之后只发有效 GGA（RMC 停发、GGA 继续的回退
+                // 工况；GGA 字段保留行为不变，过期 RMC 速度由
+                // pos_boundary 按 1s 超时窗判定）。
+                let period = (self.tick_count / every) as u32;
+                let rmc_active = self.gps_rmc_on
+                    && self
+                        .gps_rmc_stop_after_period
+                        .map_or(true, |p| period <= p)
+                    // #79 复验六：锁定后动态停发（拍号口径，场景在锁定
+                    // 后设置 stop 时刻——「从锁定时刻开始计时」）
+                    && self
+                        .gps_rmc_stop_at_tick
+                        .map_or(true, |t| self.tick_count <= t);
+                let phase = self.tick_count % every;
+                match self.gps_split {
+                    GpsSplitMode::SameTick => {
+                        if phase == 0 {
+                            // GGA：plant 位置 → 度（含噪声偏移）
+                            let (lat, lon) = self.gps_fix_coord();
+                            let s = gga_sentence(lat, lon, 1);
+                            out.extend_from_slice(s.as_bytes());
+                            // #79 复验三：标准流每周期连发 $GNGGA+$GNRMC（RMC 带
+                            // 对地速度/航向，速度反馈首选来源；坐标=同帧 GGA 坐
+                            // 标，都含测量噪声——不得用真值坐标稀释噪声口径）。
+                            // 既有场景不开启（gps_rmc_on=false），数值逐位不变。
+                            if rmc_active {
+                                out.extend_from_slice(&self.rmc_bytes(lat, lon));
+                            }
+                        }
+                    }
+                    GpsSplitMode::GgaThenRmc => {
+                        if phase == 0 {
+                            // 本拍：GGA（同周期坐标）；RMC 生成后缓存、
+                            // 下一拍发出（同一解算周期的数据分两拍到达）
+                            let (lat, lon) = self.gps_fix_coord();
+                            let s = gga_sentence(lat, lon, 1);
+                            out.extend_from_slice(s.as_bytes());
+                            if rmc_active {
+                                self.gps_pending = Some(self.rmc_bytes(lat, lon));
+                            }
+                        } else if phase == 1 {
+                            if let Some(r) = self.gps_pending.take() {
+                                out.extend_from_slice(&r);
+                            }
+                        }
+                    }
+                    GpsSplitMode::RmcThenGga => {
+                        if phase == 0 {
+                            // 本拍：RMC 先到（同周期坐标）；GGA 缓存下一拍
+                            let (lat, lon) = self.gps_fix_coord();
+                            if rmc_active {
+                                out.extend_from_slice(&self.rmc_bytes(lat, lon));
+                            }
+                            let s = gga_sentence(lat, lon, 1);
+                            self.gps_pending = Some(s.into_bytes());
+                        } else if phase == 1 {
+                            if let Some(g) = self.gps_pending.take() {
+                                out.extend_from_slice(&g);
+                            }
+                        }
+                    }
                 }
             }
             GpsInject::ChecksumErr => {
-                if self.tick_count % 40 == 0 {
-                    let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
-                    let lon = GPS_LON0
-                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
                     let mut s = gga_sentence(lat, lon, 1).into_bytes();
                     // 只翻转两位校验和（与原值不同且仍是 ASCII 十六进制），
                     // 保留句尾 \r\n——解析器收到完整行才走校验失败路径
@@ -340,16 +575,150 @@ impl Rig {
                 }
             }
             GpsInject::InvalidFix => {
-                if self.tick_count % 40 == 0 {
-                    let lat = GPS_LAT0 + self.plant.pos_x / 111_320.0;
-                    let lon = GPS_LON0
-                        + self.plant.pos_y / (111_320.0 * GPS_LAT0.to_radians().cos());
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
                     let s = gga_sentence(lat, lon, 0); // quality=0 无效定位
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            // #79：卫星数不足（sats=3 < 6）——定位有效但质量不合格
+            GpsInject::LowSats => {
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
+                    let s = gga_sentence_q(lat, lon, 1, 3, "0.9");
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            // #79：HDOP 过大（2.5 > 2.0）——定位有效但质量不合格
+            GpsInject::HighHdop => {
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
+                    let s = gga_sentence_q(lat, lon, 1, 10, "2.5");
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            // #79：质量字段缺失（短句只有 quality）——定位有效但质量不合格
+            GpsInject::MissingQuality => {
+                if self.tick_count % every == 0 {
+                    let (lat, lon) = self.gps_fix_coord();
+                    let s = gga_sentence_missing_quality(lat, lon, 1);
                     out.extend_from_slice(s.as_bytes());
                 }
             }
         }
         out
+    }
+
+    /// #79：本帧 GPS 坐标（plant 真值 → 度 + 可选噪声偏移）。噪声用
+    /// 独立小 LCG（不消耗共享 Noise 流，既有场景逐位不变），幅度
+    /// gps_noise_m（米）→ 度换算（纬度 1°≈111320m，经度按 cos 收缩）。
+    ///
+    /// #79 复验三（产品指定口径）：噪声发生器改为 **Rig 内保存随机
+    /// 状态、逐帧推进**（gps_rng: Noise），不得用 tick_count 当种子——
+    /// 旧实现按拍数哈希派生种子，5Hz/10Hz 下相邻帧相关高达 0.82/0.91
+    /// （x 轴呈缓慢斜坡）。新实现每帧推进两次 LCG 各取高 16 位，逐帧
+    /// 独立均匀 ±gps_noise_m（每轴），相邻帧相关 |ρ|<0.05（实测见 PR）。
+    fn gps_fix_coord(&mut self) -> (f32, f32) {
+        let (dx, dy) = if self.gps_noise_m > 0.0 {
+            // 独立 LCG 逐帧推进（Rig 保存状态）：与 Noise（共享流）解耦，
+            // 既有场景（noise=0）不推进、逐位不变。每帧两次 LCG 各取
+            // 高 16 位（高位质量最好），u ∈ [0,1) → ±gps_noise_m。
+            let s1 = self.gps_rng.next_u32();
+            let s2 = self.gps_rng.next_u32();
+            let u1 = ((s1 >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5; // [-0.5, 0.5)
+            let u2 = ((s2 >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+            let mut dx = self.gps_noise_m * 2.0 * u1;
+            let mut dy = self.gps_noise_m * 2.0 * u2;
+            // —— 慢变偏置（仅 gps_noise_bias_std_m > 0 时启用，补充
+            // 场景 gps_pos_hold_noise_slow_bias 用，产品复验四指定口
+            // 径：τ=6s、每轴稳态 std 0.5m）：一阶低通
+            // 白噪声（时间常数 τ=6s），叠加在独立抖动上。主场景（逐帧
+            // 独立口径）不启用。
+            if self.gps_noise_bias_std_m > 0.0 {
+                let hz = if self.gps_hz == 0 { 10 } else { self.gps_hz };
+                let dt_frame = (400.0 / hz as f32) * DT;
+                let alpha = dt_frame / (GPS_NOISE_BIAS_TAU_S + dt_frame);
+                let s3 = self.gps_rng.next_u32();
+                let s4 = self.gps_rng.next_u32();
+                let w1 = ((s3 >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+                let w2 = ((s4 >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+                // σ_w 使稳态 std = gps_noise_bias_std_m（±3σ ≈ 1.5m 包络）
+                let sigma_w =
+                    self.gps_noise_bias_std_m / (alpha / (2.0 - alpha)).sqrt();
+                // #79 复验五（产品阻塞 4）：驱动噪声乘 √3——w 在
+                // [-0.5,0.5) 均匀分布、std(w)=1/√12，公式只补偿了低通
+                // 增益、没补偿输入标准差（驱动 std 只有 sigma_w/√3），
+                // 实际稳态 std 只有标注的 ~0.29m（复验实测 0.34m）。
+                // ×√3 后每轴稳态 std 达标注的 0.5m（实测 0.62/0.58m
+                // 含 ±0.30m 抖动合成）。
+                let sqrt3 = 3.0f32.sqrt();
+                let (bx, by) = self.gps_noise_bias;
+                let nbx = bx + (sigma_w * 2.0 * sqrt3 * w1 - bx) * alpha;
+                let nby = by + (sigma_w * 2.0 * sqrt3 * w2 - by) * alpha;
+                self.gps_noise_bias = (nbx, nby);
+                dx += nbx;
+                dy += nby;
+            }
+            (dx, dy)
+        } else {
+            (0.0, 0.0)
+        };
+        let lat = GPS_LAT0 + (self.plant.pos_x + dx) / 111_320.0;
+        let lon = GPS_LON0
+            + (self.plant.pos_y + dy) / (111_320.0 * GPS_LAT0.to_radians().cos());
+        (lat, lon)
+    }
+
+    /// #79 复验三：RMC 语句（坐标 = 同帧 GGA 坐标——真实 GPS 同一解算
+    /// 周期的 GGA/RMC 坐标一致、都含测量噪声；对地速度/航向 = plant
+    /// 真值，RMC 速度不含位置噪声，是位置边界速度反馈的首选来源
+    /// （pos_boundary.rs））。
+    ///
+    /// #79 复验四（产品第 4 条）：仿真 RMC 速度**是真实速度**（不是
+    /// 带噪位置差分、也无平滑），结果偏理想、不能当作带真实速度误差
+    /// 的测量——PR 说明必须注明。补充场景 gps_pos_hold_noise_speed 在
+    /// 速度上叠加每轴独立均匀 ±gps_speed_noise_mps（独立随机状态
+    /// gps_speed_rng，与位置噪声流解耦）评估速度测量误差的影响。
+    fn rmc_bytes(&mut self, lat: f32, lon: f32) -> Vec<u8> {
+        // 对地速度：plant 真速度（m/s）+ 可选每轴独立噪声 → 模长/航向
+        let (vx, vy) = if self.gps_speed_noise_mps > 0.0 {
+            let s1 = self.gps_speed_rng.next_u32();
+            let s2 = self.gps_speed_rng.next_u32();
+            let u1 = ((s1 >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+            let u2 = ((s2 >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+            (
+                self.plant.vx + self.gps_speed_noise_mps * 2.0 * u1,
+                self.plant.vy + self.gps_speed_noise_mps * 2.0 * u2,
+            )
+        } else {
+            (self.plant.vx, self.plant.vy)
+        };
+        // 对地速度：模长（m/s）→ 节（÷0.514444）
+        let v = (vx * vx + vy * vy).sqrt();
+        let kn = v / 0.514_444;
+        // 对地航向：真北参考 0–360° 顺时针。局部平面 x=北/y=东：
+        // course = atan2(vy, vx)，wrap 到 [0,360)
+        let mut crs = pacer_core::math_util::rad2deg(pacer_core::math_util::atan2f(
+            vy,
+            vx,
+        ));
+        if crs < 0.0 {
+            crs += 360.0;
+        }
+        let lat_abs = lat.abs();
+        let lon_abs = lon.abs();
+        let lat_d = lat_abs as u32;
+        let lon_d = lon_abs as u32;
+        let lat_m = (lat_abs - lat_d as f32) * 60.0;
+        let lon_m = (lon_abs - lon_d as f32) * 60.0;
+        let lat_h = if lat >= 0.0 { 'N' } else { 'S' };
+        let lon_h = if lon >= 0.0 { 'E' } else { 'W' };
+        let body = format!(
+            "GPRMC,123520,A,{:02}{:08.5},{},{:03}{:08.5},{},{:05.1},{:05.1},230394,003.1,W",
+            lat_d, lat_m, lat_h, lon_d, lon_m, lon_h, kn, crs
+        );
+        let cs = pacer_core::gps::nmea_checksum(&body);
+        format!("${}*{:02X}\r\n", body, cs).into_bytes()
     }
 
     /// issue #8：把一帧合法遥控帧在当前时刻喂进共享新鲜度跟踪器。
@@ -441,6 +810,13 @@ impl Rig {
                         if let Some(fix) = self.gps_boundary.take() {
                             self.pos_boundary.push_fix(fix, self.gps_boundary.home(), now_us);
                         }
+                        // #79 复验四/五：本批有新 RMC 速度 → 立即更新
+                        // 速度反馈（与固件 main.rs 同一链路；push_speed
+                        // 只改速度分量，不动位置坐标与数据时间戳）。
+                        // 复验五第 3 条：低通开关已删，同一速度处理。
+                        if let Some((sp, crs)) = self.gps_boundary.take_new_rmc_speed() {
+                            self.pos_boundary.push_speed(sp, crs, now_us);
+                        }
                     }
                     pacer_core::gps_boundary::GpsStatus::NoNewData => {
                         // 不覆写 last_pos 时间戳：按真实帧龄判过期
@@ -476,6 +852,16 @@ impl Rig {
         // #76：位置保持开关（固件同一实现）。场景建模该开关时每拍在
         // ctrl.step 前调用共享逻辑（与固件每拍时序一致）；未建模
         // （None）保持既有直灌行为不变。
+        // #79 复验五：RMC 速度失效 → 定点控制器降级模式（与固件
+        // main.rs 同一实现；pos_via_boundary=false 的直灌路径不降级
+        // ——真值速度无失效概念）。#79 复验六：返航中不降级 + 速度
+        // 反馈切返航专用差分路径——接线统一走 pacer-core 共享逻辑
+        // apply_rmc_speed_state（与固件同一实现）。
+        if self.pos_via_boundary {
+            let lost = self.pos_boundary.rmc_speed_lost(now_us);
+            self.ctrl
+                .apply_rmc_speed_state(&mut self.pos_boundary, lost);
+        }
         if let Some(on) = self.pos_hold_switch {
             self.ctrl.apply_pos_hold_switch(on, pos);
         }
@@ -493,6 +879,17 @@ impl Rig {
         );
         // 闭环：控制输出推动刚体（同一 dt）
         self.plant.step(&out.motors, dt_eff);
+        // #79：解锁沿记录回家点（与固件同一逻辑）——上一拍 Disarmed 且
+        // 本拍 Armed 时，按质量规则（合格定位 + 数据未过期）把当前 fix
+        // 坐标记为 home。解析器/边界层都不自动记 home（#79：不再把上
+        // 电后第一个有效定位固定为回家点）；飞行中永不调用本方法——
+        // 之后即使获得合格定位也不能把空中位置当起飞点。
+        if self.prev_flight_state == FlightState::Disarmed
+            && out.state == FlightState::Armed
+        {
+            self.gps_boundary.record_home_now(now_us);
+        }
+        self.prev_flight_state = out.state;
         // issue #8：推进共享新鲜度观测时刻（Rig.t → 毫秒），只作观测
         let _ = self.rc_freshness.on_tick((self.t * 1000.0) as u32);
         self.t += dt_eff;
@@ -2321,15 +2718,17 @@ pub fn tof_boundary() -> Report {
 }
 
 /// #22 GPS 输入边界与回家点：模拟 NMEA 流验证（合成数据，不代表真机
-/// 已接 GPS）。验证：①有效定位流记下起飞点为回家点且不被后续定位
-/// 覆盖；②坏校验帧 / 无效定位帧被挡下，不记错误回家点；③字节流停止
-/// （定位丢失）判不健康、已有回家点保留；④未装传感器不解析不记回家
-/// 点，与现网一致。本议题不做完整返航动作。
+/// 已接 GPS）。验证：①有效定位流 + 解锁沿按质量规则记下解锁点为回家
+/// 点且飞行后不覆盖；②坏校验帧 / 无效定位帧被挡下，不记错误回家点；
+/// ③无效定位期间解锁不记 home（之后恢复合格定位也不把空中位置当起
+/// 飞点），重新解锁才按新位置记录；④字节流停止（定位丢失）判不健康、
+/// 已有回家点保留；⑤未装传感器不解析不记回家点，与现网一致。
 pub fn gps_boundary() -> Report {
     let mut notes = Vec::new();
     let mut ok_all = true;
 
-    // ① 10Hz 有效 GGA 流：起飞点记为 home，飞行后仍不覆盖
+    // ① 10Hz 有效 GGA 流：解锁沿记 home（sats=10/hdop=0.9 合格），
+    // 飞行后仍不覆盖
     // （status 在帧间是 NoNewData 属正常——断流判定窗 1s > 帧距 0.1s）
     {
         let mut r = Rig::new();
@@ -2369,8 +2768,9 @@ pub fn gps_boundary() -> Report {
         ));
     }
 
-    // ③ 无效定位帧（quality=0）：不记 home、判不健康；随后恢复有效流
-    //    后 home 是首个有效定位（起飞点），断流/无效期间不污染
+    // ③ 无效定位帧（quality=0）期间解锁：不记 home（#79：无合格定位
+    //    不记录）；之后恢复合格定位也**不把空中位置当起飞点**（home
+    //    仍无）；上锁→重新解锁（解锁沿合格）才按新位置记录
     {
         let mut r = Rig::new();
         r.gps_mode = GpsInject::InvalidFix;
@@ -2378,15 +2778,26 @@ pub fn gps_boundary() -> Report {
         r.run(2.0, fly_pose(), true, bat_ok());
         let no_home = r.gps_boundary.home().is_none();
         let unhealthy = r.gps_boundary.unhealthy_count();
-        // 切回有效流：home 应在首个有效定位时记录
+        // 空中恢复合格定位流：home 必须仍无（不把空中位置当起飞点）
         r.gps_mode = GpsInject::Normal;
         r.run(1.0, fly_pose(), true, bat_ok());
+        let valid_now = r.gps_boundary.fix().valid;
+        let still_no_home_midair = r.gps_boundary.home().is_none();
+        // 落地（收油门自动降落停机）→ 重新解锁：解锁沿按新位置记录
+        r.run(14.0, idle_pose(), true, bat_ok());
+        let disarmed = r.last.state == FlightState::Disarmed;
+        r.arm_and_takeoff();
         let home = r.gps_boundary.home();
-        let ok = no_home && unhealthy > 0 && home.is_some();
+        let ok = no_home
+            && unhealthy > 0
+            && valid_now
+            && still_no_home_midair
+            && disarmed
+            && home.is_some();
         ok_all &= ok;
         notes.push(format!(
-            "无效帧 home无={} 拒{}批 恢复后 home={:?} {}",
-            no_home, unhealthy,
+            "无效帧解锁 home无={} 拒{}批 空中恢复合格仍无home={} 重解锁后 home={:?} {}",
+            no_home, unhealthy, still_no_home_midair,
             home.map(|h| (h.lat_deg, h.lon_deg)),
             if ok { "OK" } else { "FAIL" }
         ));
@@ -3012,6 +3423,747 @@ pub fn mag_spike_reject() -> Report {
     }
 }
 
+/// #79 场景 1：上电获得定位后移动 5 m 再解锁，返航回到解锁点。
+/// 旧实现把上电后第一个有效定位固定为 home——移动后再起飞，返航会
+/// 飞回上电点而不是解锁点。#79 改为解锁沿按质量规则记录：解锁时
+/// plant 已被移到 (5,0)，home = 解锁点坐标；失联→等待→超时→Rth
+/// （局部坐标原点 = home，目标 (0,0) = 解锁点）→ 10s 内回到解锁点。
+pub fn gps_rth_arm_moved5m() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false);
+    // 上电获得定位（静止在 (0,0)，Normal 流已供数）——此刻不记 home
+    r.run(1.0, idle_pose(), true, bat_ok());
+    let pre_arm_home_none = r.gps_boundary.home().is_none();
+    // 移动 5 m（模拟被抬到别处再起飞；GPS 坐标从 plant 真值换算）
+    r.plant.pos_x = 5.0;
+    r.plant.pos_y = 0.0;
+    // 解锁起飞：解锁沿按质量规则记录 home = 解锁点 (5,0)
+    r.arm_and_takeoff();
+    let home_recorded = r.gps_boundary.home().is_some();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    let arm_pos = (r.plant.pos_x, r.plant.pos_y);
+    let arm_dist_from_unlock = ((r.plant.pos_x - 5.0).powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+    // 失联 → 等待 → 超时 → Rth
+    r.rc_frame_period = None;
+    r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_rth = r.last.state == FlightState::Rth;
+    // 返航 10s：位置环跟踪解锁点（局部坐标原点），应收敛到 0.5m 内
+    r.run(10.0, fly_pose(), true, bat_ok());
+    let err_unlock = ((r.plant.pos_x - 5.0).powi(2) + r.plant.pos_y.powi(2)).sqrt();
+    let err_poweron = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+    let ok = pre_arm_home_none
+        && home_recorded
+        && arm_dist_from_unlock < 1.0
+        && entered_wait
+        && entered_rth
+        && err_unlock < 0.5
+        && err_poweron > 4.0;
+    Report {
+        name: "gps_rth_moved5m",
+        ok,
+        detail: format!(
+            "解锁前 home无={} 解锁后 home记={}; 解锁点 ({:.2},{:.2}) 距(5,0) {:.2}m; 失联等待={} → Rth={}; 返航 10s 距解锁点 {:.2}m(<0.5) 距上电点 {:.2}m(>4.0 证明不是回上电点){}",
+            pre_arm_home_none, home_recorded, arm_pos.0, arm_pos.1, arm_dist_from_unlock,
+            entered_wait, entered_rth, err_unlock, err_poweron,
+            if ok { "" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #79 场景 2：飞行中继续收到 GPS 数据时回家点不变。
+/// 解锁沿记录 home 后持续飞行（位置漂移），home 坐标必须保持解锁点
+/// 值不变（解析器/边界层都不自动覆盖；record_home_now 只在解锁沿调用）。
+pub fn gps_home_frozen_in_flight() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.arm_and_takeoff();
+    let home0 = r.gps_boundary.home().expect("解锁沿应记录 home");
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 飞行中漂移 3m（风推），GPS 持续供数
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    let moved = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+    r.run(2.0, fly_pose(), true, bat_ok());
+    let home1 = r.gps_boundary.home().expect("home 不得丢失");
+    let unchanged = home0 == home1;
+    let fix_valid = r.gps_boundary.fix().valid;
+    let ok = unchanged && moved > 0.3 && fix_valid;
+    Report {
+        name: "gps_home_frozen",
+        ok,
+        detail: format!(
+            "解锁 home=({:.5},{:.5}) 飞行漂移 {:.2}m 后 home={:?} 不变={} 定位有效={}{}",
+            home0.lat_deg, home0.lon_deg, moved,
+            Some((home1.lat_deg, home1.lon_deg)), unchanged, fix_valid,
+            if ok { "" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #79 场景 3：解锁时定位不合格（卫星数 3 < 6），之后恢复合格定位，
+/// 仍无回家点，CLI 状态可显示（home=0 + 定位有效）；此时失联只等待
+/// （不返航、不降落）。
+pub fn gps_no_home_at_arm() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::LowSats; // sats=3，定位有效但质量不合格
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false);
+    r.arm_and_takeoff();
+    let no_home_at_arm = r.gps_boundary.home().is_none();
+    let fix_valid_at_arm = r.gps_boundary.fix().valid;
+    r.run(1.0, fly_pose(), true, bat_ok());
+    // 空中恢复合格定位流（sats=10）：home 必须仍无（不把空中位置当起飞点）
+    r.gps_mode = GpsInject::Normal;
+    r.run(1.5, fly_pose(), true, bat_ok());
+    let quality_ok_now = r.gps_boundary.fix().valid && r.gps_boundary.fix().sats >= 6;
+    let still_no_home = r.gps_boundary.home().is_none();
+    // 失联 → 等待：无 home → pos=None → 超时也不得转 Rth，继续等待不降落
+    r.rc_frame_period = None;
+    r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let entered_wait = r.last.state == FlightState::LostLinkWait;
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 1.0,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let still_waiting = r.last.state == FlightState::LostLinkWait;
+    let never_rth = !r.seen.contains(&FlightState::Rth);
+    let never_landed = r.plant.altitude > 0.5;
+    let ok = no_home_at_arm
+        && fix_valid_at_arm
+        && quality_ok_now
+        && still_no_home
+        && entered_wait
+        && still_waiting
+        && never_rth
+        && never_landed;
+    Report {
+        name: "gps_no_home_at_arm",
+        ok,
+        detail: format!(
+            "解锁时 sats=3 home无={} 定位有效={}; 空中恢复合格(sats≥6={}) 仍无home={}; 失联进等待={} 超时后仍等待={} 全程未Rth={} 未落地={}{}",
+            no_home_at_arm, fix_valid_at_arm, quality_ok_now, still_no_home,
+            entered_wait, still_waiting, never_rth, never_landed,
+            if ok { "" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #79 场景 4：带噪声的 5 Hz 与 10 Hz GPS 数据下定点保持稳定。
+/// #79 复验四/五：噪声定点保持场景共用驱动——按给定噪声配置跑一组
+/// 固定种子（5Hz 与 10Hz），每个种子锁定后保持 12s，统计末 2s 最大
+/// 真实位置误差。阈值恒 2.5m（不放宽）、幅度不减小。
+struct NoiseHoldCfg {
+    /// 每轴独立均匀噪声幅度（m）
+    noise_m: f32,
+    /// 是否注入 RMC（速度反馈来源）
+    rmc_on: bool,
+    /// RMC 速度每轴独立均匀噪声幅度（m/s；0=真值速度）
+    speed_noise_mps: f32,
+    /// 慢变偏置每轴稳态 std（m；0=不启用）
+    bias_std_m: f32,
+    /// GGA/RMC 到达节奏
+    split: GpsSplitMode,
+    /// #79 复验五：RMC 停发周期号（None=不停发；Some(p)=前 p 个解算
+    /// 周期发 GGA+RMC、周期号 >p 后只发有效 GGA——复验口径「锁定后
+    /// 先正常接收 GGA+RMC，再停止 RMC、继续发送有效 GGA」）。
+    rmc_stop_after_period: Option<u32>,
+    /// #79 复验六（产品阻塞 2）：RMC 停发延迟（s，从**锁定时刻**起
+    /// 算）——锁定后继续正常接收 GGA+RMC 至少此时长再停发（拍号
+    /// 口径 gps_rmc_stop_at_tick 动态设置）。None=不停发。与
+    /// rmc_stop_after_period 互斥使用（本字段优先）。
+    rmc_stop_delay_after_lock_s: Option<f32>,
+}
+
+/// #79 复验五：跑一组噪声定点保持（给定种子集 × 两频率），返回
+/// (5Hz 误差表, 10Hz 误差表, 全部 engaged, 全部 flying, 降级时序全对)。
+fn run_noise_hold_seeds(
+    cfg: &NoiseHoldCfg,
+    seeds: &[u32],
+) -> (Vec<f32>, Vec<f32>, bool, bool, bool) {
+    run_noise_hold_seeds_ext(cfg, seeds)
+}
+
+/// #79 复验五：扩展版——种子列表长度任意（扫描场景用 ≥100 个未挑选
+/// 种子），支持 RMC 停发周期号/锁定后停发延迟。
+/// 第 5 个返回值 = 降级时序断言（#79 复验六）：启用 RMC 停发的配置
+/// 下，锁定时尚未降级（停发前 RMC 正常）且保持结束时已降级（停发
+/// 超 1s 超时窗）；未启用停发的配置恒 true。
+fn run_noise_hold_seeds_ext(
+    cfg: &NoiseHoldCfg,
+    seeds: &[u32],
+) -> (Vec<f32>, Vec<f32>, bool, bool, bool) {
+    let mut all_engaged = true;
+    let mut all_flying = true;
+    let mut all_degraded_ok = true;
+    let mut errs_5 = Vec::new();
+    let mut errs_10 = Vec::new();
+    for hz in [5u32, 10] {
+        let sink: &mut Vec<f32> = if hz == 5 { &mut errs_5 } else { &mut errs_10 };
+        for &seed in seeds.iter() {
+            let mut r = Rig::new_with_seed(seed);
+            r.gps_mode = GpsInject::Normal;
+            r.gps_hz = hz;
+            r.gps_noise_m = cfg.noise_m;
+            r.gps_rmc_on = cfg.rmc_on;
+            r.gps_speed_noise_mps = cfg.speed_noise_mps;
+            r.gps_noise_bias_std_m = cfg.bias_std_m;
+            r.gps_split = cfg.split;
+            r.gps_rmc_stop_after_period = cfg.rmc_stop_after_period;
+            r.pos_via_boundary = true;
+            r.pos_hold_switch = Some(false);
+            r.arm_and_takeoff();
+            // 位置环输出目标角，姿态环必须切 Angle 模式
+            r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+            r.run(1.0, fly_pose(), true, bat_ok());
+            // 锁定当前位置为定点目标（固件 CLI pos on 等价路径）
+            r.pos_hold_switch = Some(true);
+            r.run(0.1, fly_pose(), true, bat_ok());
+            all_engaged &= r.ctrl.pos_hold.target.is_some();
+            let (tx, ty) = match r.ctrl.pos_hold.target {
+                Some(t) => t,
+                None => continue,
+            };
+            // #79 复验六（产品阻塞 2）：RMC 停发从锁定时刻起算——
+            // 锁定后继续正常接收 GGA+RMC ≥1s（这里 1.3s，与产品给的
+            // 例子一致：5Hz 原第 30 周期/10Hz 第 60 周期都=锁定后
+            // 1.3s）再停发。锁定时（停发前）必须尚未降级。
+            let mut deg_at_lock = true;
+            if let Some(delay_s) = cfg.rmc_stop_delay_after_lock_s {
+                deg_at_lock = !r.ctrl.pos_hold.degraded;
+                r.gps_rmc_stop_at_tick =
+                    Some(r.tick_count + (delay_s / DT) as u32);
+            }
+            all_degraded_ok &= deg_at_lock;
+            // 保持 12s，统计末 2s 的真实位置误差
+            r.run(10.0, fly_pose(), true, bat_ok());
+            let mut worst_tail = 0.0f32;
+            let n = (2.0 / DT) as u32;
+            for _ in 0..n {
+                r.tick(fly_pose(), true, bat_ok());
+                let e = ((r.plant.pos_x - tx).powi(2) + (r.plant.pos_y - ty).powi(2)).sqrt();
+                if e > worst_tail {
+                    worst_tail = e;
+                }
+            }
+            all_flying &= r.last.state == FlightState::Flying;
+            // #79 复验六：保持结束时（停发已超 1s 超时窗）必须已降级
+            if cfg.rmc_stop_delay_after_lock_s.is_some() {
+                all_degraded_ok &= r.ctrl.pos_hold.degraded;
+            }
+            sink.push(worst_tail);
+        }
+    }
+    (errs_5, errs_10, all_engaged, all_flying, all_degraded_ok)
+}
+
+/// 误差表统计（min/中位/max/超限个数）——中位取排序后第 11 个值
+/// （复验四与产品对齐的口径）。
+fn err_stats(errs: &[f32]) -> (f32, f32, f32, usize) {
+    let mut v = errs.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = v.len();
+    let e_min = v.first().copied().unwrap_or(0.0);
+    let e_med = if n > 0 { v[n / 2] } else { 0.0 };
+    let e_max = v.last().copied().unwrap_or(0.0);
+    let over = v.iter().filter(|e| **e >= 2.5).count();
+    (e_min, e_med, e_max, over)
+}
+
+/// #79 复验三/五（产品指定口径）：噪声发生器逐帧推进（Rig 内保存随机
+/// 状态，不用 tick_count 当种子），**逐帧独立、每轴均匀 ±1.5m**；
+/// 5Hz 与 10Hz 各跑 **20 个固定种子**（splitmix32 派生，表恢复含 2），
+/// 每个种子锁定后保持 12s，末 2s 最大真实位置误差必须全部 < 2.5m
+///（阈值不放宽、幅度不减小）。速度反馈用 RMC 对地速度+航向换算的
+/// 世界系水平速度（标准 NMEA 流每周期连发 $GNGGA+$GNRMC；对地速度
+/// 不含位置噪声，位置差分把每帧独立抖动放大 Δpos/Δt 成 ±15m/s 假
+/// 速度，限幅后仍主导速度反馈——产品复验实测旧差分链路 5Hz 10/20、
+/// 10Hz 14/20 超限）。#79 复验五：位置环速度设定点低通
+///（CFG_POS_VSP_LP_TAU_S=1.5s，定点路径；RTH 直通）+ 位置环增益
+/// 0.8 压制逐帧独立噪声的假设定点，使官方 20 种子
+/// 与 ≥100 个未挑选种子（gps_pos_hold_noise_wide）全部低于阈值。
+pub fn gps_pos_hold_noise() -> Report {
+    let seeds: [u32; 20] = GPS_NOISE_SEEDS;
+    let cfg = NoiseHoldCfg {
+        noise_m: 1.5,        // 每轴均匀 ±1.5m，逐帧独立（产品口径）
+        rmc_on: true,        // GGA+RMC 标准流：RMC 对地速度进速度反馈
+        speed_noise_mps: 0.0,
+        bias_std_m: 0.0,
+        split: GpsSplitMode::SameTick,
+        rmc_stop_after_period: None,
+        rmc_stop_delay_after_lock_s: None,
+    };
+    let (errs_5, errs_10, all_engaged, all_flying, _all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
+    let mut ok_all = all_engaged && all_flying;
+    let mut out = String::new();
+    for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
+        let (e_min, e_med, e_max, over) = err_stats(errs);
+        ok_all &= errs.len() == seeds.len() && over == 0;
+        out.push_str(&format!(
+            "{}: 20种子 末2s最大误差 min {:.2}m / 中位 {:.2}m / max {:.2}m 超限 {}个 (阈值 2.5m，逐帧独立每轴±1.5m，RMC速度反馈){}; ",
+            tag, e_min, e_med, e_max, over,
+            if over == 0 { "OK" } else { "FAIL" }
+        ));
+    }
+    Report {
+        name: "gps_pos_hold_noise",
+        ok: ok_all,
+        detail: format!(
+            "带噪声 GPS 定点保持（逐帧独立、每轴均匀 ±1.5m；噪声流 Rig 内逐帧推进；速度反馈=RMC 对地速度+航向→世界系 vx/vy）。{}",
+            out
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #79 复验四（产品第 1 条补测试）：同样的 ±1.5m 位置噪声、同样的
+/// 20 个种子，按「GGA 先到、RMC 下一拍（2.5ms 后）到」与「RMC 先到、
+/// GGA 下一拍到」两种分拍节奏 × 5Hz/10Hz 跑定点保持——全部种子末
+/// 2s 最大误差 < 2.5m。修复点：新 RMC 速度经 gps_boundary
+/// take_new_rmc_speed → pos_boundary::push_speed 立即生效（不再被
+/// 50ms 帧门控挡掉导致控制器用落后一个周期的速度）。
+pub fn gps_pos_hold_noise_split() -> Report {
+    let seeds: [u32; 20] = GPS_NOISE_SEEDS;
+    let mut ok_all = true;
+    let mut out = String::new();
+    for (split_name, split) in [
+        ("GGA先RMC次拍", GpsSplitMode::GgaThenRmc),
+        ("RMC先GGA次拍", GpsSplitMode::RmcThenGga),
+    ] {
+        let cfg = NoiseHoldCfg {
+            noise_m: 1.5,
+            rmc_on: true,
+            speed_noise_mps: 0.0,
+            bias_std_m: 0.0,
+            split,
+            rmc_stop_after_period: None,
+            rmc_stop_delay_after_lock_s: None,
+        };
+        let (errs_5, errs_10, all_engaged, all_flying, _all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
+        ok_all &= all_engaged && all_flying;
+        for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
+            let (e_min, e_med, e_max, over) = err_stats(errs);
+            ok_all &= errs.len() == seeds.len() && over == 0;
+            out.push_str(&format!(
+                "{} {}: min {:.2}m / 中位 {:.2}m / max {:.2}m 超限 {}个 (阈值 2.5m){}; ",
+                split_name, tag, e_min, e_med, e_max, over,
+                if over == 0 { "OK" } else { "FAIL" }
+            ));
+        }
+    }
+    Report {
+        name: "gps_pos_hold_noise_split",
+        ok: ok_all,
+        detail: format!(
+            "分拍到达的带噪声 GPS 定点保持（位置噪声与主场景同口径 ±1.5m、同 20 种子；RMC 速度立即生效）。{}",
+            out
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #79 复验四（产品第 4 条补充场景）/复验五（产品第 3 条）：位置噪
+/// 声与主场景同口径（逐帧独立 ±1.5m、同 20 种子），**RMC 对地速度
+/// 每轴叠加独立均匀 ±0.10 m/s 噪声**（独立随机状态，模拟真实 GPS
+/// 速度测量误差——主场景 RMC 速度是 plant 真值，偏理想；产品复验
+/// 四明确要求把这一点写进 PR 说明）。按生产路径（立即更新，无任何
+/// 仅测试用的滤波开关）运行；5Hz/10Hz 全部种子末 2s 最大误差 < 2.5m。
+pub fn gps_pos_hold_noise_speed() -> Report {
+    let seeds: [u32; 20] = GPS_NOISE_SEEDS;
+    let cfg = NoiseHoldCfg {
+        noise_m: 1.5,
+        rmc_on: true,
+        speed_noise_mps: 0.10,
+        bias_std_m: 0.0,
+        split: GpsSplitMode::SameTick,
+        rmc_stop_after_period: None,
+        rmc_stop_delay_after_lock_s: None,
+    };
+    let (errs_5, errs_10, all_engaged, all_flying, _all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
+    let mut ok_all = all_engaged && all_flying;
+    let mut out = String::new();
+    for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
+        let (e_min, e_med, e_max, over) = err_stats(errs);
+        ok_all &= errs.len() == seeds.len() && over == 0;
+        out.push_str(&format!(
+            "{}: 20种子 末2s最大误差 min {:.2}m / 中位 {:.2}m / max {:.2}m 超限 {}个 (阈值 2.5m，速度每轴独立±0.10m/s){}; ",
+            tag, e_min, e_med, e_max, over,
+            if over == 0 { "OK" } else { "FAIL" }
+        ));
+    }
+    Report {
+        name: "gps_pos_hold_noise_speed",
+        ok: ok_all,
+        detail: format!(
+            "带速度测量误差的噪声 GPS 定点保持（位置噪声同主场景 ±1.5m；RMC 速度每轴独立均匀 ±0.10m/s，独立随机状态）。{}",
+            out
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #79 复验四（产品第 5 条）：慢变偏置补充场景以**正确输入**恢复。
+/// 偏置时间常数 6s、每轴稳态标准差 0.5m（一阶低通白噪声），叠加每
+/// 轴独立均匀 ±0.30m 噪声（GPS_NOISE_JITTER_M）。#79 复验五（产品
+/// 第 4 条）：驱动噪声乘 √3——w 均匀 [-0.5,0.5) 的 std=1/√3，此前
+/// 公式只补偿了低通增益、没补偿输入标准差，实际稳态 std 只有
+/// 0.29m（复验实测 0.34m，低于标注 0.5m）；修正后如实报告实际标准
+/// 差/径向 RMS/相邻帧相关。该场景不代替主场景。
+pub fn gps_pos_hold_noise_slow_bias() -> Report {
+    let seeds: [u32; 20] = GPS_NOISE_SEEDS;
+    let cfg = NoiseHoldCfg {
+        noise_m: GPS_NOISE_JITTER_M, // 每轴独立均匀 ±0.30m
+        rmc_on: true,
+        speed_noise_mps: 0.0,
+        bias_std_m: 0.5, // 慢变偏置 τ=6s、稳态 std 0.5m/轴
+        split: GpsSplitMode::SameTick,
+        rmc_stop_after_period: None,
+        rmc_stop_delay_after_lock_s: None,
+    };
+    let (errs_5, errs_10, all_engaged, all_flying, _all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
+    let mut ok_all = all_engaged && all_flying;
+    let mut out = String::new();
+    // 噪声统计（seed=1、5Hz）：实际 std（米）/径向 RMS（m）/相邻帧相关
+    let mut r = Rig::new_with_seed(1);
+    r.gps_noise_m = cfg.noise_m;
+    r.gps_noise_bias_std_m = cfg.bias_std_m;
+    r.gps_hz = 5;
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for _ in 0..1010 {
+        let (lat, lon) = r.gps_fix_coord();
+        xs.push((lat - GPS_LAT0) * 111_320.0);
+        ys.push((lon - GPS_LON0) * 111_320.0 * GPS_LAT0.to_radians().cos());
+    }
+    xs.drain(0..10);
+    ys.drain(0..10);
+    let mean_x = xs.iter().sum::<f32>() / xs.len() as f32;
+    let mean_y = ys.iter().sum::<f32>() / ys.len() as f32;
+    let std_x = (xs.iter().map(|v| (v - mean_x).powi(2)).sum::<f32>() / xs.len() as f32).sqrt();
+    let std_y = (ys.iter().map(|v| (v - mean_y).powi(2)).sum::<f32>() / ys.len() as f32).sqrt();
+    // #79 复验六（产品阻塞 3）：径向 RMS = sqrt(mean(x² + y²))——同
+    // 一组样本 x/y 双轴合成（旧实现只对 xs 求和，报告值 0.62m 偏小，
+    // 实际双轴口径 ~0.87m）。
+    let rms = (xs
+        .iter()
+        .zip(ys.iter())
+        .map(|(x, y)| x * x + y * y)
+        .sum::<f32>()
+        / xs.len() as f32)
+        .sqrt();
+    let corr = gps_noise_lag1_corr(&xs);
+    for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
+        let (e_min, e_med, e_max, over) = err_stats(errs);
+        ok_all &= errs.len() == seeds.len() && over == 0;
+        out.push_str(&format!(
+            "{}: 20种子 末2s最大误差 min {:.2}m / 中位 {:.2}m / max {:.2}m 超限 {}个 (阈值 2.5m){}; ",
+            tag, e_min, e_med, e_max, over,
+            if over == 0 { "OK" } else { "FAIL" }
+        ));
+    }
+    Report {
+        name: "gps_pos_hold_noise_slow_bias",
+        ok: ok_all,
+        detail: format!(
+            "慢变偏置补充场景（不代替主场景）：偏置 τ=6s 稳态 std 0.5m/轴（驱动噪声已×√3）+ 每轴独立均匀 ±0.30m；seed=1 5Hz 实测 x轴std {:.2}m y轴std {:.2}m 径向RMS {:.2}m 相邻帧相关 {:.3}。{}",
+            std_x, std_y, rms, corr, out
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #79 复验五/六（产品指定闭环场景）：RMC 停发后定点保持闭环稳定。
+/// 锁定后先正常接收 GGA+RMC（**从锁定时刻起算 1.3s**，复验六指定
+/// 口径——锁定后继续正常接收 ≥1s 再停发；5Hz/10Hz 停发绝对时刻同
+/// 为 ~6.0s，即复验五的 5Hz 第 30 周期/10Hz 第 60 周期），之后停止
+/// RMC、继续发送有效 GGA——位置边界按 1s 超时窗判定旧速度失效，切
+/// 到「差分限幅 ±0.2 m/s + 1.0s 低通」的回退速度反馈 + 降级定点模
+/// 式（RMC 速度失效 → 位置环增益 ×0.12、死区 0.03，见 CFG_POS_
+/// DEGRADED_GAIN_SCALE）；速度设定点低通压制逐帧独立噪声的假设定
+/// 点。官方 20 个种子 × 5Hz/10Hz，全部末 2s 最大误差 < 2.5m；并断
+/// 言锁定时尚未降级、保持结束时已降级（复验六阻塞 2 的时序口径）。
+pub fn gps_pos_hold_noise_rmc_lost() -> Report {
+    let seeds: [u32; 20] = GPS_NOISE_SEEDS;
+    let cfg = NoiseHoldCfg {
+        noise_m: 1.5,        // 每轴均匀 ±1.5m，逐帧独立（产品口径不变）
+        rmc_on: true,
+        speed_noise_mps: 0.0,
+        bias_std_m: 0.0,
+        split: GpsSplitMode::SameTick,
+        rmc_stop_after_period: None,
+        rmc_stop_delay_after_lock_s: Some(1.3),
+    };
+    let (errs_5, errs_10, all_engaged, all_flying, all_degraded_ok) = run_noise_hold_seeds(&cfg, &seeds);
+    let mut ok_all = all_engaged && all_flying && all_degraded_ok;
+    let mut out = String::new();
+    for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
+        let (e_min, e_med, e_max, over) = err_stats(errs);
+        ok_all &= errs.len() == seeds.len() && over == 0;
+        out.push_str(&format!(
+            "{}: 20种子 末2s最大误差 min {:.2}m / 中位 {:.2}m / max {:.2}m 超限 {}个 (阈值 2.5m，锁定后1.3s停发RMC只发GGA){}; ",
+            tag, e_min, e_med, e_max, over,
+            if over == 0 { "OK" } else { "FAIL" }
+        ));
+    }
+    Report {
+        name: "gps_pos_hold_noise_rmc_lost",
+        ok: ok_all,
+        detail: format!(
+            "RMC 停发后的噪声 GPS 定点保持（位置噪声同主场景 ±1.5m、同 20 种子；锁定后 1.3s 内 GGA+RMC 正常、之后只发有效 GGA——从锁定时刻起算，复验六口径；超时回退=差分限幅±0.2m/s+1.0s低通+降级定点模式；锁定时未降级+结束时已降级={}）。{}",
+            all_degraded_ok, out
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #79 复验六（产品阻塞 1 指定闭环场景）：RMC 停发后的返航。
+/// 按 rth_boundary_full 步骤（gps_rmc_on=true、位置噪声 0）：起飞 →
+/// 1.5m/s² 风推吹离 2.5s → 停遥控 → LostLinkWait → 超时转 Rth →
+/// 返航 10s 距家必须 < 0.5m（既有返航标准）。RMC 停发两种时机：
+/// ① 返航前（吹离后停发，进入返航时已处于 RMC 超时回退）；
+/// ② 返航中（进入返航后立即停发）。
+/// 返航中 RMC 超时的速度反馈走**返航专用差分路径**（±4m/s 限幅 +
+/// EMA k=2/3，PosBoundary::set_rth_mode），位置环正常增益、速度设
+/// 定点直通——降级模式只作用定点保持，不得拖慢返航（复验复现：
+/// 降级作用于返航时无噪声 10s 收敛 0.869/0.625m > 0.5m）。5Hz 与
+/// 10Hz 各跑两种时机，共 4 组断言。
+pub fn gps_rth_rmc_lost() -> Report {
+    let mut ok_all = true;
+    let mut out = String::new();
+    for hz in [5u32, 10] {
+        for stop in ["before_rth", "in_rth"] {
+            let mut r = Rig::new();
+            r.gps_mode = GpsInject::Normal;
+            r.gps_hz = hz;
+            r.gps_rmc_on = true; // GGA+RMC 标准流（位置噪声 0）
+            r.pos_via_boundary = true;
+            r.pos_hold_switch = Some(false); // 固件默认：手动定点关
+            r.arm_and_takeoff();
+            r.run(1.0, fly_pose(), true, bat_ok());
+            // 风推 +x 吹离起飞点（起飞点=家=局部坐标原点）
+            r.plant.dist_ax = 1.5;
+            r.run(2.5, fly_pose(), true, bat_ok());
+            r.plant.dist_ax = 0.0;
+            let drifted = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+            let stop_before = stop == "before_rth";
+            if stop_before {
+                // ① 返航前停发：继续发有效 GGA、不再发 RMC
+                r.gps_rmc_stop_at_tick = Some(r.tick_count);
+            }
+
+            // 停发遥控帧 → LostLinkWait（新鲜度判定，与固件同源）
+            r.rc_frame_period = None;
+            let _ = r.run(
+                pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+                fly_pose(),
+                true,
+                bat_ok(),
+            );
+            let entered_wait = r.last.state == FlightState::LostLinkWait;
+            // 等待超时且有定位 → Rth
+            r.run(pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2, fly_pose(), true, bat_ok());
+            let entered_rth = r.last.state == FlightState::Rth;
+            let target_kept = r.ctrl.pos_hold.target.is_some();
+            let rth_start = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+            // 返航中位置环必须正常增益（不降级）
+            let not_degraded_in_rth = !r.ctrl.pos_hold.degraded;
+            // 返航模式已切换（速度反馈走返航专用差分路径）
+            let rth_mode_on = r.pos_boundary.rth_mode();
+
+            if !stop_before {
+                // ② 返航中停发：进入返航后立即停发 RMC（GGA 继续）
+                r.gps_rmc_stop_at_tick = Some(r.tick_count);
+            }
+
+            // 返航 10s：距家应收敛到 0.5m 内（既有返航标准）
+            r.run(10.0, fly_pose(), true, bat_ok());
+            let rth_end = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+
+            let ok = drifted > 0.3
+                && entered_wait
+                && entered_rth
+                && target_kept
+                && not_degraded_in_rth
+                && rth_mode_on
+                && rth_end < 0.5;
+            ok_all &= ok;
+            out.push_str(&format!(
+                "{}Hz {}: 漂移{:.2}m → Rth(起点{:.2}m 未降级={} 返航模式={}) → 10s后距家{:.2}m (<0.5){}; ",
+                hz,
+                if stop_before { "返航前停发" } else { "返航中停发" },
+                drifted, rth_start, not_degraded_in_rth, rth_mode_on, rth_end,
+                if ok { "OK" } else { "FAIL" }
+            ));
+        }
+    }
+    Report {
+        name: "gps_rth_rmc_lost",
+        ok: ok_all,
+        detail: format!(
+            "RMC 停发后的返航（无位置噪声、GGA+RMC→只发GGA；返航中位置环正常增益不降级、速度反馈走返航专用差分路径±4m/s+EMA）。{}",
+            out
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #79 复验五（产品第 1 条验收口径）：种子派生修正后的广覆盖闭环。
+/// **至少 100 个未挑选种子**（1..=120 连续 120 个，事先写明、不在
+/// 官方表内挑选/替换）× 同拍/GGA 先到/RMC 先到三种到达方式 ×
+/// 5Hz/10Hz，全部末 2s 最大误差 < 2.5m。splitmix32 派生 + 官方 20
+/// 种子的结果由 gps_pos_hold_noise / gps_pos_hold_noise_split 覆盖；
+/// 本场景证明控制（速度设定点低通 + 位置环增益 0.8）在未挑选噪声
+/// 流下满足阈值（不再只看选定的 20 组）。
+pub fn gps_pos_hold_noise_wide() -> Report {
+    let seeds: Vec<u32> = (1..=120u32).collect();
+    let mut ok_all = true;
+    let mut out = String::new();
+    for (split_name, split) in [
+        ("同拍", GpsSplitMode::SameTick),
+        ("GGA先RMC次拍", GpsSplitMode::GgaThenRmc),
+        ("RMC先GGA次拍", GpsSplitMode::RmcThenGga),
+    ] {
+        let cfg = NoiseHoldCfg {
+            noise_m: 1.5,
+            rmc_on: true,
+            speed_noise_mps: 0.0,
+            bias_std_m: 0.0,
+            split,
+            rmc_stop_after_period: None,
+            rmc_stop_delay_after_lock_s: None,
+        };
+        let (errs_5, errs_10, all_engaged, all_flying, _deg_ok) =
+            run_noise_hold_seeds(&cfg, &seeds);
+        ok_all &= all_engaged && all_flying;
+        for (tag, errs) in [("5Hz", &errs_5), ("10Hz", &errs_10)] {
+            let (e_min, e_med, e_max, over) = err_stats(errs);
+            ok_all &= errs.len() == seeds.len() && over == 0;
+            out.push_str(&format!(
+                "{} {}: 种子1..120 min {:.2}m / 中位 {:.2}m / max {:.2}m 超限 {}个 (阈值 2.5m){}; ",
+                split_name, tag, e_min, e_med, e_max, over,
+                if over == 0 { "OK" } else { "FAIL" }
+            ));
+        }
+    }
+    Report {
+        name: "gps_pos_hold_noise_wide",
+        ok: ok_all,
+        detail: format!(
+            "未挑选种子广覆盖（1..=120 连续 120 个种子 × 三种到达方式 × 5Hz/10Hz，splitmix32 派生、±1.5m 逐帧独立、阈值 2.5m 不放宽）。{}",
+            out
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #79 场景 5：GPS 断流超过 1 秒后，返航退回失联等待，不降落；
+/// 定位恢复后继续返航回到家点。（invalid_hold_sec=1.0 即断流判定窗，
+/// 与 rth_boundary_gps_lost_recover 的 2s 断流同链路，本场景用 1.3s
+/// 断流验证"刚过 1 秒"的边界行为。）
+pub fn gps_silence_1s_rth_fallback() -> Report {
+    let mut r = Rig::new();
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false);
+    r.arm_and_takeoff();
+    r.run(1.0, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 1.5;
+    r.run(2.5, fly_pose(), true, bat_ok());
+    r.plant.dist_ax = 0.0;
+    // 失联 → 等待 → 超时 → Rth
+    r.rc_frame_period = None;
+    r.run(
+        pacer_core::remote_fsm::CFG_REMOTE_FRESHNESS_WINDOW_MS as f32 / 1000.0 + 0.1,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    r.run(
+        pacer_core::config::CFG_LOSTLINK_WAIT_SEC + 0.2,
+        fly_pose(),
+        true,
+        bat_ok(),
+    );
+    let in_rth = r.last.state == FlightState::Rth;
+    // 返航中 GPS 断流 1.3s（> invalid_hold_sec 1.0s）→ 退回失联等待
+    r.gps_mode = GpsInject::Silence;
+    r.run(1.3, fly_pose(), true, bat_ok());
+    let fell_to_wait = r.last.state == FlightState::LostLinkWait;
+    // 继续等待 3s：绝不降落
+    r.run(3.0, fly_pose(), true, bat_ok());
+    let no_landing = r.last.state == FlightState::LostLinkWait
+        && r.last.state != FlightState::Landing
+        && r.last.state != FlightState::Emergency;
+    // 定位恢复 → 继续返航并回到家点
+    r.gps_mode = GpsInject::Normal;
+    r.run(10.0, fly_pose(), true, bat_ok());
+    let home_err = (r.plant.pos_x.powi(2) + r.plant.pos_y.powi(2)).sqrt();
+    let ok = in_rth && fell_to_wait && no_landing && home_err < 0.5;
+    Report {
+        name: "gps_silence_rth_fallback",
+        ok,
+        detail: format!(
+            "Rth中={} 断流1.3s退回等待={} 等待不降落={} 恢复后回家 {:.2}m(<0.5){}",
+            in_rth, fell_to_wait, no_landing, home_err,
+            if ok { "" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// 相邻帧相关系数（Pearson）。逐帧独立噪声应 |ρ|≈0（产品要求 <0.15；
+/// 旧 tick_count 种子实现实测 0.82/0.91）。模块级函数：慢变偏置补充
+/// 场景的 detail 统计与 gps_noise_tests 单测共用。
+fn gps_noise_lag1_corr(seq: &[f32]) -> f32 {
+    let n = seq.len();
+    if n <= 2 {
+        return 0.0;
+    }
+    let mean = seq.iter().sum::<f32>() / n as f32;
+    let mut num = 0.0;
+    let mut d0 = 0.0;
+    let mut d1 = 0.0;
+    for i in 0..n - 1 {
+        let a = seq[i] - mean;
+        let b = seq[i + 1] - mean;
+        num += a * b;
+        d0 += a * a;
+        d1 += b * b;
+    }
+    // 末项 d1 少一拍、首项 d0 少一拍，用完整平方和近似（n 大时偏差可忽略）
+    let d0 = d0 + (seq[n - 1] - mean).powi(2);
+    let d1 = d1 + (seq[0] - mean).powi(2);
+    num / (d0.sqrt() * d1.sqrt())
+}
+
 pub fn all() -> Vec<fn() -> Report> {
     vec![
         nominal,
@@ -3044,6 +4196,17 @@ pub fn all() -> Vec<fn() -> Report> {
         timing_input_stress,
         gps_boundary,
         pos_boundary,
+        gps_rth_arm_moved5m,
+        gps_home_frozen_in_flight,
+        gps_no_home_at_arm,
+        gps_pos_hold_noise,
+        gps_pos_hold_noise_split,
+        gps_pos_hold_noise_speed,
+        gps_pos_hold_noise_slow_bias,
+        gps_pos_hold_noise_rmc_lost,
+        gps_pos_hold_noise_wide,
+        gps_rth_rmc_lost,
+        gps_silence_1s_rth_fallback,
         mixer_desat_high_throttle,
         baro_alt_hold_8m,
         baro_lostlink_hold,
@@ -3062,5 +4225,136 @@ pub fn event_name(e: FlightEvent) -> &'static str {
         FlightEvent::Takeoff => "TAKEOFF",
         FlightEvent::Landing => "LANDING",
         FlightEvent::ArmRejectedTilt => "ARM-REJECTED-TILT",
+    }
+}
+
+#[cfg(test)]
+mod gps_noise_tests {
+    use super::*;
+
+    /// #79 复验五（产品第 1 条）：20 个种子（含恢复的 2）+ 任意相邻
+    /// 种子对生成的前若干帧噪声序列两两不同。旧素数表时代 2 与 3 异
+    /// 或派生后仅差最低位、被 Noise::new 的 seed|1 抹平成同一序列；
+    /// 复验四改种子表只绕开了表内碰撞、派生碰撞仍在——本版派生改
+    /// splitmix32 雪崩混合后，任意相邻种子（含 2/3、44/45 这类未挑
+    /// 选号）的帧序列都必须不同。
+    #[test]
+    fn gps_noise_seeds_all_distinct() {
+        // 官方表 + 相邻种子对（2/3 与 44/45——复验五提到的未挑选种子）
+        let mut seeds = GPS_NOISE_SEEDS.to_vec();
+        seeds.push(44);
+        seeds.push(45);
+        seeds.push(225);
+        // 每个种子取前 20 帧的 x/y 噪声序列（80 值指纹）
+        let mut seqs: Vec<Vec<u32>> = Vec::new();
+        for &seed in seeds.iter() {
+            let mut r = Rig::new_with_seed(seed);
+            r.gps_noise_m = 1.5;
+            let mut fp = Vec::new();
+            for _ in 0..20 {
+                let (lat, lon) = r.gps_fix_coord();
+                // 坐标 → 位模式（f32 转有序 u32：噪声序列不同 ⇔ 位模式不同）
+                fp.push(((lat - GPS_LAT0) * 111_320.0).to_bits());
+                fp.push(((lon - GPS_LON0) * 111_320.0).to_bits());
+            }
+            seqs.push(fp);
+        }
+        for i in 0..seqs.len() {
+            for j in (i + 1)..seqs.len() {
+                assert_ne!(
+                    seqs[i], seqs[j],
+                    "种子 {} 与 {} 前 20 帧噪声完全相同（种子派生碰撞）",
+                    seeds[i], seeds[j]
+                );
+            }
+        }
+        // 种子派生函数层面：全部种子派生值两两不同
+        let derived: Vec<u32> =
+            seeds.iter().map(|&s| gps_noise_seed(s)).collect();
+        for i in 0..derived.len() {
+            for j in (i + 1)..derived.len() {
+                assert_ne!(derived[i], derived[j]);
+            }
+        }
+    }
+
+    /// #79 复验三：噪声发生器逐帧推进（Rig 内保存状态），相邻帧相关
+    /// |ρ|<0.15（5Hz 与 10Hz、x/y 两轴）。#79 复验五：覆盖全部 20 个
+    /// 种子（GPS_NOISE_SEEDS，含恢复的 2）并同时检查 x/y 轴标准差。
+    #[test]
+    fn gps_noise_frame_independent_low_lag1_corr() {
+        let seeds = GPS_NOISE_SEEDS;
+        for hz in [5u32, 10] {
+            for &seed in seeds.iter() {
+                let mut r = Rig::new_with_seed(seed);
+                r.gps_noise_m = 1.5;
+                let mut xs = Vec::new();
+                let mut ys = Vec::new();
+                // 1000 帧（5Hz=80s / 10Hz=40s），丢起始 10 帧防瞬态。
+                // gps_fix_coord 返回 (lat, lon)——plant 未动（pos=0），
+                // lat = LAT0 + dx/111320 是噪声偏移的线性变换，Pearson
+                // 相关系数不变；std 按米反算（×111320 / cos 收缩还原）。
+                for _ in 0..1010 {
+                    let (lat, lon) = r.gps_fix_coord();
+                    xs.push((lat - GPS_LAT0) * 111_320.0);
+                    ys.push(
+                        (lon - GPS_LON0)
+                            * 111_320.0
+                            * GPS_LAT0.to_radians().cos(),
+                    );
+                }
+                xs.drain(0..10);
+                ys.drain(0..10);
+                let cx = gps_noise_lag1_corr(&xs);
+                let cy = gps_noise_lag1_corr(&ys);
+                assert!(
+                    cx.abs() < 0.15,
+                    "hz={} seed={} x 轴相邻帧相关 {:.4} ≥0.15（发生器非逐帧独立）",
+                    hz,
+                    seed,
+                    cx
+                );
+                assert!(
+                    cy.abs() < 0.15,
+                    "hz={} seed={} y 轴相邻帧相关 {:.4} ≥0.15（发生器非逐帧独立）",
+                    hz,
+                    seed,
+                    cy
+                );
+                // 均匀 ±1.5m：std ≈ 1.5/√3 ≈ 0.866，容差 ±0.15
+                // （#79 复验四：x/y 两轴都查）
+                for (axis, data) in [("x", &xs), ("y", &ys)] {
+                    let mean = data.iter().sum::<f32>() / data.len() as f32;
+                    let var = data
+                        .iter()
+                        .map(|v| (v - mean).powi(2))
+                        .sum::<f32>()
+                        / data.len() as f32;
+                    let std = var.sqrt();
+                    assert!(
+                        (std - 0.866).abs() < 0.15,
+                        "hz={} seed={} {} 轴 std {:.3} 偏离均匀 ±1.5m 预期 0.866",
+                        hz,
+                        seed,
+                        axis,
+                        std
+                    );
+                }
+            }
+        }
+    }
+
+    /// #79 复验三：既有场景（gps_noise_m=0）不推进噪声流——共享 Noise
+    /// 流逐位不变保证。noise=0 时坐标=plant 真值（pos=0 → 精确等于
+    /// LAT0/LON0），无任何偏移。
+    #[test]
+    fn gps_noise_zero_keeps_coord_exact() {
+        let mut r = Rig::new_with_seed(0x5EED);
+        r.gps_noise_m = 0.0;
+        for _ in 0..100 {
+            let (lat, lon) = r.gps_fix_coord();
+            assert_eq!(lat, GPS_LAT0);
+            assert_eq!(lon, GPS_LON0);
+        }
     }
 }

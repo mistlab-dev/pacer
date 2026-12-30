@@ -46,7 +46,7 @@ pub use altitude::{AltitudeEstimator, AltitudeHold};
 pub use attitude::{AttMode, AttitudeCtrl};
 pub use control::{ControlLoop, TickInput, TickOutput};
 pub use filter::{Filter, FilterConfig, FilterType};
-pub use gps::{Gps, GpsFix, HomePoint, LocalPos, local_pos_from_fix};
+pub use gps::{Gps, GpsFix, GpsQualityConfig, HomePoint, LocalPos, local_pos_from_fix};
 pub use gps_boundary::{GpsBoundary, GpsStatus};
 pub use mixer::{FaultAction, Mixer, MotorMix, MOTOR_CH_MAX, QUAD_MOTOR_CH};
 pub use mag_quality::{MagQuality, MagQualityConfig, MagStatus};
