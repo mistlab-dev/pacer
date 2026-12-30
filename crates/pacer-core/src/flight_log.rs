@@ -261,7 +261,8 @@ impl IndexMut<usize> for FlightLog {
 /// LSB i16），加 1 字节标志（bit0=该拍磁有效——ST1 DRDY 且 ST2 HOFL=0）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawImuEntry {
-    /// 相对采集开始的微秒数（固件侧 = timestamp_us - start_us）
+    /// 相对采集开始的微秒数（固件侧由 `rel_us_from_cycles` 对两个 DWT
+    /// 原始周期计数先 `wrapping_sub` 再 /256 得出）
     pub t_rel_us: u32,
     pub ax: i16, // 0.001 m/s²
     pub ay: i16,
@@ -381,7 +382,8 @@ impl RawImuCapture {
     /// 启动一次新采集。仅未解锁时由固件调用（状态机自身不再重复校验
     /// 飞行状态——启动门控在固件 `maintenance_allowed` 一处集中）。
     /// `max_s` = 时限秒（0 = 不限时，写满为止）；`dt_s` = 恒定节拍时长
-    /// （400 Hz → 0.0025）；`start_us` = 本次采集起始绝对时标。
+    /// （400 Hz → 0.0025）；`start_us` = 本次采集起始绝对时标（固件
+    /// imulog 链路传 0——固件直接喂相对微秒，见 `rel_us_from_cycles`）。
     pub fn start(&mut self, max_s: f32, dt_s: f32, start_us: u64) {
         self.entries.clear();
         self.active = true;
