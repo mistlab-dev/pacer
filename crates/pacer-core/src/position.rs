@@ -126,7 +126,20 @@ impl PosHoldCtrl {
             None => return (0.0, 0.0),
         };
 
-        /* 1. #79 复验五：速度设定点低通，时间常数按**位置反馈
+        /* 1. 位置误差 → 速度设定点（限幅） */
+        let ex = tx - pv.x;
+        let ey = ty - pv.y;
+        let mut vsp_x = CFG_POS_P_TO_VEL * ex;
+        let mut vsp_y = CFG_POS_P_TO_VEL * ey;
+        // 统一按速度向量限幅（不是逐轴，防斜向合成超速）
+        let vsp_norm = sqrtf(vsp_x * vsp_x + vsp_y * vsp_y);
+        if vsp_norm > CFG_POS_VEL_MAX_MPS {
+            let k = CFG_POS_VEL_MAX_MPS / vsp_norm;
+            vsp_x *= k;
+            vsp_y *= k;
+        }
+
+        /* 1.5 #79 复验五：速度设定点低通，时间常数按**位置反馈
          * innovation 三档自适应**（innovation = 本拍反馈相对「上拍反
          * 馈 + 速度反馈×控制拍」外推的跳变）。
          *
@@ -144,41 +157,36 @@ impl PosHoldCtrl {
          *   制中则保持压制节奏（不被帧间拍拉回原始值——此前「直通=
          *   覆写平滑状态」的实现等效几乎无平滑，CI 实测主场景恶化到
          *   2.75）；稳态时 smooth≈raw 无影响。
-         * - ≤ CFG_POS_INNOV_DIRECT_M（0.5m，真实帧沿/首拍）：τ_fast
+         * - ≤ CFG_POS_INNOV_DIRECT_M（0.5m，真实帧沿）：τ_fast
          *   （≈5 拍跟上，等效直通）——返航真值反馈全程快档、无滞后
          *  （CI 实测 rth_boundary_full 恢复 0.23m = master 水平）。
          * - > 0.5m（噪声帧沿）：τ_slow——跳变被压制。
+         * - engage/disengage 后首拍直通（预测未建立；平滑状态从零起
+         *   步不从 0 爬升——返航切入时设定点本就是限幅满值，爬升会
+         *   白丢起步行程）。
          * update() 恒由固定 400Hz 控制拍调用，dt 取 CFG_CONTROL_DT。 */
         let (ppx, ppy) = self.innov_pred.get();
         let innov_dx = pv.x - ppx;
         let innov_dy = pv.y - ppy;
         let innov = sqrtf(innov_dx * innov_dx + innov_dy * innov_dy);
-        let tau_vsp = if self.innov_cold.get() {
-            CFG_POS_VSP_TAU_FAST_S
-        } else if innov <= CFG_POS_INNOV_FRAME_M || innov > CFG_POS_INNOV_DIRECT_M {
-            CFG_POS_VSP_TAU_S
+        let (vsx_s, vsy_s) = if self.innov_cold.get() {
+            // 首拍直通
+            (vsp_x, vsp_y)
         } else {
-            CFG_POS_VSP_TAU_FAST_S
+            let tau_vsp = if innov <= CFG_POS_INNOV_FRAME_M
+                || innov > CFG_POS_INNOV_DIRECT_M
+            {
+                CFG_POS_VSP_TAU_S
+            } else {
+                CFG_POS_VSP_TAU_FAST_S
+            };
+            let alpha_vsp = CFG_CONTROL_DT / (tau_vsp + CFG_CONTROL_DT);
+            let (sx0, sy0) = self.vsp_smooth.get();
+            (
+                sx0 + (vsp_x - sx0) * alpha_vsp,
+                sy0 + (vsp_y - sy0) * alpha_vsp,
+            )
         };
-
-        /* 2. 位置误差 → 速度设定点（限幅） */
-        let ex = tx - pv.x;
-        let ey = ty - pv.y;
-        let mut vsp_x = CFG_POS_P_TO_VEL * ex;
-        let mut vsp_y = CFG_POS_P_TO_VEL * ey;
-        // 统一按速度向量限幅（不是逐轴，防斜向合成超速）
-        let vsp_norm = sqrtf(vsp_x * vsp_x + vsp_y * vsp_y);
-        if vsp_norm > CFG_POS_VEL_MAX_MPS {
-            let k = CFG_POS_VEL_MAX_MPS / vsp_norm;
-            vsp_x *= k;
-            vsp_y *= k;
-        }
-
-        /* 2.5 设定点一阶低通（τ 见上，按 innovation 三档自适应） */
-        let (sx0, sy0) = self.vsp_smooth.get();
-        let alpha_vsp = CFG_CONTROL_DT / (tau_vsp + CFG_CONTROL_DT);
-        let vsx_s = sx0 + (vsp_x - sx0) * alpha_vsp;
-        let vsy_s = sy0 + (vsp_y - sy0) * alpha_vsp;
         self.vsp_smooth.set((vsx_s, vsy_s));
         // 预测外推：锚定到当前反馈 + 速度反馈×控制拍
         self.innov_pred.set((pv.x + pv.vx * CFG_CONTROL_DT, pv.y + pv.vy * CFG_CONTROL_DT));
