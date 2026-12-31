@@ -1116,9 +1116,15 @@ impl Rig {
             if flow_expired {
                 if !self.flow_unhealthy {
                     self.flow_unhealthy = true;
-                    self.flow_integrator.reset();
-                    self.flow_last_out = None;
-                    self.flow_prev_pos = None;
+                    // 只有**曾经有效过**才清积分器与 sticky 输出（失效
+                    // 恢复后重建参考系，不带失效期间累积的错误位置跳
+                    // 变）；从未有效过（含场景预置参考系原点、起飞前
+                    // 高度门拒收期）不清——保留预置原点
+                    if self.flow_last_good_us.is_some() {
+                        self.flow_integrator.reset();
+                        self.flow_last_out = None;
+                        self.flow_prev_pos = None;
+                    }
                 }
             }
             // sticky 输出：最近有效位置在超时窗内仍可读（帧间/短暂
