@@ -106,6 +106,17 @@ pub fn gps_speed_noise_seed(base: u32) -> u32 {
     z ^ (z >> 15)
 }
 
+/// #86 A 部分：光流计数噪声独立流种子派生（与共享流/GPS 位置流/
+/// 速度流解耦——既有场景逐位不变）。splitmix32 雪崩混合，常量与
+/// 其他派生不同（独立流不同相位）。
+pub fn flow_noise_seed(base: u32) -> u32 {
+    let mut z = base ^ 0x2C4F_6D1B;
+    z = z.wrapping_add(0x9E37_79B9);
+    z = (z ^ (z >> 16)).wrapping_mul(0x21F0_AAAD);
+    z = (z ^ (z >> 15)).wrapping_mul(0x735A_2D97);
+    z ^ (z >> 15)
+}
+
 /// 构造一条带校验和的 GGA 语句（合成数据；浮点格式与 NMEA ddmm.mmmm 约定）
 /// #79：补上定位质量字段——卫星数 sats 与 HDOP hdop（默认 10 颗 / 0.9
 /// 合格；质量拒绝场景传 sats=0/hdop 缺失构造不合格帧）。
@@ -302,6 +313,50 @@ pub struct Rig {
     /// 指定「从锁定时刻开始计时」——10Hz 下固定周期号会在锁定前就
     /// 停发）。None=不启用。
     pub gps_rmc_stop_at_tick: Option<u32>,
+    /// #86 A 部分：光流注入模式。Off=未装光流（默认，与现网一致）；
+    /// Normal=100Hz 帧流（plant 真值速度 → 帧间位移 → 量化计数 +
+    /// 噪声，经换算/积分/仲裁链路闭环）；Dropout=锁定后停发帧
+    /// （丢帧超时降级）；LowQuality=质量低于阈值；AltInvalid=高度
+    /// 无效（alt_est.valid=false 期间发帧）。
+    pub flow_mode: FlowInject,
+    /// #86：光流换算配置（芯片无关参数；仿真用默认标定值）
+    pub flow_cfg: pacer_core::optical_flow::OpticalFlowConfig,
+    /// #86：光流计数噪声幅度（count，逐帧独立均匀 ±此值，独立随机
+    /// 流 flow_rng）。0=无噪声。
+    pub flow_count_noise: f32,
+    /// #86：光流质量注入值（LowQuality 模式用；Normal 模式恒 Some(200)）
+    pub flow_quality_value: u8,
+    /// #86：光流/GPS 仲裁器（固件将来同一实现；A 部分仿真先接）
+    pub flow_arbiter: pacer_core::flow_gps_arbiter::FlowGpsArbiter,
+    /// #86：光流换算/积分链路（pacer-core 同一实现）
+    pub flow_integrator: pacer_core::optical_flow::OpticalFlowIntegrator,
+    /// #86：最近一次光流有效输出的时刻（μs；失效判定用）
+    flow_last_good_us: Option<u64>,
+    /// #86：光流位置跳变防御的上一位置
+    flow_prev_pos: Option<(f32, f32)>,
+    /// #86：最近一次光流有效输出（sticky 供数用——帧间沿用既有边界
+    /// peek 语义；超时窗后 None）
+    flow_last_out: Option<(pacer_core::position::PosVel, u64)>,
+    /// #86：光流噪声独立随机流（与共享流/GPS 流解耦，既有场景逐位不变）
+    flow_rng: Noise,
+    /// #86：Dropout/LowQuality/AltInvalid 模式的起始拍号（场景在锁定
+    /// 后动态设置——降级前必须先成功锁定）
+    pub flow_degrade_at_tick: Option<u32>,
+    /// #86：光流失效（Unhealthy）标志（诊断/场景断言用）
+    pub flow_unhealthy: bool,
+    /// #86：最近一次仲裁输出（诊断/场景断言用）
+    pub last_pos_source: pacer_core::flow_gps_arbiter::PosSourceKind,
+    /// #86：仲裁器报告的切源沿计数（场景断言用）
+    pub pos_source_switches: u32,
+    /// #86：光流帧间陀螺假流注入（deg/s，叠加到造帧用的角速度上；
+    /// 0=不注入。倾斜悬停陀螺补偿对比场景用——构造包含机身倾斜和
+    /// 旋转假流的同一组输入）。
+    pub flow_fake_gyro_dps: f32,
+    /// #86：评估专用——陀螺补偿对比场景用。true 时 Rig::tick 给换算
+    /// 层的陀螺输入传零向量（模拟无补偿），造帧侧照常含假流——同一
+    /// 组输入、只差补偿。**只进仿真评估，不进生产控制路径**（生产
+    /// 链路恒走 pacer-core::optical_flow::flow_velocity 恒补偿）。
+    pub flow_eval_no_comp: bool,
 }
 
 /// #79 复验四：GGA/RMC 到达节奏（产品复验四第 1 条补测试的三种输入）
@@ -330,6 +385,27 @@ pub enum BaroInject {
     Jump,
     /// 读数恒定（总线挂死特征；无量化噪声的恒定值触发卡死判定）
     Frozen,
+}
+
+/// #86 A 部分：光流注入模式（同 TofInject/GpsInject/BaroInject 家族
+/// 口径）。Off=未装光流（默认，与现网一致，不进仲裁）；Normal=
+/// 100Hz 帧流正常供数；Dropout=flow_degrade_at_tick 起停发帧（丢帧
+/// 超时降级）；LowQuality=flow_degrade_at_tick 起质量低于阈值；
+/// AltInvalid=flow_degrade_at_tick 起高度无效期间发帧（换算层
+/// AltitudeInvalid 拒收）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlowInject {
+    /// 未装光流（默认）
+    #[default]
+    Off,
+    /// 正常供数（plant 真值 → 量化计数 + 噪声 → 换算/积分链路）
+    Normal,
+    /// 帧流停发（丢帧超时降级）
+    Dropout,
+    /// 质量低于阈值（CFG_FLOW_MIN_QUALITY）
+    LowQuality,
+    /// 高度无效（发帧但 alt_est.valid=false → 换算层拒收）
+    AltInvalid,
 }
 
 impl Rig {
@@ -386,6 +462,22 @@ impl Rig {
             gps_rmc_on: false,
             gps_rmc_stop_after_period: None,
             gps_rmc_stop_at_tick: None,
+            flow_mode: FlowInject::Off,
+            flow_cfg: pacer_core::optical_flow::OpticalFlowConfig::default(),
+            flow_count_noise: 0.0,
+            flow_quality_value: 200,
+            flow_arbiter: pacer_core::flow_gps_arbiter::FlowGpsArbiter::new(),
+            flow_integrator: pacer_core::optical_flow::OpticalFlowIntegrator::new(),
+            flow_last_good_us: None,
+            flow_prev_pos: None,
+            flow_last_out: None,
+            flow_rng: Noise::new(flow_noise_seed(seed)),
+            flow_degrade_at_tick: None,
+            flow_unhealthy: false,
+            last_pos_source: pacer_core::flow_gps_arbiter::PosSourceKind::None,
+            pos_source_switches: 0,
+            flow_fake_gyro_dps: 0.0,
+            flow_eval_no_comp: false,
         }
     }
 
@@ -436,6 +528,91 @@ impl Rig {
                 if self.tick_count % 8 == 0 { Some(4500) } else { None }
             }
         }
+    }
+
+    /// #86 A 部分：按注入模式生成本拍光流帧（量化计数 + 噪声）。
+    ///
+    /// **必须由 plant 真值生成**（任务要求：不能把 plant 真值速度或
+    /// 位置直接回灌给控制器代替光流）。机理：
+    /// 1. 帧间隔 dt_frame = CFG_FLOW_RATE_HZ 对应的秒数（100Hz=10ms；
+    ///    控制拍 400Hz 下每 4 拍一帧）。
+    /// 2. 帧间真实位移：plant 真值速度（世界系）× dt_frame → 按当前
+    ///    真值航向旋转到机体系（x=右、y=前）。
+    /// 3. 机身旋转假流：帧内真值角速度（roll/pitch rate，deg/s）+
+    ///    flow_fake_gyro_dps 注入 → 假流角位移 = 角速度 × dt_frame。
+    /// 4. 计数 = (位移角 + 假流角) / count_scale，量化到 i16 + 独立
+    ///    均匀 ±flow_count_noise 噪声（flow_rng 独立流，逐帧推进）。
+    /// 5. 质量：Normal=Some(200)；LowQuality=Some(flow_quality_value
+    ///    低于 CFG_FLOW_MIN_QUALITY)；其余模式 None/不发帧。
+    /// 6. Dropout：flow_degrade_at_tick 起停发；AltInvalid：照常发帧
+    ///    （高度无效由换算层拒收——测的是换算层门，不是造帧层）。
+    ///
+    /// 返回（FlowFrame, dt_frame_s, 帧内角速度 deg/s）——角速度由
+    /// tick() 从 plant 真值取（与真实驱动从 IMU 读同构）。
+    fn flow_raw_frame(&mut self, now_us: u64) -> Option<(pacer_core::optical_flow::FlowFrame, f32)> {
+        if self.flow_mode == FlowInject::Off {
+            return None;
+        }
+        // 降级注入：flow_degrade_at_tick 起按模式停发/降质
+        let degraded = self
+            .flow_degrade_at_tick
+            .map_or(false, |t| self.tick_count > t);
+        if degraded && self.flow_mode == FlowInject::Dropout {
+            return None;
+        }
+        // 100Hz 帧节奏：每 4 拍一帧（400/100）
+        if self.tick_count % 4 != 0 {
+            return None;
+        }
+        let dt_frame = 1.0 / pacer_core::config::CFG_FLOW_RATE_HZ as f32;
+        // 帧间真实位移（世界系）：plant 真值速度 × dt_frame
+        let disp_w_x = self.plant.vx * dt_frame;
+        let disp_w_y = self.plant.vy * dt_frame;
+        // 世界 → 机体系（x=前、y=右）按真值航向（与 position.rs 的
+        // 世界→机体变换同式：ax_b = ax_w·c + ay_w·s …）
+        let yaw = self.plant.yaw;
+        let (s, c) = (yaw.sin(), yaw.cos());
+        let disp_b_x = disp_w_x * c + disp_w_y * s;
+        let disp_b_y = -disp_w_x * s + disp_w_y * c;
+        // 高度缩放 → 地面角位移（rad）：位移 = 高度 × 角 → 角 = 位移/高度
+        let h = self.plant.altitude.max(0.05);
+        let ground_x_rad = disp_b_x / h;
+        let ground_y_rad = disp_b_y / h;
+        // 机身旋转假流：帧内真值角速度（roll/pitch rate，deg/s）+
+        // 场景注入 flow_fake_gyro_dps（倾斜悬停陀螺补偿对比场景用）
+        let roll_rate = self.plant.roll_rate + self.flow_fake_gyro_dps;
+        let pitch_rate = self.plant.pitch_rate;
+        let fake_x_rad = pacer_core::math_util::deg2rad(-pitch_rate) * dt_frame;
+        let fake_y_rad = pacer_core::math_util::deg2rad(roll_rate) * dt_frame;
+        // 计数 =（地面角位移 + 假流角位移）/ count_scale，量化 + 噪声
+        let scale = self.flow_cfg.count_scale;
+        let mut cx = (ground_x_rad + fake_x_rad) / scale;
+        let mut cy = (ground_y_rad + fake_y_rad) / scale;
+        if self.flow_count_noise > 0.0 {
+            let s1 = self.flow_rng.next_u32();
+            let s2 = self.flow_rng.next_u32();
+            let u1 = ((s1 >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+            let u2 = ((s2 >> 16) & 0xFFFF) as f32 / 65535.0 - 0.5;
+            cx += self.flow_count_noise * 2.0 * u1;
+            cy += self.flow_count_noise * 2.0 * u2;
+        }
+        // 量化到 i16（真实传感器输出整数计数）
+        let q = |v: f32| -> i16 { v.clamp(-32768.0, 32767.0) as i16 };
+        // 质量：Normal=200；LowQuality=低于阈值；Dropout 停发已返回
+        let quality = if degraded && self.flow_mode == FlowInject::LowQuality {
+            Some(self.flow_quality_value)
+        } else {
+            Some(200u8)
+        };
+        Some((
+            pacer_core::optical_flow::FlowFrame {
+                dx_counts: q(cx),
+                dy_counts: q(cy),
+                quality,
+                t_us: now_us,
+            },
+            dt_frame,
+        ))
     }
 
     /// #78：按注入模式生成本拍气压帧（Pa）。Off=不供数；Normal=ISA
@@ -839,6 +1016,154 @@ impl Rig {
             })
         } else {
             None
+        };
+        // #86 A 部分：光流链路（换算 → 积分 → 仲裁）。flow_mode=Off
+        // 时整段跳过（既有场景逐位不变——不触碰 flow_arbiter/积分器
+        // 状态，last_pos_source 保持 None）。
+        //
+        // 链路（与固件将来接线同构，全部走 pacer-core 同一实现）：
+        // 1. flow_raw_frame()：plant 真值 → 量化计数 + 噪声（不回灌
+        //    真值速度/位置——闭环口径）；
+        // 2. flow_velocity()：计数×换算系数×高度/帧间隔 → 机体系速度
+        //    （陀螺补偿扣假流）→ 世界系速度；高度取 alt_est.valid 的
+        //    有效高度，无效/帧间隔坏 → 拒收（不输出速度）；
+        // 3. 质量门：quality < CFG_FLOW_MIN_QUALITY → Unhealthy；
+        // 4. 积分器：世界系速度 × 帧间隔 → 相对位移（#86 第 7 条：
+        //    切入定点时 reset_origin_at 记当前位置为定点原点，与 #79
+        //    回家点无关）；
+        // 5. 仲裁器：光流 vs GPS（pos_via_boundary 时）互斥——活跃源
+        //    Fresh 直出；失效经冷却才切换；切换沿上层重置定点目标。
+        let mut flow_pos: Option<pacer_core::position::PosVel> = None;
+        if self.flow_mode != FlowInject::Off {
+            // 高度门：alt_est.valid=false → 换算层拒收（AltInvalid 模式
+            // 专门构造这一工况；正常模式下 ToF/气压失效同样会拒收）
+            let alt_valid = self.ctrl.alt_est.valid;
+            let height = self.ctrl.alt_est.z;
+            // 帧内平均角速度（deg/s）：真实驱动从 IMU 读——仿真从
+            // synth_sample 同源的 plant 真值取（含假流注入）。
+            // flow_eval_no_comp=true 时传零向量（陀螺补偿对比场景的
+            // 评估口径——造帧侧假流不变、只差补偿；生产路径恒补偿）。
+            let gyro_dps = if self.flow_eval_no_comp {
+                pacer_core::Vec3::new(0.0, 0.0, 0.0)
+            } else {
+                pacer_core::Vec3::new(
+                    self.plant.roll_rate + self.flow_fake_gyro_dps,
+                    self.plant.pitch_rate,
+                    self.plant.yaw_rate,
+                )
+            };
+            let yaw_deg = self.ctrl.filter.attitude().yaw;
+            if let Some((frame, dt_frame)) = self.flow_raw_frame(now_us) {
+                // 质量门（芯片口径；低于阈值按 Unhealthy——不输出速度）
+                let quality_ok = frame
+                    .quality
+                    .map_or(true, |q| q >= pacer_core::config::CFG_FLOW_MIN_QUALITY);
+                let r = pacer_core::optical_flow::flow_velocity(
+                    &frame,
+                    dt_frame,
+                    height,
+                    alt_valid,
+                    gyro_dps,
+                    yaw_deg,
+                    &self.flow_cfg,
+                );
+                match r {
+                    Ok(v) if quality_ok => {
+                        // 有效帧：积分 + 记新鲜时刻。积分器无基准（首次
+                        // 建立光流参考系/失效恢复后重建）时锚定 (0,0)
+                        // ——光流是相对测量，参考系原点即首次有效帧时刻
+                        // 的位置；之后 position() = 原点 + 累计位移。
+                        if self.flow_integrator.origin().is_none() {
+                            self.flow_integrator.reset_origin_at(0.0, 0.0);
+                        }
+                        self.flow_integrator.integrate(v.vx, v.vy, dt_frame, frame.t_us);
+                        self.flow_last_good_us = Some(now_us);
+                        self.flow_unhealthy = false;
+                        if let Some((px, py)) = self.flow_integrator.position() {
+                            // 跳变防御（积分器异常/垃圾数据）
+                            let (cx, cy) = pacer_core::flow_gps_arbiter::clamp_flow_jump(
+                                self.flow_prev_pos,
+                                px,
+                                py,
+                            );
+                            self.flow_prev_pos = Some((cx, cy));
+                            // 最近有效输出（帧间 sticky——与 pos_boundary
+                            // take() 的 peek 语义一致：帧距内位置仍可用）
+                            self.flow_last_out = Some((pacer_core::position::PosVel {
+                                x: cx,
+                                y: cy,
+                                vx: v.vx,
+                                vy: v.vy,
+                            }, now_us));
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        // 质量低 / 高度无效 / 帧间隔坏：本帧不输出速度
+                        // 也不积分（失效期间累计位移冻结——恢复后不跳变）
+                    }
+                }
+            }
+            // 连续丢帧/超时判定（CFG_FLOW_LOST_S 无有效帧 → Unhealthy）：
+            // 超窗后清积分器与 sticky 输出（恢复后重建参考系，不带失效
+            // 期间累积的错误位置跳变）。
+            let flow_expired = match self.flow_last_good_us {
+                Some(t) => {
+                    now_us.saturating_sub(t)
+                        > (pacer_core::config::CFG_FLOW_LOST_S * 1_000_000.0) as u64
+                }
+                None => self.tick_count > 40,
+            };
+            if flow_expired {
+                if !self.flow_unhealthy {
+                    self.flow_unhealthy = true;
+                    // 只有**曾经有效过**才清积分器与 sticky 输出（失效
+                    // 恢复后重建参考系，不带失效期间累积的错误位置跳
+                    // 变）；从未有效过（含场景预置参考系原点、起飞前
+                    // 高度门拒收期）不清——保留预置原点
+                    if self.flow_last_good_us.is_some() {
+                        self.flow_integrator.reset();
+                        self.flow_last_out = None;
+                        self.flow_prev_pos = None;
+                    }
+                }
+            }
+            // sticky 输出：最近有效位置在超时窗内仍可读（帧间/短暂
+            // NoNewData 沿用既有边界 peek 语义）；超窗 None。
+            if let Some((pv, t)) = self.flow_last_out {
+                if now_us.saturating_sub(t)
+                    <= (pacer_core::config::CFG_FLOW_LOST_S * 1_000_000.0) as u64
+                {
+                    flow_pos = Some(pv);
+                }
+            }
+        }
+        // #86 第 6 条：光流/GPS 互斥仲裁。GPS 侧只在 pos_via_boundary
+        // 链路启用时参与（既有直灌真值路径不进仲裁——口径不同）。
+        // 仲裁输出 = 单一活跃源数据（TickInput.pos 单一入口）。
+        let pos = if self.flow_mode != FlowInject::Off {
+            let gps_pos = if self.pos_via_boundary { pos } else { None };
+            // 失联自主阶段（LostLinkWait/Rth）光流不参与供数：返航
+            // 目标是 #79 回家点（GPS 家点系局部坐标），光流参考系与
+            // 家点无关——光流降级逻辑不得破坏返航（有 GPS 时失联自主
+            // 照旧用 GPS 坐标；无 GPS 时 pos=None 继续等待，不降落）。
+            let flow_for_arb = match self.ctrl.flight.state {
+                FlightState::LostLinkWait | FlightState::Rth => None,
+                _ => flow_pos,
+            };
+            let (arb_out, source) = self.flow_arbiter.update(gps_pos, flow_for_arb, now_us);
+            if self.flow_arbiter.switched_this_tick() {
+                self.pos_source_switches += 1;
+                // 切源沿：清定点目标（apply_pos_hold_switch 之后用新源
+                // 当前位置重锁——目标点=新源当前位置，不跨源换算）。
+                // #86 第 7 条：重置为新源当前位置，绝不拉回解锁点。
+                if self.ctrl.pos_hold.target.is_some() {
+                    self.ctrl.pos_hold.disengage();
+                }
+            }
+            self.last_pos_source = source;
+            arb_out
+        } else {
+            pos
         };
         // #41：可变步长——本拍实际步长（±10% 抖动）必须**同时**喂给
         // 控制闭环与刚体积分：只抖仿真时钟而不抖 dt 的话，控制环和
@@ -4139,6 +4464,342 @@ pub fn gps_silence_1s_rth_fallback() -> Report {
     }
 }
 
+/* ==================== #86 A 部分：光流软件层场景 ==================== */
+
+/// #86 A 部分：正常光流定点（室内无 GPS）。光流 100Hz 帧流由 plant
+/// 真值生成量化计数（±1 count 独立噪声），经换算（陀螺补偿扣假流）
+/// → 积分 → 仲裁（光流单源）→ pos_boundary 同族链路 → 控制闭环。
+/// 锁定后保持 12s，末 2s 最大水平位置误差（径向）< 2.5m。
+/// 误差对照 plant 真值位置与锁定目标（目标=切入时刻光流位置）。
+pub fn flow_pos_hold() -> Report {
+    let mut r = Rig::new();
+    r.flow_mode = FlowInject::Normal;
+    r.flow_count_noise = 1.0;
+    // 光流单源：GPS 未装（默认 Off），pos_via_boundary=false（真值
+    // 直灌路径不参与——仲裁 GPS 侧 None）
+    r.pos_hold_switch = Some(false);
+    r.arm_and_takeoff();
+    r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+    // 爬升到 ToF 量程中段再锁定定高——光流换算依赖 alt_est 有效高度
+    // （ToF 4m 量程），不定高会以 0.6 油门持续爬出量程、光流失效
+    r.run(2.0, fly_pose(), true, bat_ok());
+    r.ctrl.engage_alt_hold();
+    r.run(0.5, fly_pose(), true, bat_ok());
+    // 光流应已建立（仲裁器活跃源=Flow）
+    let flow_active = r.last_pos_source == pacer_core::flow_gps_arbiter::PosSourceKind::Flow;
+    let flow_healthy = !r.flow_unhealthy;
+    // 锁定定点（固件 CLI pos on 等价路径）：目标=切入时刻光流位置
+    let engage_x = r.plant.pos_x;
+    let engage_y = r.plant.pos_y;
+    r.pos_hold_switch = Some(true);
+    r.run(0.1, fly_pose(), true, bat_ok());
+    let engaged = r.ctrl.pos_hold.target.is_some();
+    let (tx, ty) = match r.ctrl.pos_hold.target {
+        Some(t) => t,
+        None => (0.0, 0.0),
+    };
+    // 目标必须是切入时刻的当前位置（#86 第 7 条），不是解锁点
+    let target_at_engage = ((tx - engage_x).abs() + (ty - engage_y).abs()) < 1.0;
+    // 保持 12s，统计末 2s 最大真实位置误差（径向）
+    r.run(10.0, fly_pose(), true, bat_ok());
+    let mut worst_tail = 0.0f32;
+    let n = (2.0 / DT) as u32;
+    for _ in 0..n {
+        r.tick(fly_pose(), true, bat_ok());
+        let e = ((r.plant.pos_x - tx).powi(2) + (r.plant.pos_y - ty).powi(2)).sqrt();
+        if e > worst_tail {
+            worst_tail = e;
+        }
+    }
+    let still_flying = r.last.state == FlightState::Flying;
+    let flow_source = r.last_pos_source == pacer_core::flow_gps_arbiter::PosSourceKind::Flow;
+    let ok = flow_active
+        && flow_healthy
+        && engaged
+        && target_at_engage
+        && still_flying
+        && flow_source
+        && worst_tail < 2.5;
+    Report {
+        name: "flow_pos_hold",
+        ok,
+        detail: format!(
+            "光流单源定点：活跃源={:?} 健康={} 锁定={} 目标=切入位置={} 持续光流={} 末2s最大误差 {:.2}m (阈值 2.5m){}",
+            r.last_pos_source, flow_healthy, engaged, target_at_engage, flow_source,
+            worst_tail,
+            if ok { " OK" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #86 A 部分：光流降级三工况（丢帧超时 / 质量低于阈值 / 高度无效）
+/// ——降级前必须先成功锁定定点；降级后定点断开、交回手动、等待
+/// 期间不降落（有 ToF 时定高锁高悬停）。
+pub fn flow_degrade() -> Report {
+    let mut ok_all = true;
+    let mut out = String::new();
+    for (tag, mode) in [
+        ("丢帧超时", FlowInject::Dropout),
+        ("质量低", FlowInject::LowQuality),
+        ("高度无效", FlowInject::AltInvalid),
+    ] {
+        let mut r = Rig::new();
+        r.flow_mode = mode;
+        r.flow_count_noise = 1.0;
+        r.flow_quality_value = 10; // 低于 CFG_FLOW_MIN_QUALITY=30
+        r.pos_hold_switch = Some(false);
+        r.arm_and_takeoff();
+        r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+        // 爬升到 ToF 量程中段再锁定定高（光流依赖 alt_est 有效高度），
+        // 降级等待期间定高锁高悬停不降落（AltInvalid 工况 alt_est
+        // 失效后控制层按既有语义自动退出定高、油门回手动）
+        r.run(2.0, fly_pose(), true, bat_ok());
+        r.ctrl.engage_alt_hold();
+        r.run(0.5, fly_pose(), true, bat_ok());
+        // 降级前先成功锁定定点
+        r.pos_hold_switch = Some(true);
+        r.run(0.1, fly_pose(), true, bat_ok());
+        let engaged_before = r.ctrl.pos_hold.target.is_some();
+        let alt_before = r.plant.altitude;
+        // 注入降级（从当前拍起）：Dropout 停发 / LowQuality 降质 /
+        // AltInvalid=ToF 超量程（alt_est 失效 → 换算层拒收）
+        match mode {
+            FlowInject::AltInvalid => r.tof_mode = TofInject::OutOfRange,
+            _ => r.flow_degrade_at_tick = Some(r.tick_count),
+        }
+        // 降级传播：sticky 0.5s + 失效判定 → 定点断开
+        r.run(2.0, fly_pose(), true, bat_ok());
+        let disengaged = r.ctrl.pos_hold.target.is_none();
+        let unhealthy = r.flow_unhealthy;
+        // 等待期间不降落：定高锁高（ToF 有效工况）或悬停油门
+        let (peak, valley) = r.run_track_alt(3.0, fly_pose(), true, bat_ok());
+        let no_landing = valley > 0.5 && r.last.state == FlightState::Flying;
+        let ok = engaged_before && disengaged && unhealthy && no_landing;
+        ok_all &= ok;
+        out.push_str(&format!(
+            "{}: 锁定={} 断开={} 光流Unhealthy={} 降级前{:.2}m 等待期谷{:.2}m 峰{:.2}m 未落地={}{}; ",
+            tag, engaged_before, disengaged, unhealthy, alt_before, valley, peak, no_landing,
+            if ok { "OK" } else { "FAIL" }
+        ));
+    }
+    Report {
+        name: "flow_degrade",
+        ok: ok_all,
+        detail: format!(
+            "光流降级三工况（丢帧超时/质量低于阈值/高度无效）：先锁定→降级断开交回手动→等待不降落（定高锁高）。{}",
+            out
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #86 A 部分：倾斜悬停陀螺补偿对比。同一组输入（机身倾斜 + 旋转
+/// 假流注入 flow_fake_gyro_dps=±120°/s 方波）跑两遍闭环：一遍换算层
+/// 用 IMU 陀螺补偿（生产路径），一遍不给陀螺（模拟无补偿）——对比
+/// 定点末 2s 最大位置误差，补偿后明显减小。评估口径只在场景里做
+/// （flow_eval_no_comp 只影响 Rig::tick 给换算层的陀螺输入，造帧侧
+/// 假流不变——同一组输入、只差补偿），不带任何开关进生产控制路径。
+pub fn flow_gyro_comp_compare() -> Report {
+    let mut errs = Vec::new();
+    for compensate in [true, false] {
+        let mut r = Rig::new();
+        r.flow_mode = FlowInject::Normal;
+        r.flow_count_noise = 1.0;
+        // 旋转假流注入：120°/s 恒值（手持/风扰旋转量级）——假流等效
+        // 平移速度 = 120°/s(2.09rad/s) × 高度 ~2m ≈ 4.2 m/s，远超
+        // CFG_POS_VEL_MAX_MPS=2 的速度设定点限幅：无补偿时定点被假
+        // 流速度反馈彻底带跑，补偿时假流被扣除、定点正常。
+        r.flow_fake_gyro_dps = 120.0;
+        // 评估口径：无补偿时换算层拿不到陀螺（传零向量），造帧侧
+        // 假流不变——同一组输入、只差补偿。
+        r.flow_eval_no_comp = !compensate;
+        r.pos_hold_switch = Some(false);
+        r.arm_and_takeoff();
+        r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+        // 爬升到 ToF 量程中段再锁定定高（光流依赖 alt_est 有效高度）
+        r.run(2.0, fly_pose(), true, bat_ok());
+        r.ctrl.engage_alt_hold();
+        r.run(0.5, fly_pose(), true, bat_ok());
+        // 锁定后加侧风（机体持续倾斜迎风悬停——倾斜+旋转假流工况）
+        r.pos_hold_switch = Some(true);
+        r.run(0.1, fly_pose(), true, bat_ok());
+        r.plant.dist_ay = 0.8;
+        let (tx, ty) = match r.ctrl.pos_hold.target {
+            Some(t) => t,
+            None => (0.0, 0.0),
+        };
+        // 保持 6s，统计末 2s 最大真实位置误差
+        r.run(4.0, fly_pose(), true, bat_ok());
+        let mut worst_tail = 0.0f32;
+        let n = (2.0 / DT) as u32;
+        for _ in 0..n {
+            r.tick(fly_pose(), true, bat_ok());
+            let e = ((r.plant.pos_x - tx).powi(2) + (r.plant.pos_y - ty).powi(2)).sqrt();
+            if e > worst_tail {
+                worst_tail = e;
+            }
+        }
+        errs.push(worst_tail);
+    }
+    let comp_err = errs[0];
+    let raw_err = errs[1];
+    let ok = comp_err < 2.5 && raw_err > comp_err * 2.0 && raw_err > 1.0;
+    Report {
+        name: "flow_gyro_comp",
+        ok,
+        detail: format!(
+            "倾斜（侧风0.8m/s²）+旋转假流（120°/s）定点末2s最大误差：陀螺补偿 {:.2}m vs 无补偿 {:.2}m（补偿后明显减小，阈值 2.5m）{}",
+            comp_err, raw_err,
+            if ok { " OK" } else { " FAIL" }
+        ),
+        frames: Vec::new(),
+    }
+}
+
+/// #86 第 7 条：重入定点参考原点。解锁（GPS 记回家点）→ 起飞 →
+/// GPS 断流（室内）→ 光流接管 → 首次切入定点（目标=切入时刻位置）
+/// → 退出定点 → 手动飞离 → 再次切入定点：目标必须等于第二次切入
+/// 时刻的位置（绝不拉回解锁点/首次定点目标），且 #79 回家点不变。
+pub fn flow_reentry_hold_origin() -> Report {
+    let mut r = Rig::new();
+    r.flow_mode = FlowInject::Normal;
+    r.flow_count_noise = 1.0;
+    // GPS 先在（解锁时记回家点），起飞后断流（室内）
+    r.gps_mode = GpsInject::Normal;
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false);
+    r.arm_and_takeoff();
+    let home_before = r.gps_boundary.home().map(|h| (h.lat_deg, h.lon_deg));
+    r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+    // 爬升到 ToF 量程中段再锁定定高（光流依赖 alt_est 有效高度）
+    r.run(2.0, fly_pose(), true, bat_ok());
+    r.ctrl.engage_alt_hold();
+    r.run(0.5, fly_pose(), true, bat_ok());
+    // GPS 断流 → 光流经冷却接管（~3s：max_age 1s + 失效窗 1s + 冷却 1s）
+    r.gps_mode = GpsInject::Silence;
+    r.run(3.5, fly_pose(), true, bat_ok());
+    let flow_source = r.last_pos_source == pacer_core::flow_gps_arbiter::PosSourceKind::Flow;
+    // 首次切入定点
+    let first_x = r.plant.pos_x;
+    let first_y = r.plant.pos_y;
+    r.pos_hold_switch = Some(true);
+    r.run(0.1, fly_pose(), true, bat_ok());
+    let first_target = r.ctrl.pos_hold.target;
+    // 退出定点
+    r.pos_hold_switch = Some(false);
+    r.run(0.1, fly_pose(), true, bat_ok());
+    let disengaged = r.ctrl.pos_hold.target.is_none();
+    // 手动飞离（pitch 杆量前推 2s → 前向飞 ~数米）
+    r.run(2.0, RemoteCmd { throttle: 0.6, roll: 0.0, pitch: 0.6, yaw: 0.0 }, true, bat_ok());
+    let moved = ((r.plant.pos_x - first_x).powi(2) + (r.plant.pos_y - first_y).powi(2)).sqrt();
+    // 再次切入定点：目标=第二次切入时刻的位置
+    let second_x = r.plant.pos_x;
+    let second_y = r.plant.pos_y;
+    r.pos_hold_switch = Some(true);
+    r.run(0.1, fly_pose(), true, bat_ok());
+    let second_target = r.ctrl.pos_hold.target;
+    let home_after = r.gps_boundary.home().map(|h| (h.lat_deg, h.lon_deg));
+    let target_ok = match (first_target, second_target) {
+        (Some((fx, fy)), Some((sx, sy))) => {
+            let moved_err = ((sx - second_x).abs() + (sy - second_y).abs()) < 1.0;
+            let not_first = ((sx - fx).powi(2) + (sy - fy).powi(2)).sqrt() > 1.0;
+            moved_err && not_first
+        }
+        _ => false,
+    };
+    let home_same = home_before.is_some() && home_before == home_after;
+    let ok = flow_source && disengaged && moved > 1.0 && target_ok && home_same;
+    Report {
+        name: "flow_reentry_origin",
+        ok,
+        detail: format!(
+            "光流接管={} 首次目标{:?} 退出={} 手动飞离{:.2}m 再次目标{:?}（=第二次切入位置且≠首次目标）={} 回家点不变={}{}",
+            flow_source, first_target, disengaged, moved, second_target, target_ok, home_same,
+            if ok { " OK" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
+/// #86 第 6 条：光流/GPS 互斥仲裁闭环。GPS 先活跃（室外）→ 锁定
+/// 定点 → GPS 断流：冷却期内不得直接互换（定点先断开交回手动），
+/// 冷却期满切光流、目标点重置为光流当前位置（两源坐标差 ~500m，
+/// 证明无跨源换算）→ 光流停发：冷却后切回 GPS、目标重置为 GPS
+/// 当前位置（不是光流系坐标）。
+pub fn flow_gps_arbitration() -> Report {
+    let mut r = Rig::new();
+    r.flow_mode = FlowInject::Normal;
+    r.flow_count_noise = 1.0;
+    r.gps_mode = GpsInject::Normal;
+    r.gps_hz = 10;
+    r.pos_via_boundary = true;
+    r.pos_hold_switch = Some(false);
+    // 构造两源坐标差别很大：光流参考系原点偏移 (500, -300)（光流是
+    // 相对测量，参考系任意——两系坐标差 ~500m，任何跨源换算/混合
+    // 都会被目标点断言抓住）。必须在首帧有效前设置（积分器锚定后
+    // tick 不再覆盖 origin），且首帧输出前 flow_prev_pos 为空、跳变
+    // 防御不截断参考系原点。
+    r.flow_integrator.reset_origin_at(500.0, -300.0);
+    r.arm_and_takeoff();
+    r.ctrl.att_ctrl.set_mode(AttMode::Angle);
+    // 爬升到 ToF 量程中段再锁定定高（光流依赖 alt_est 有效高度）
+    r.run(2.0, fly_pose(), true, bat_ok());
+    r.ctrl.engage_alt_hold();
+    r.run(0.5, fly_pose(), true, bat_ok());
+    let gps_first = r.last_pos_source == pacer_core::flow_gps_arbiter::PosSourceKind::Gps;
+    // GPS 下锁定定点
+    r.pos_hold_switch = Some(true);
+    r.run(0.1, fly_pose(), true, bat_ok());
+    let gps_target = r.ctrl.pos_hold.target;
+    let gps_engaged = gps_target.is_some();
+    // GPS 断流：光流 Fresh 但必须先冷却（定点断开交回手动）
+    r.gps_mode = GpsInject::Silence;
+    r.run(1.5, fly_pose(), true, bat_ok());
+    let no_direct_swap = r.last_pos_source == pacer_core::flow_gps_arbiter::PosSourceKind::Gps
+        && r.pos_source_switches == 0;
+    // 冷却期满（~2.5s 后）切光流，目标重置为光流当前位置（~500,-300 系）
+    r.run(2.0, fly_pose(), true, bat_ok());
+    let switched_to_flow = r.last_pos_source == pacer_core::flow_gps_arbiter::PosSourceKind::Flow;
+    let flow_target = r.ctrl.pos_hold.target;
+    let target_reset_to_flow = match flow_target {
+        Some((tx, ty)) => tx > 400.0 && ty < -200.0, // 光流系坐标，非 GPS 系
+        None => false,
+    };
+    // 光流停发 + GPS 恢复：冷却后切回 GPS，目标重置为 GPS 系当前
+    // 位置（家点系 ~0 附近，不是光流系坐标——不跨源换算）
+    r.gps_mode = GpsInject::Normal;
+    r.flow_mode = FlowInject::Dropout;
+    r.flow_degrade_at_tick = Some(r.tick_count);
+    r.run(4.0, fly_pose(), true, bat_ok());
+    let switched_back = r.last_pos_source == pacer_core::flow_gps_arbiter::PosSourceKind::Gps;
+    let back_target = r.ctrl.pos_hold.target;
+    let target_reset_to_gps = match back_target {
+        Some((tx, ty)) => tx.abs() < 50.0 && ty.abs() < 50.0, // GPS 家点系
+        None => false,
+    };
+    let switches = r.pos_source_switches;
+    let ok = gps_first
+        && gps_engaged
+        && no_direct_swap
+        && switched_to_flow
+        && target_reset_to_flow
+        && switched_back
+        && target_reset_to_gps
+        && switches == 2;
+    Report {
+        name: "flow_gps_arb",
+        ok,
+        detail: format!(
+            "GPS先活跃={} GPS锁定={} 冷却期不互换={} 切光流={} 目标重置为光流系({:?})={} 切回GPS={} 目标重置为GPS系({:?})={} 切换次数={}{}",
+            gps_first, gps_engaged, no_direct_swap, switched_to_flow, flow_target,
+            target_reset_to_flow, switched_back, back_target, target_reset_to_gps, switches,
+            if ok { " OK" } else { " FAIL" }
+        ),
+        frames: r.frames,
+    }
+}
+
 /// 相邻帧相关系数（Pearson）。逐帧独立噪声应 |ρ|≈0（产品要求 <0.15；
 /// 旧 tick_count 种子实现实测 0.82/0.91）。模块级函数：慢变偏置补充
 /// 场景的 detail 统计与 gps_noise_tests 单测共用。
@@ -4214,6 +4875,11 @@ pub fn all() -> Vec<fn() -> Report> {
         mag_late_start,
         mag_motor_interference,
         mag_spike_reject,
+        flow_pos_hold,
+        flow_degrade,
+        flow_gyro_comp_compare,
+        flow_reentry_hold_origin,
+        flow_gps_arbitration,
     ]
 }
 

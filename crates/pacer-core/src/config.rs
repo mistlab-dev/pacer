@@ -33,6 +33,22 @@ pub const CFG_TOF_TIMING_BUDGET_US: u32 = 25_000;
 /// inter-measurement 25ms ≈ 40Hz（控制拍 400Hz 下每 10 拍一帧）
 pub const CFG_TOF_PERIOD_MS: u32 = 25;
 
+/* ==================== 光流（#86 A 部分，芯片无关软件层） ==================== */
+
+/// #86：光流帧率（Hz）。仿真按 100Hz 造帧（控制拍 400Hz 下每 4 拍
+/// 一帧，与 PMW3901 典型帧率同量级）；Part B 接入真实芯片后按芯片
+/// 实际帧率供数。默认不进固件控制路径（A 部分无固件接线）。
+pub const CFG_FLOW_RATE_HZ: u32 = 100;
+/// #86：光流质量最低阈值（PMW3901 口径 0~255；低于此值按 Unhealthy
+/// 降级——由上层判定，芯片相关值 Part B 可覆盖）。
+pub const CFG_FLOW_MIN_QUALITY: u8 = 30;
+/// #86：光流连续丢帧/无效判定窗（s）——超过此时长无有效帧按
+/// Unhealthy 降级（断开光流定点交回手动）。
+pub const CFG_FLOW_LOST_S: f32 = 0.5;
+/// #86 第 6 条：光流/GPS 源切换冷却时长（s）——活跃源失效后至少
+/// 等此时长才允许切到另一源（禁止两个 Fresh 源直接互换）。
+pub const CFG_FLOW_GPS_SWITCH_COOLDOWN_S: f32 = 1.0;
+
 /* ==================== 控制频率 ==================== */
 
 pub const CFG_CONTROL_HZ: u32 = 400;
