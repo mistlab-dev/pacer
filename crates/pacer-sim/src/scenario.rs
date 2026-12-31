@@ -4474,7 +4474,11 @@ pub fn flow_pos_hold() -> Report {
     r.pos_hold_switch = Some(false);
     r.arm_and_takeoff();
     r.ctrl.att_ctrl.set_mode(AttMode::Angle);
-    r.run(1.0, fly_pose(), true, bat_ok());
+    // 爬升到 ToF 量程中段再锁定定高——光流换算依赖 alt_est 有效高度
+    // （ToF 4m 量程），不定高会以 0.6 油门持续爬出量程、光流失效
+    r.run(2.0, fly_pose(), true, bat_ok());
+    r.ctrl.engage_alt_hold();
+    r.run(0.5, fly_pose(), true, bat_ok());
     // 光流应已建立（仲裁器活跃源=Flow）
     let flow_active = r.last_pos_source == pacer_core::flow_gps_arbiter::PosSourceKind::Flow;
     let flow_healthy = !r.flow_unhealthy;
@@ -4541,10 +4545,12 @@ pub fn flow_degrade() -> Report {
         r.pos_hold_switch = Some(false);
         r.arm_and_takeoff();
         r.ctrl.att_ctrl.set_mode(AttMode::Angle);
-        // 定高锁高：降级等待期间保持悬停油门不降落（AltInvalid 工况
-        // alt_est 失效后控制层按既有语义自动退出定高、油门回手动）
+        // 爬升到 ToF 量程中段再锁定定高（光流依赖 alt_est 有效高度），
+        // 降级等待期间定高锁高悬停不降落（AltInvalid 工况 alt_est
+        // 失效后控制层按既有语义自动退出定高、油门回手动）
+        r.run(2.0, fly_pose(), true, bat_ok());
         r.ctrl.engage_alt_hold();
-        r.run(1.0, fly_pose(), true, bat_ok());
+        r.run(0.5, fly_pose(), true, bat_ok());
         // 降级前先成功锁定定点
         r.pos_hold_switch = Some(true);
         r.run(0.1, fly_pose(), true, bat_ok());
@@ -4605,7 +4611,10 @@ pub fn flow_gyro_comp_compare() -> Report {
         r.pos_hold_switch = Some(false);
         r.arm_and_takeoff();
         r.ctrl.att_ctrl.set_mode(AttMode::Angle);
-        r.run(1.0, fly_pose(), true, bat_ok());
+        // 爬升到 ToF 量程中段再锁定定高（光流依赖 alt_est 有效高度）
+        r.run(2.0, fly_pose(), true, bat_ok());
+        r.ctrl.engage_alt_hold();
+        r.run(0.5, fly_pose(), true, bat_ok());
         // 锁定后加侧风（机体持续倾斜迎风悬停——倾斜+旋转假流工况）
         r.pos_hold_switch = Some(true);
         r.run(0.1, fly_pose(), true, bat_ok());
@@ -4657,7 +4666,10 @@ pub fn flow_reentry_hold_origin() -> Report {
     r.arm_and_takeoff();
     let home_before = r.gps_boundary.home().map(|h| (h.lat_deg, h.lon_deg));
     r.ctrl.att_ctrl.set_mode(AttMode::Angle);
-    r.run(1.0, fly_pose(), true, bat_ok());
+    // 爬升到 ToF 量程中段再锁定定高（光流依赖 alt_est 有效高度）
+    r.run(2.0, fly_pose(), true, bat_ok());
+    r.ctrl.engage_alt_hold();
+    r.run(0.5, fly_pose(), true, bat_ok());
     // GPS 断流 → 光流经冷却接管（~3s：max_age 1s + 失效窗 1s + 冷却 1s）
     r.gps_mode = GpsInject::Silence;
     r.run(3.5, fly_pose(), true, bat_ok());
@@ -4725,7 +4737,10 @@ pub fn flow_gps_arbitration() -> Report {
     r.flow_integrator.reset_origin_at(500.0, -300.0);
     r.arm_and_takeoff();
     r.ctrl.att_ctrl.set_mode(AttMode::Angle);
-    r.run(1.0, fly_pose(), true, bat_ok());
+    // 爬升到 ToF 量程中段再锁定定高（光流依赖 alt_est 有效高度）
+    r.run(2.0, fly_pose(), true, bat_ok());
+    r.ctrl.engage_alt_hold();
+    r.run(0.5, fly_pose(), true, bat_ok());
     let gps_first = r.last_pos_source == pacer_core::flow_gps_arbiter::PosSourceKind::Gps;
     // GPS 下锁定定点
     r.pos_hold_switch = Some(true);
