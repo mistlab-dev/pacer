@@ -343,6 +343,37 @@ mod tests {
         assert_eq!(b.take(), Some(1010));
     }
 
+    /// #85 复验阻塞 3（回归）：单一单调时基跨 2^24 μs（≈16.78s，DWT
+    /// 32 位 /256 的回绕点）前后连续帧仍 Fresh。固件整改后采集时刻与
+    /// now_us 同源（都用控制拍 tick*2500 的单调计数），本测试以同一
+    /// 单调时基跨回绕点喂帧——若固件再把会回绕的 DWT 微秒值与单调
+    /// tick 时基混用，帧龄在回绕点后算出 ~4.29e9 μs（> max_age 0.3s）
+    /// 全部变 NoNewData，此测试即抓住。
+    #[test]
+    fn monotonic_us_across_224us_wrap_stays_fresh() {
+        let mut b = TofBoundary::new(true);
+        // 固件口径：t_us = now_us = tick * 2500（400Hz 控制拍）
+        // 跨越 2^24 μs = 16_777_216 μs 的回绕点前后各喂若干帧
+        let wrap_us: u64 = 1u64 << 24;
+        let start_tick: u64 = wrap_us / 2500 - 20; // 回绕点前 20 拍
+        for i in 0..60u64 {
+            let tick = start_tick + i;
+            let now_us = tick * 2500; // 单调递增，跨过 2^24 无回绕
+            let st = b.push(Some(1500 + (i as u16) * 2), now_us, now_us);
+            assert_eq!(
+                st,
+                SampleStatus::Fresh,
+                "tick={} now_us={} 跨回绕点后帧必须仍是 Fresh（got {:?}）",
+                tick,
+                now_us,
+                st
+            );
+            assert_eq!(b.take(), Some(1500 + (i as u16) * 2));
+        }
+        // 断言确实跨越了回绕点
+        assert!((start_tick * 2500) < wrap_us && ((start_tick + 59) * 2500) > wrap_us);
+    }
+
     /// 断流/超量程超过 max_age_s 后恢复：旧 last_good 不再作参照，
     /// 高度已变化的恢复帧判 Fresh 且 take() 放行（不永久锁死、不误判卡死）
     #[test]

@@ -155,6 +155,7 @@ pub fn stage_name(stage: u8) -> &'static str {
         9 => "S9 TIM1 PWM",
         10 => "S10 ADC1 battery",
         11 => "S11 TIM2/RTIC",
+        17 => "S12 VL53L1X ToF",
         STAGE_S1A_PWR_ENTER => "S1a pwr freeze enter",
         STAGE_S1B_PWR_DONE => "S1b pwr freeze done",
         STAGE_S1C_RCC_ENTER => "S1c rcc freeze enter",

@@ -7,6 +7,11 @@ description = "PACER flight control firmware for STM32H743 (Rust + embedded-hal)
 [features]
 # 临时诊断：跳过 IWDG 启动，用于区分早期停机是否看门狗复位循环。默认关闭，正式 release 仍启动 IWDG。
 diag_no_iwdg = ["panic-halt"]
+# #77/#85 复验阻塞 1：VL53L1X ToF 驱动接入。默认关闭——不开时固件
+# 不编译不运行任何 ToF 代码（无 S12、不驱动 XSHUT、不访问 0x29、
+# 状态行无 tof 字段），启动输出与飞行行为与 master 逐字一致；
+# CI 同时构建默认配置与启用该 feature 的配置。
+tof_vl53l1x = []
 
 [[bin]]
 name = "swd_log_test"

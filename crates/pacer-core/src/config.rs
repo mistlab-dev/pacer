@@ -18,6 +18,21 @@ pub const CFG_IMU_ACCEL_RANGE_G: i32 = 8;
 /// ±1000°/s
 pub const CFG_IMU_GYRO_RANGE_DPS: i32 = 1000;
 
+/* ==================== ToF (VL53L1X, #77 选型) ==================== */
+
+/// VL53L1X 默认 7 位地址 0x29（多颗同总线时 init 前 XSHUT 分时改址）
+pub const CFG_TOF_I2C_ADDR: u8 = 0x29;
+// #85 复验阻塞 2：XSHUT 引脚常量已删除——PB5 未确认（仓库/议题均无
+// 确认记录，共同约束：不猜测尚未定型的引脚）。当前固件不用 XSHUT，
+// 只靠 Vl53l1x::init() 内部软复位（SOFT_RESET 寄存器，不依赖 GPIO）。
+// 引脚确认后把确认依据写进 PR，再以可配置常量接入硬复位。
+/// timing budget 25ms（Crazyflie MEDIUM 档 + 裕量，#77 纪律；
+/// #85 复验偏差项：50Hz 需周期 ≤20ms 即 budget ≤20ms，本版按
+/// Crazyflie MEDIUM+裕量取 25ms ≈ 40Hz，理由见 PR 说明）
+pub const CFG_TOF_TIMING_BUDGET_US: u32 = 25_000;
+/// inter-measurement 25ms ≈ 40Hz（控制拍 400Hz 下每 10 拍一帧）
+pub const CFG_TOF_PERIOD_MS: u32 = 25;
+
 /* ==================== 控制频率 ==================== */
 
 pub const CFG_CONTROL_HZ: u32 = 400;

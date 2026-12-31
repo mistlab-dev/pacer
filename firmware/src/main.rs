@@ -74,6 +74,8 @@ use pacer_core::mavlink::{
 };
 #[allow(unused_imports)]
 use pacer_core::sensor_input::TofBoundary;
+#[cfg(feature = "tof_vl53l1x")]
+use pacer_core::vl53l1x::Vl53l1x;
 use pacer_core::gps_boundary::GpsBoundary;
 use pacer_core::pos_boundary::PosBoundary;
 use rtic::app;
@@ -946,6 +948,14 @@ impl stm32h7xx_hal::hal::blocking::delay::DelayUs<u8> for BusyDelay {
     }
 }
 
+/// #77：VL53L1X 驱动的 DelayUs（驱动自带 trait，与 embedded-hal 同名
+/// 方法歧义时用完全限定调用）
+impl pacer_core::vl53l1x::DelayUs for BusyDelay {
+    fn delay_us(&mut self, us: u32) {
+        DelayUs::delay_us(self, us)
+    }
+}
+
 /* ---- 寄存器级 I2C 传输（I2C1，IMU 用）----
  * 产品审查 2026-12-21 二审第 4 项：HAL 的 write/read 内部 busy_wait
  * （等 START 清除 i2c.rs:423/455、等 TXIS/RXNE/TCR/STOPF、等总线空闲
@@ -1103,6 +1113,51 @@ fn i2c_reg_read(addr7: u8, reg: u8, buf: &mut [u8]) -> Result<(), ()> {
     Ok(())
 }
 
+/* ---- 16 位寄存器地址版（VL53L1X 用，#77）----
+ * VL53L1X 寄存器空间 16 位（与 ICM20948 的 8 位不同）：写段先发
+ * reg_hi/reg_lo 两字节再发数据；读段写 2 字节地址后 repeated 流程
+ * 同上（write-then-read 两段式，VL53L1X 支持 STOP 后重新 START）。
+ * 超时/喂狗/错误清除与 8 位版同一套。
+ * #85 复验阻塞 1：ToF 整链路在默认关闭的 feature `tof_vl53l1x`
+ * 之下——不开 feature 时这些函数不编译（避免 dead_code）。 */
+#[cfg(feature = "tof_vl53l1x")]
+fn i2c_reg_write16(addr7: u8, reg: u16, bytes: &[u8]) -> Result<(), ()> {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    i2c_wait_bus_free()?;
+    i2c_start_write(addr7, bytes.len() + 2)?;
+    for b in [(reg >> 8) as u8, (reg & 0xFF) as u8].iter().chain(bytes.iter()) {
+        i2c_wait(|| i2c.isr.read().txis().bit_is_clear())?;
+        i2c.txdr.write(|w| w.txdata().bits(*b));
+    }
+    i2c_wait(|| i2c.isr.read().stopf().bit_is_clear())?;
+    i2c_clear_errors();
+    Ok(())
+}
+
+#[cfg(feature = "tof_vl53l1x")]
+fn i2c_reg_read16(addr7: u8, reg: u16, buf: &mut [u8]) -> Result<(), ()> {
+    let i2c = unsafe { &*pac::I2C1::ptr() };
+    i2c_wait_bus_free()?;
+    // 写阶段：2 字节寄存器地址
+    i2c_start_write(addr7, 2)?;
+    i2c_wait(|| i2c.isr.read().txis().bit_is_clear())?;
+    i2c.txdr.write(|w| w.txdata().bits((reg >> 8) as u8));
+    i2c_wait(|| i2c.isr.read().txis().bit_is_clear())?;
+    i2c.txdr.write(|w| w.txdata().bits((reg & 0xFF) as u8));
+    i2c_wait(|| i2c.isr.read().stopf().bit_is_clear())?;
+    i2c_clear_errors();
+    i2c_wait_bus_free()?;
+    // 读阶段
+    i2c_start_read(addr7, buf.len())?;
+    for b in buf.iter_mut() {
+        i2c_wait(|| i2c.isr.read().rxne().bit_is_clear())?;
+        *b = i2c.rxdr.read().rxdata().bits();
+    }
+    i2c_wait(|| i2c.isr.read().stopf().bit_is_clear())?;
+    i2c_clear_errors();
+    Ok(())
+}
+
 /// I2cDev 适配器：传输走寄存器级实现（带超时），HAL I2c 句柄只用于
 /// 完成时序/时钟配置（构造后不再调用其阻塞传输方法）。
 struct HalI2c {
@@ -1126,6 +1181,50 @@ impl HalI2c {
         i2c_reg_read(addr, 0x00, &mut b)
     }
 }
+
+/// VL53L1X I2cDev16 适配器（#77）：16 位寄存器地址，走寄存器级
+/// 传输函数（带超时+喂狗）。地址由固件持有（CFG_TOF_I2C_ADDR）。
+/// #85 复验阻塞 1：仅 feature `tof_vl53l1x` 下编译。
+#[cfg(feature = "tof_vl53l1x")]
+struct HalI2c16 {
+    addr7: u8,
+}
+
+#[cfg(feature = "tof_vl53l1x")]
+impl pacer_core::vl53l1x::I2cDev16 for HalI2c16 {
+    type Error = ();
+    fn write_regs(&mut self, reg: u16, data: &[u8]) -> Result<(), Self::Error> {
+        i2c_reg_write16(self.addr7, reg, data).map_err(|_| ())
+    }
+    fn read_regs(&mut self, reg: u16, buf: &mut [u8]) -> Result<(), Self::Error> {
+        i2c_reg_read16(self.addr7, reg, buf).map_err(|_| ())
+    }
+}
+
+/// #85 复验阻塞 1/4：ToF 驱动 + 诊断状态收敛为单一 Local 资源。
+/// feature `tof_vl53l1x` 下是完整状态（驱动实例 + 最近一帧透传 +
+/// I2C 错误计数，tofdiag/状态行查询）；不开 feature 时是空元组——
+/// RTIC task 属性与解构清单不用 cfg 切换（宏属性内无法放 #[cfg]），
+/// 仅类型随 feature 变化，未启用时启动输出/飞行行为与 master 逐字
+/// 一致（不驱动 PB5、不访问 0x29、无 S12、状态行无 tof 字段）。
+#[cfg(feature = "tof_vl53l1x")]
+struct TofDiag {
+    /// VL53L1X 驱动实例（None=启动自检失败/未装——缺席不阻断启动）
+    drv: Option<Vl53l1x<HalI2c16>>,
+    /// 最近一帧 RANGESTATUS 原始值 + 短码（tofdiag/状态行透传）
+    status_raw: u8,
+    status_code: &'static str,
+    /// 最近一帧信号率/环境光率（MCPS，诊断透传）
+    signal_mcps: f32,
+    ambient_mcps: f32,
+    /// I2C 传输错误累计（data_ready/read_frame 失败；tofdiag 可见）
+    i2c_err: u32,
+}
+
+#[cfg(feature = "tof_vl53l1x")]
+type TofDiagState = TofDiag;
+#[cfg(not(feature = "tof_vl53l1x"))]
+type TofDiagState = ();
 
 /// ESC duty 换算 + 4 通道输出宏 (CH1-3 ComplementaryDisabled, CH4 ComplementaryImpossible)
 /// #35：控制输出按 num_motors 报实际通道数，本步仍只写现有 TIM1 四路
@@ -1515,6 +1614,12 @@ mod app {
         /// 不健康/有效读数，#37 口径带采集时刻。真实驱动就绪后把原始
         /// 测距帧喂 push()，控制拍 take()——不猜型号与引脚）
         tof: TofBoundary,
+        /// #85 复验阻塞 1：ToF 驱动 + 诊断收敛为单一资源，类型随
+        /// feature `tof_vl53l1x` 切换（开=TofDiag 完整状态：驱动实例
+        /// + 最近一帧透传 + I2C 错误计数；关=()，不编译不运行任何
+        /// ToF 代码——不驱动 PB5、不访问 0x29、无 S12，启动输出与
+        /// 飞行行为与 master 逐字一致）。
+        tof_diag: TofDiagState,
         /// #22：GPS/NMEA 输入边界（未装传感器默认；不解析、不记回家点。
         /// 真实串口驱动就绪后把 NMEA 字节流喂 push_bytes()——不猜型号
         /// 与引脚、不占用调试/遥控串口；控制层 fix.valid=false 时不产生
@@ -1974,6 +2079,79 @@ mod app {
     // 保留变量供后续标定/控制环/Local 使用（运行期失效仍由 ctrl_tick 置 false）。
     let imu_ok = true;
 
+    // ---- VL53L1X ToF（#77，S12：I2C1 总线已就绪；bootlog stage=17，
+    // 12~16 被 S1 细阶段占用）----
+    // 产品审查口径（GPS/ToF 同款）：传感器缺席/自检失败**不阻断启动**，
+    // 打印原因后按"未装"继续——控制层 TofBoundary installed=false 时
+    // 行为与现网逐位一致（高度估计按既有超时口径降级）。
+    // #85 复验阻塞 1：整段在默认关闭的 feature `tof_vl53l1x` 之下——
+    // 不开 feature 时无 S12、不访问 I2C1 0x29，启动输出与 master 逐字
+    // 一致。
+    // #85 复验阻塞 2：XSHUT 复位脉冲已删除——PB5 引脚未确认（共同
+    // 约束：不猜测尚未定型的引脚），改用 Vl53l1x::init() 内部软复位
+    // （SOFT_RESET 寄存器 0→1 + 有界轮询 boot，不依赖任何 GPIO）。
+    // 引脚确认后如需硬复位再按确认依据接入可配置常量。
+    #[cfg(feature = "tof_vl53l1x")]
+    let tof_diag: TofDiag = {
+        BOOT_STAGE.store(17, Ordering::Relaxed);
+        {
+            let rec = bootlog_encode(KIND_STAGE_ENTER, 17, rst_code, 0, &[0; 12]);
+            unsafe { bootlog_append(&rec) };
+        }
+        cli_tx.write_blocking("S12 enter: VL53L1X\r\n");
+        let drv = {
+            let mut drv = Vl53l1x::new(HalI2c16 { addr7: config::CFG_TOF_I2C_ADDR });
+            match drv.init(&mut delay, true) {
+                Ok(()) => {
+                    // 启动连续测距（timed 模式，25ms 周期 ≈ 40Hz：
+                    // timing budget 25ms 决定了周期下限，#85 复验偏差
+                    // 项——50Hz 需 budget ≤ 20ms，见 PR 说明）
+                    match drv.start_continuous(config::CFG_TOF_PERIOD_MS) {
+                        Ok(()) => {
+                            let mut w: String<96> = String::new();
+                            let _ = write!(
+                                w,
+                                "S12 done: VL53L1X OK addr=0x{:02X} budget={}us period={}ms\r\n",
+                                config::CFG_TOF_I2C_ADDR,
+                                config::CFG_TOF_TIMING_BUDGET_US,
+                                config::CFG_TOF_PERIOD_MS
+                            );
+                            cli_tx.write_blocking(w.as_str());
+                            Some(drv)
+                        }
+                        Err(_) => {
+                            cli_tx.write_blocking("S12 WARN: VL53L1X start FAIL, continue without ToF\r\n");
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    let mut w: String<96> = String::new();
+                    let _ = write!(
+                        w,
+                        "S12 WARN: VL53L1X init FAIL ({:?}), continue without ToF\r\n",
+                        e
+                    );
+                    cli_tx.write_blocking(w.as_str());
+                    None
+                }
+            }
+        };
+        cli_tx.write_blocking("S12 done: VL53L1X stage\r\n");
+        TofDiag {
+            drv,
+            status_raw: 0,
+            status_code: "n/a",
+            signal_mcps: 0.0,
+            ambient_mcps: 0.0,
+            i2c_err: 0,
+        }
+    };
+    // feature 关闭：空状态（无驱动、无诊断），Local 资源类型仍满足
+    // RTIC 清单；不打印任何 S12 行。
+    #[cfg(not(feature = "tof_vl53l1x"))]
+    let tof_diag: TofDiagState = ();
+
     // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ---- (S7)
     // #39 审查修复 + issue #45 更正：复位原因记录放 **bank2 扇区 2**
     // （0x08140000）——bank1 是程序区（prod 镜像实测用到 0x08024be0，
@@ -2287,6 +2465,10 @@ mod app {
     // #16：ToF 样本输入边界——未装传感器（硬件未定，#16；接入真实
     // 驱动时把 installed 置 true 并把原始测距帧喂 push()）
     let tof: TofBoundary = TofBoundary::new(false);
+    // #77：ToF 驱动实例与诊断字段（S12 初始化；None=缺席不阻断启动）。
+    // 驱动就绪时控制拍 set_installed(true) 后 push 原始帧。
+    // #85 复验阻塞 1：tof_diag 已在 S12 段按 feature 构造（开=TofDiag
+    // 含驱动；关=()），这里直接进 Local。
     // #24：水平位置输入边界 + 位置保持开关（默认关，未装定位源）
     let pos: PosBoundary = PosBoundary::new(false);
     let pos_hold_on: bool = false;
@@ -2294,7 +2476,14 @@ mod app {
     let prev_flight_state: FlightState = FlightState::Disarmed;
     // 产品审查 2026-12-21：GPS / ToF 固件尚未接入，启动时明确打印
     // "未安装"，不因此停机（只有已接入外设失败才停机等待）。
-    cli_tx.write_blocking("PACER GPS: NOT INSTALLED (not wired)\r\nPACER TOF: NOT INSTALLED (not wired)\r\n");
+    // #85 复验阻塞 1：GPS 行 master 既有；ToF 行仅 feature 下动态
+    // 打印（S12 已在前面完成初始化，这里按结果报告）；不开 feature
+    // 时保持 master 逐字一致（两行都打 NOT INSTALLED (not wired)）。
+    cli_tx.write_blocking("PACER GPS: NOT INSTALLED (not wired)\r\n");
+    #[cfg(feature = "tof_vl53l1x")]
+    cli_tx.write_blocking("PACER TOF: VL53L1X driver (feature tof_vl53l1x; see S12 for init result)\r\n");
+    #[cfg(not(feature = "tof_vl53l1x"))]
+    cli_tx.write_blocking("PACER TOF: NOT INSTALLED (not wired)\r\n");
     // #40：最小飞行记录（RAM 环形，满 256 条后覆盖最旧——#80 环形缓冲
     // 写入不搬移）
     let log_buf: FlightLog = FlightLog::new();
@@ -2389,6 +2578,7 @@ mod app {
             rc_pending_overflow,
             gps,
             tof,
+            tof_diag,
             pos,
             pos_hold_on,
             prev_flight_state,
@@ -2421,7 +2611,8 @@ mod app {
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, dbg_enabled, dbg_hz, dbg_seq, dbg_drop_count,
         delay, bias_off, bias_sec, mag_calib, mag_bias_valid,
         imu_last_fp, imu_stale_count, imu_auto_log, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx, imu_capture, imu_cap_start_cycles, gps, tof, pos, pos_hold_on, prev_flight_state], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
+        log_export_idx, imu_capture, imu_cap_start_cycles, gps, tof, tof_diag, pos, pos_hold_on,
+        prev_flight_state], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
         let ctrl_tick::LocalResources {
@@ -2457,6 +2648,7 @@ mod app {
             imu_cap_start_cycles: imu_cap_start_cycles_ref,
             gps,
             tof,
+            tof_diag,
             pos,
             pos_hold_on: pos_hold_on_ref,
             prev_flight_state: prev_flight_state_ref,
@@ -2491,6 +2683,20 @@ mod app {
         let mut imu_last_fp: [u32; 6] = *imu_last_fp_ref;
         let mut imu_stale_count: u32 = *imu_stale_count_ref;
         let mut imu_auto_log: u32 = *imu_auto_log_ref;
+        // #85 复验阻塞 1：ToF 驱动 + 诊断在 TofDiag 内（feature 开时
+        // 拆字段可变借用——直接原地改，无需拍尾写回；关时 tof_diag 是
+        // &mut ()，绑定到下划线避免 unused）。
+        #[cfg(feature = "tof_vl53l1x")]
+        let TofDiag {
+            drv: tof_drv,
+            status_raw: tof_last_status_raw,
+            status_code: tof_last_status_code,
+            signal_mcps: tof_last_signal_mcps,
+            ambient_mcps: tof_last_ambient_mcps,
+            i2c_err: tof_i2c_err,
+        } = tof_diag;
+        #[cfg(not(feature = "tof_vl53l1x"))]
+        let _ = &tof_diag;
         // #53：$PDBG 调试帧状态（拍尾写回）
         let mut dbg_enabled: bool = *dbg_enabled_ref;
         let mut dbg_hz: u8 = *dbg_hz_ref;
@@ -2539,9 +2745,12 @@ mod app {
         if let Some(line) = cli_line.push(b) {
                     let line: &str = line.as_str();
                     match cli::parse(line) {
-                        Some(CliCmd::Help) => cli_tx.push_str(
-                            "\r\nCommands: help status sysinfo imu gps pos mag magtest dbg dump log imulog pid set reset confirm mode motor telem scan bias calib config reboot\r\ncalib gyro = still, any attitude; calib accel = still and level, Z up\r\ncalib mag [start|stop|cancel] = magnetometer hard-iron calib (non-blocking, rotate slowly around all axes)\r\nbias mag [x|y|z <v>|reset] = magnetometer offset (LSB)\r\nimulog [start [sec]|stop|clear] = raw IMU capture (disarmed only; export batches)\r\n> ",
-                        ),
+                        Some(CliCmd::Help) => {
+                            #[cfg(feature = "tof_vl53l1x")]
+                            cli_tx.push_str("\r\nCommands: help status sysinfo imu gps pos mag magtest tofdiag dbg dump log imulog pid set reset confirm mode motor telem scan bias calib config reboot\r\ncalib gyro = still, any attitude; calib accel = still and level, Z up\r\ncalib mag [start|stop|cancel] = magnetometer hard-iron calib (non-blocking, rotate slowly around all axes)\r\nbias mag [x|y|z <v>|reset] = magnetometer offset (LSB)\r\nimulog [start [sec]|stop|clear] = raw IMU capture (disarmed only; export batches)\r\ntofdiag = VL53L1X ToF read-only status (driver/last range/RANGESTATUS/i2c errors)\r\n> ");
+                            #[cfg(not(feature = "tof_vl53l1x"))]
+                            cli_tx.push_str("\r\nCommands: help status sysinfo imu gps pos mag magtest dbg dump log imulog pid set reset confirm mode motor telem scan bias calib config reboot\r\ncalib gyro = still, any attitude; calib accel = still and level, Z up\r\ncalib mag [start|stop|cancel] = magnetometer hard-iron calib (non-blocking, rotate slowly around all axes)\r\nbias mag [x|y|z <v>|reset] = magnetometer offset (LSB)\r\nimulog [start [sec]|stop|clear] = raw IMU capture (disarmed only; export batches)\r\n> ");
+                        }
                         Some(CliCmd::Status) => {
                             let a = ctrl.filter.attitude();
                             let mut s = String::<128>::new();
@@ -2692,6 +2901,41 @@ mod app {
                                     pos_hold_on = false;
                                     cli_tx.push_str("pos hold off\r\n> ");
                                 }
+                            }
+                        }
+                        Some(CliCmd::TofDiag) => {
+                            // #77/#85 复验阻塞 4：ToF 只读状态查询——
+                            // 驱动状态（feature 未启用 / 初始化失败 /
+                            // 正常）、最近读数、最近 RANGESTATUS 原始值
+                            // 与短码、I2C 错误计数。只查询，不改变状态。
+                            #[cfg(not(feature = "tof_vl53l1x"))]
+                            {
+                                cli_tx.push_str("tof: feature disabled\r\n> ");
+                            }
+                            #[cfg(feature = "tof_vl53l1x")]
+                            {
+                                let drv_s = if tof_drv.is_some() {
+                                    "ok"
+                                } else {
+                                    "init fail / absent"
+                                };
+                                let last_mm = tof.last_taken();
+                                let mut s = String::<192>::new();
+                                let _ = write!(
+                                    s,
+                                    "tof drv={} installed={} last={}mm status_raw={} status={} signal={:.1} ambient={:.1} i2cerr={} period={}ms budget={}us\r\n> ",
+                                    drv_s,
+                                    tof.installed() as u8,
+                                    last_mm.map(|v| v as i32).unwrap_or(-1),
+                                    *tof_last_status_raw,
+                                    *tof_last_status_code,
+                                    *tof_last_signal_mcps,
+                                    *tof_last_ambient_mcps,
+                                    *tof_i2c_err,
+                                    config::CFG_TOF_PERIOD_MS,
+                                    config::CFG_TOF_TIMING_BUDGET_US
+                                );
+                                cli_tx.push_str(s.as_str());
                             }
                         }
                         Some(CliCmd::Mag) => {
@@ -3987,7 +4231,32 @@ mod app {
             BatteryStatus::Critical => "CRIT",
         };
         let stats = fsm.stats();
+        // #85 复验阻塞 1：状态行 tof 字段仅 feature `tof_vl53l1x` 下
+        // 存在；不开 feature 时格式与 master 逐字一致（无 tof 字段）。
+        #[cfg(feature = "tof_vl53l1x")]
+        let mut s = String::<192>::new();
+        #[cfg(not(feature = "tof_vl53l1x"))]
         let mut s = String::<160>::new();
+        #[cfg(feature = "tof_vl53l1x")]
+        let _ = write!(
+            s,
+            "[STATUS] t={} R={} P={} Y={} imu={} mag={} bat={:.2}V {} rc={} drops={} fresh={} tof={}({:.2}m {})\r\n",
+            tick / STATUS_EVERY,
+            att.roll as i32,
+            att.pitch as i32,
+            att.yaw as i32,
+            imu_ok as u8,
+            ctrl.filter.mag_status() as u8,
+            ctrl.battery_v,
+            st_str,
+            stats.frame_count,
+            stats.drop_count,
+            stats.fresh as u8,
+            tof.installed() as u8,
+            tof.last_taken().map(|mm| mm as f32 / 1000.0).unwrap_or(0.0),
+            *tof_last_status_code,
+        );
+        #[cfg(not(feature = "tof_vl53l1x"))]
         let _ = write!(
             s,
             "[STATUS] t={} R={} P={} Y={} imu={} mag={} bat={:.2}V {} rc={} drops={} fresh={}\r\n",
@@ -4041,6 +4310,65 @@ mod app {
         // DWT::cycle_count 是 32 位，约 16s 回绕，回绕窗口内
         // saturating_sub 变 0 会让超时判定与差分速度同时失效。
         let now_us = (tick as u64) * 2500;
+        // #77：ToF 采集（feature `tof_vl53l1x` 下编译）——驱动就绪时
+        // 每拍非阻塞轮询 data_ready()，就绪才 read_frame()（burst 17B
+        // + 首帧校准 + DSS 更新 + 清中断，~1ms 量级，40Hz 帧率下每
+        // 10 拍一次）。帧值 + 采集时刻喂 TofBoundary；RANGESTATUS/
+        // 信号率透传诊断字段（CLI tofdiag / 状态行）。驱动缺席（None）
+        // 时跳过，TofBoundary 保持 installed=false，行为与现网一致。
+        // 首拍：驱动就绪时把边界置 installed（运行中不重复置位——
+        // set_installed 会清空 pending/参照）。
+        #[cfg(feature = "tof_vl53l1x")]
+        {
+            if tof_drv.is_some() && !tof.installed() {
+                tof.set_installed(true);
+            }
+            if let Some(drv) = tof_drv {
+                match drv.data_ready() {
+                    Ok(true) => {
+                        // 采集时刻：直接用控制拍单调时基 now_us（#85 复验
+                        // 阻塞 3：DWT::cycle_count 是 32 位，/256 后的微秒
+                        // 值每 2^24 μs（≈16.78s）回绕一次，与单调递增的
+                        // now_us 相减会在回绕点后算出巨大帧龄 → 全部判
+                        // NoNewData，起飞十几秒后 ToF 定高失效。测距在
+                        // 上一控制拍已完成、本拍读出，帧龄 ≤ 一拍（2.5ms
+                        // << max_age 0.3s），用读帧时的控制拍时刻作采集
+                        // 时刻是同一单调时基的安全近似，且回绕免疫。
+                        match drv.read_frame() {
+                            Ok(frame) => {
+                                *tof_last_status_raw = frame.status_raw;
+                                *tof_last_status_code = frame.status.short_code();
+                                *tof_last_signal_mcps = frame.signal_mcps;
+                                *tof_last_ambient_mcps = frame.ambient_mcps;
+                                // 只把有效读数喂边界（无效帧 status 透传诊断，
+                                // 不喂 mm——量程外的值由边界挡，芯片级失效
+                                // 状态在这里挡，两层过滤语义不重叠）
+                                if frame.status.is_valid() {
+                                    tof.push(Some(frame.range_mm), now_us, now_us);
+                                } else {
+                                    tof.push(None, now_us, now_us);
+                                }
+                            }
+                            Err(_) => {
+                                // I2C 读帧失败：本拍无新数据（不计不健康——
+                                // 边界只对"帧值异常"计数，总线错误按断流
+                                // 处理，错误次数 tofdiag 可见）
+                                *tof_last_status_code = "i2c";
+                                *tof_i2c_err = tof_i2c_err.wrapping_add(1);
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        // 本拍无新帧（40Hz 帧率下 9/10 的拍走这里）
+                    }
+                    Err(_) => {
+                        // data_ready I2C 错误：总线异常，本拍无新数据
+                        *tof_last_status_code = "i2c";
+                        *tof_i2c_err = tof_i2c_err.wrapping_add(1);
+                    }
+                }
+            }
+        }
         match gps.status() {
             pacer_core::gps_boundary::GpsStatus::Fresh => {
                 if let Some(fix) = gps.take() {
@@ -4232,6 +4560,9 @@ mod app {
         *imu_last_fp_ref = imu_last_fp;
         *imu_stale_count_ref = imu_stale_count;
         *imu_auto_log_ref = imu_auto_log;
+        // #77：ToF 驱动诊断写回
+        // #85 复验阻塞 1：ToF 诊断在 TofDiag 内原地改（拍首拆字段
+        // 借用），无需拍尾写回。
         *rc_pending_overflow_ref = rc_pending_overflow;
         *pos_hold_on_ref = pos_hold_on;
         // #79：上一拍飞行状态写回（解锁沿检测延续到下一拍）

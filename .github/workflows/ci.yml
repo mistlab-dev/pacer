@@ -43,6 +43,11 @@ jobs:
           rustflags: "-D warnings"
       - name: 构建 thumbv7em-none-eabihf
         run: cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf
+      # #85 复验阻塞 1：ToF 在默认关闭的 feature tof_vl53l1x 之下——
+      # 默认构建（上一行）验证"不开 feature 与 master 行为一致"的代码
+      # 路径可编译；这里再验证启用 feature 的固件也能编译。
+      - name: 构建 thumbv7em-none-eabihf（启用 tof_vl53l1x）
+        run: cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf --features tof_vl53l1x
       # 只"编译通过"不代表镜像能跑：链接脚本没生效时 rust-lld 照样成功退出，
       # 产出的 ELF 入口点为 0，烧进去不会启动。直接校验 ELF 头的 e_entry 落在 Flash 应用区。
       - name: 镜像自检（入口点必须落在 Flash 应用区）

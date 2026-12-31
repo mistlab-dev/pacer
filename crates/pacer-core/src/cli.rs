@@ -101,6 +101,12 @@ pub enum CliCmd {
     Mag,
     /// 磁力计 master 链路诊断，命令字 "magtest"（见 icm20948::magtest）
     MagTest,
+    /// #77/#85：VL53L1X ToF 只读状态查询，命令字 "tofdiag"——输出
+    /// 驱动状态（未启用/初始化失败/正常）、最近读数、最近 RANGESTATUS
+    /// 原始值与短码、I2C 错误计数。只查询，不改变任何状态。
+    /// （固件侧在 feature `tof_vl53l1x` 下实现；未启用时回复
+    /// "tof: feature disabled"。）
+    TofDiag,
     /// #53：串口 $PDBG 调试帧开关（None=查询, Some=on/off, hz=帧率 1~50）
     Dbg {
         on: Option<bool>,
@@ -366,6 +372,7 @@ pub fn parse(line: &str) -> Option<CliCmd> {
         "gps" => Some(CliCmd::Gps),
         "magtest" => Some(CliCmd::MagTest),
         "mag" => Some(CliCmd::Mag),
+        "tofdiag" => Some(CliCmd::TofDiag),
         "sysinfo" => Some(CliCmd::Sysinfo),
         "mem" => Some(CliCmd::Mem),
         "reboot" => Some(CliCmd::Reboot),
@@ -628,6 +635,13 @@ mod tests {
         assert_eq!(parse("mag"), Some(CliCmd::Mag));
         // 无参命令风格与 imu/sysinfo 一致：忽略多余参数
         assert_eq!(parse("mag extra"), Some(CliCmd::Mag));
+    }
+
+    /// #77/#85：ToF 只读状态查询命令（风格与 gps/mag 一致）
+    #[test]
+    fn tofdiag_command() {
+        assert_eq!(parse("tofdiag"), Some(CliCmd::TofDiag));
+        assert_eq!(parse("tofdiag extra"), Some(CliCmd::TofDiag));
     }
 
     #[test]
