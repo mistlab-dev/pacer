@@ -34,7 +34,12 @@ def main() -> int:
         "-v",
     ]
     print(" ".join(cmd), flush=True)
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    # #92：CLI 进度条输出含非 UTF-8 字节（0xB1 等），text=True 直接
+    # UnicodeDecodeError 崩溃——烧录实际已成功却报失败，重试可能打断
+    # 烧录留下残缺镜像。固定 utf-8 + errors="replace"，解码永不抛异常。
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300
+    )
     print(proc.stdout)
     if proc.stderr:
         print(proc.stderr, file=sys.stderr)
