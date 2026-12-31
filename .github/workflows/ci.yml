@@ -88,3 +88,5 @@ jobs:
         env:
           PACER_RUN_REPLAY_E2E: "1"
         run: python3 scripts/test_pacer_imu_export.py
+      - name: #81 新增 Python 测试（无桨台架只读检查脚本）
+        run: python3 scripts/test_bench_check.py
