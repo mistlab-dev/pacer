@@ -107,6 +107,12 @@ pub enum CliCmd {
     /// （固件侧在 feature `tof_vl53l1x` 下实现；未启用时回复
     /// "tof: feature disabled"。）
     TofDiag,
+    /// #86 B：PMW3901 光流只读状态查询，命令字 "flowdiag"——输出
+    /// 驱动状态、最近运动计数、质量字段、换算后的世界系速度、活跃
+    /// 位置源。只查询，不改变传感器或总线配置。
+    /// （固件侧在 feature `flow_pmw3901` 下实现；未启用时回复
+    /// "flow: feature disabled"。）
+    FlowDiag,
     /// #53：串口 $PDBG 调试帧开关（None=查询, Some=on/off, hz=帧率 1~50）
     Dbg {
         on: Option<bool>,
@@ -373,6 +379,7 @@ pub fn parse(line: &str) -> Option<CliCmd> {
         "magtest" => Some(CliCmd::MagTest),
         "mag" => Some(CliCmd::Mag),
         "tofdiag" => Some(CliCmd::TofDiag),
+        "flowdiag" => Some(CliCmd::FlowDiag),
         "sysinfo" => Some(CliCmd::Sysinfo),
         "mem" => Some(CliCmd::Mem),
         "reboot" => Some(CliCmd::Reboot),
@@ -642,6 +649,13 @@ mod tests {
     fn tofdiag_command() {
         assert_eq!(parse("tofdiag"), Some(CliCmd::TofDiag));
         assert_eq!(parse("tofdiag extra"), Some(CliCmd::TofDiag));
+    }
+
+    /// #86 B：光流只读状态查询命令（风格与 tofdiag 一致）
+    #[test]
+    fn flowdiag_command() {
+        assert_eq!(parse("flowdiag"), Some(CliCmd::FlowDiag));
+        assert_eq!(parse("flowdiag extra"), Some(CliCmd::FlowDiag));
     }
 
     #[test]
