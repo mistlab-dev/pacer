@@ -750,7 +750,7 @@ mod tests {
     }
 
     /// 注入运动帧后推进一次完整读序（每步推进 1000µs）。
-    fn read_one_frame(r: &Rig, t: &mut u64) -> Poll {
+    fn read_one_frame(r: &mut Rig, t: &mut u64) -> Poll {
         for _ in 0..12 {
             *t += 1000;
             let res = r.d.poll(*t);
@@ -763,7 +763,7 @@ mod tests {
 
     /// 推进一次完整读序（6 个寄存器读 + 帧间隔），返回最后一个 poll
     /// 结果——motion bit 未置位时为 Idle（不报错）。
-    fn read_one_sequence(r: &Rig, t: &mut u64) -> Poll {
+    fn read_one_sequence(r: &mut Rig, t: &mut u64) -> Poll {
         let mut last = Poll::Idle;
         for _ in 0..14 {
             *t += 1000;
@@ -857,11 +857,11 @@ mod tests {
     /// 运动计数解析：正常值 + 负数 + i16 回绕（32767→−32768 位型）。
     #[test]
     fn motion_counts_negative_and_wrap() {
-        let r = Rig::ready();
+        let mut r = Rig::ready();
         let mut t: u64 = 1_000_000;
         // 正常正负数
         r.set_motion(true, 12, -34, 200);
-        match read_one_frame(&r, &mut t) {
+        match read_one_frame(&mut r, &mut t) {
             Poll::Frame(f) => {
                 assert_eq!(f.dx, 12);
                 assert_eq!(f.dy, -34);
@@ -872,7 +872,7 @@ mod tests {
         }
         // 负数（0xFF,0xFF = -1）
         r.set_motion(true, -1, -2, 180);
-        match read_one_frame(&r, &mut t) {
+        match read_one_frame(&mut r, &mut t) {
             Poll::Frame(f) => {
                 assert_eq!(f.dx, -1);
                 assert_eq!(f.dy, -2);
@@ -881,7 +881,7 @@ mod tests {
         }
         // i16 回绕：+32767 再 +1 的位型 = -32768（0x00,0x80 小端）
         r.set_motion(true, -32768, 32767, 150);
-        match read_one_frame(&r, &mut t) {
+        match read_one_frame(&mut r, &mut t) {
             Poll::Frame(f) => {
                 assert_eq!(f.dx, -32768, "回绕位型必须按 i16 原样解析");
                 assert_eq!(f.dy, 32767);
@@ -894,17 +894,17 @@ mod tests {
     /// 质量字段读取 + PX4 垃圾防护（|Δ|>240 → 质量置 0，帧仍返回）。
     #[test]
     fn motion_quality_and_garbage_guard() {
-        let r = Rig::ready();
+        let mut r = Rig::ready();
         let mut t: u64 = 1_000_000;
         // 正常质量
         r.set_motion(true, 5, 6, 255);
-        match read_one_frame(&r, &mut t) {
+        match read_one_frame(&mut r, &mut t) {
             Poll::Frame(f) => assert_eq!(f.quality, 255),
             other => panic!("期望 Frame，got {:?}", other),
         }
         // 超限垃圾：dx=300 → 质量置 0
         r.set_motion(true, 300, 0, 100);
-        match read_one_frame(&r, &mut t) {
+        match read_one_frame(&mut r, &mut t) {
             Poll::Frame(f) => {
                 assert_eq!(f.dx, 300);
                 assert_eq!(f.quality, 0, "|Δ|>240 必须置质量 0");
@@ -913,7 +913,7 @@ mod tests {
         }
         // dy 负向超限
         r.set_motion(true, 0, -241, 100);
-        match read_one_frame(&r, &mut t) {
+        match read_one_frame(&mut r, &mut t) {
             Poll::Frame(f) => assert_eq!(f.quality, 0),
             other => panic!("期望 Frame，got {:?}", other),
         }
@@ -922,17 +922,17 @@ mod tests {
     /// motion bit 未置位 → Idle（不把旧增量当新帧、不计数）。
     #[test]
     fn motion_bit_clear_returns_idle() {
-        let r = Rig::ready();
+        let mut r = Rig::ready();
         let mut t: u64 = 1_000_000;
         r.set_motion(false, 50, 50, 200);
-        assert_eq!(read_one_sequence(&r, &mut t), Poll::Idle);
+        assert_eq!(read_one_sequence(&mut r, &mut t), Poll::Idle);
         assert_eq!(r.d.frames(), 0);
     }
 
     /// 运行态总线错误 → BusError + 计数；恢复后下一帧正常。
     #[test]
     fn runtime_bus_error_recovers() {
-        let r = Rig::ready();
+        let mut r = Rig::ready();
         let mut t: u64 = 1_000_000;
         r.set_motion(true, 1, 2, 100);
         // 注入一次失败（读序中途）
@@ -950,7 +950,7 @@ mod tests {
         assert_eq!(r.d.bus_errors(), 1);
         // 恢复后正常出帧
         r.set_motion(true, 7, 8, 90);
-        match read_one_frame(&r, &mut t) {
+        match read_one_frame(&mut r, &mut t) {
             Poll::Frame(f) => {
                 assert_eq!(f.dx, 7);
                 assert_eq!(f.dy, 8);
@@ -985,10 +985,10 @@ mod tests {
     /// 帧时间戳：t_us = poll 传入的 now_us（上层换算帧间隔用）。
     #[test]
     fn frame_timestamp_is_poll_time() {
-        let r = Rig::ready();
+        let mut r = Rig::ready();
         let mut t: u64 = 2_000_000;
         r.set_motion(true, 1, 1, 100);
-        match read_one_frame(&r, &mut t) {
+        match read_one_frame(&mut r, &mut t) {
             Poll::Frame(f) => assert_eq!(f.t_us, t, "帧时刻必须是 poll 的 now_us"),
             other => panic!("期望 Frame，got {:?}", other),
         }
@@ -1036,10 +1036,10 @@ mod tests {
     /// 运动寄存器读序：0x02..0x07 六个寄存器（含 SQUAL 0x07）。
     #[test]
     fn motion_read_sequence_registers() {
-        let r = Rig::ready();
+        let mut r = Rig::ready();
         let mut t: u64 = 1_000_000;
         r.set_motion(true, 1, 1, 100);
-        let _ = read_one_frame(&r, &mut t);
+        let _ = read_one_frame(&mut r, &mut t);
         // 最近的读事务应覆盖 0x02..0x07
         let c = r.core.borrow();
         let regs: Vec<u8> = c.reads.iter().rev().take(6).map(|(x, _)| *x).collect();
