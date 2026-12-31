@@ -59,7 +59,6 @@ READONLY_COMMANDS: List[Tuple[str, float, str]] = [
     ("dump", 1.0, "统计快照（遥控帧数/丢帧/新鲜度、tick 耗时、解锁锁）"),
     ("imu", 1.0, "一拍原始 IMU 读数"),
     ("mag", 1.0, "磁力计质量状态 + 一拍原始磁读数"),
-    ("magtest", 3.0, "磁力计 master 链路诊断（仅 Disarmed；结束自恢复）"),
     ("bias", 1.0, "陀螺/加速度零偏查询"),
     ("bias mag", 1.0, "磁偏置查询"),
     ("config", 1.0, "运行参数查询"),
@@ -81,6 +80,10 @@ FORBIDDEN_PATTERNS = (
     "bias gyro y", "bias gyro z", "bias accel x", "bias accel y",
     "bias accel z", "bias mag x", "bias mag y", "bias mag z",
     "bias mag reset", "config set", "config list",
+    # magtest 会改写 I2C_MST_CTRL/INT_PIN_CFG（关 SLV0/BYPASS_EN、复位
+    # I2C master）且结束后不恢复常规磁力计配置，不是只读查询，
+    # 自动流程一律不发（人工诊断步骤见 docs/bench-checklist.md）。
+    "magtest",
 )
 
 # ---------------------------------------------------------------------------

@@ -328,10 +328,44 @@ class TestReadonlyWhitelist(unittest.TestCase):
                           f"白名单命令 {first!r} 不在固件 CLI 解析表中")
 
     def test_magtest_scan_disarmed_only_documented(self):
-        # magtest/scan 固件侧仅 Disarmed 允许——脚本注释须说明
+        # scan 固件侧仅 Disarmed 允许——脚本注释须说明
         with open(os.path.join(HERE, "bench_check.py"), encoding="utf-8") as fh:
             src = fh.read()
         self.assertIn("仅 Disarmed", src)
+
+    def test_magtest_never_sent_automatically(self):
+        # magtest 会改写 I2C master 配置且结束不恢复，不是只读查询——
+        # 白名单不得包含，且模拟运行时实际发送的命令中不得出现 magtest
+        whitelist = [cmd for cmd, _, _ in bc.READONLY_COMMANDS]
+        self.assertNotIn("magtest", whitelist)
+        self.assertIn("magtest", bc.FORBIDDEN_PATTERNS)
+        self.assertNotIn("magtest", whitelist,
+                         "自动白名单不得包含 magtest")
+        # 模拟一次完整运行，断言脚本实际发送的命令里没有 magtest
+        backend = make_backend()
+        run_with(backend, self.out)
+        sent_cmds = list(backend.sent)
+        self.assertTrue(sent_cmds, "脚本应至少发送一条命令")
+        self.assertNotIn("magtest", sent_cmds,
+                         "脚本自动流程不得发送 magtest")
+        # 磁力计自动检查只保留 mag 与 bias mag（都实际发送）
+        self.assertIn("mag", sent_cmds)
+        self.assertIn("bias mag", sent_cmds)
+
+    def test_docs_do_not_list_magtest_as_automatic(self):
+        # 核对清单不得把 magtest 列为脚本自动发送的命令
+        with open(os.path.join(HERE, "..", "docs", "bench-checklist.md"),
+                  encoding="utf-8") as fh:
+            doc = fh.read()
+        section = doc.split("## 只读命令白名单", 1)[1].split("## A.", 1)[0]
+        # 白名单命令枚举行（以 `help` 开头的那一行）不得含 magtest
+        list_line = next(line for line in section.splitlines()
+                         if line.strip().startswith("`help`"))
+        self.assertNotIn("magtest", list_line,
+                         "脚本自动发送命令列表不得包含 magtest")
+        # 人工诊断步骤须写明：先保存正常 mag 读数、做完后重新上电再判断
+        self.assertIn("重新上电", doc)
+        self.assertIn("人工", doc)
 
 
 # ---------------------------------------------------------------------------

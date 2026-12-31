@@ -29,11 +29,16 @@
 
 ## 只读命令白名单（脚本自动发送，人工复核可复用）
 
-`help` `status` `sysinfo` `dump` `imu` `mag` `magtest` `bias` `bias mag`
+`help` `status` `sysinfo` `dump` `imu` `mag` `bias` `bias mag`
 `config` `mode` `dbg` `gps` `pos` `alt` `scan` `mem`
 
 - 白名单逐条对照固件 CLI（`crates/pacer-core/src/cli.rs` +
   `firmware/src/main.rs`）确认无副作用。
+- **`magtest` 不在白名单内**：它会改写 I2C master 配置（关 SLV0、清
+  BYPASS_EN、复位 I2C master）且结束后不恢复常规磁力计配置，不是只读
+  查询，脚本自动流程一律不发送；如需磁力计 master 链路诊断，按 A5 的
+  **人工步骤**执行（先保存正常 `mag` 读数 → `magtest` → 重新上电 →
+  再判断磁力计读数）。
 - **不要**在联调中发送：`log`（导出完成会清空飞行记录缓冲）、
   `imulog`（改变采集状态）、`arm` / `motor`（解锁/驱动电机）、
   `set` / `reset` / `config set` / `bias ... x|y|z` / `bias mag reset`
@@ -49,7 +54,8 @@
 | A2 | 复位原因正常 | 启动日志 `RST: now=`（脚本自动收集） | `power-on` / `pin (NRST)` / `software` 属正常；`watchdog (IWDG/WWDG)` 属异常（需人工排查后 `confirm`）；`unknown` 需人工判断 | 保存启动段原始日志 |
 | A3 | IMU 零偏加载/标定 | 启动日志 `PACER IMU CAL LOADED/DONE/PARTIAL` | LOADED 或 DONE；PARTIAL/SKIP 需人工核对静置条件后重试 | 保存启动段原始日志 |
 | A4 | IMU 读数 | `imu` 命令（脚本自动发送） | 有回复且 az 在 1g 邻域（±8g 量程 1g≈4096 LSB）；**人工核对三轴方向**（沿机体轴分别倾斜，读数符号与方向一致） | 保存 `imu` 回复 + 人工倾斜时的读数 |
-| A5 | 磁力计读数与方向 | `mag` / `magtest` / `bias mag`（脚本自动发送） | `status=ok`（或 degr）、fused=1、原始读数非全零；**人工核对方向**（绕轴旋转，航向变化方向正确） | 保存 `mag`/`magtest`/`bias mag` 回复 |
+| A5 | 磁力计读数与方向 | `mag` / `bias mag`（脚本自动发送）；`magtest` 为**人工诊断步骤**（见下） | `status=ok`（或 degr）、fused=1、原始读数非全零；**人工核对方向**（绕轴旋转，航向变化方向正确） | 保存 `mag`/`bias mag` 回复 |
+| A5a | 磁力计 master 链路诊断（人工，可选） | 人工执行，脚本不发：①先保存正常的 `mag` 读数（A5）→ ②人工发送 `magtest`（`send_cli.py COM3 magtest --wait 5`，仅 Disarmed）→ ③**做完后重新上电**（magtest 改写 I2C master 配置且结束不恢复，复电后固件重新初始化磁力计链路）→ ④重新上电后再发 `mag`，结合诊断输出与复电后读数判断磁力计链路 | 诊断输出与复电后 `mag` 读数一致、链路正常；判断以复电后读数为准 | 保存 `magtest` 回复 + 复电后 `mag` 回复 |
 | A6 | 遥控帧接收 | `dump` 的 `rc frames/drops/fresh`（脚本自动收集） | frames>0、drops 不增长、fresh=1 | 保存 `dump` 回复 |
 | A7 | 遥控通道方向（人工） | 逐通道推杆，观察 `status`/`$PDBG` 姿态响应 | 各通道方向与机体运动一致；**人工操作**，脚本不驱动电机 | 保存推杆过程的 $PDBG 日志 |
 | A8 | 失联等待/交回手动（人工） | 解锁前断开遥控（无桨、未解锁状态观察状态机） | 断开遥控后进入等待（LostLinkWait），恢复后交回手动；**不得自动降落** | 保存失联/恢复过程日志 |
