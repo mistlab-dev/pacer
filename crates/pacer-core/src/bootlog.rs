@@ -129,6 +129,10 @@ pub fn fail_reason_name(code: u8) -> &'static str {
 ///   14 = S1c RCC freeze enter, 15 = S1d RCC freeze done。
 /// 16 = S1e IWDG 启动（2026-12-21 二审：看门狗启动失败要写启动记录
 /// 停机——卡在 IWDG 启动本身时最后一条记录停在 16 可定位）。
+/// 17 = S12 VL53L1X ToF（#85）、18 = S13 PMW3901 光流（#86 B）——
+/// 注意 bootlog_decode 按 STAGE_MAX=16 校验，17/18 的 Flash 记录解码
+/// 时会被拒绝（#85 既有口径，stage_name 映射仅供 BOOT_STAGE panic
+/// 诊断与串口文案使用；本 PR 不改校验语义）。
 pub const STAGE_MIN: u8 = 0;
 pub const STAGE_MAX: u8 = 16;
 
@@ -156,6 +160,7 @@ pub fn stage_name(stage: u8) -> &'static str {
         10 => "S10 ADC1 battery",
         11 => "S11 TIM2/RTIC",
         17 => "S12 VL53L1X ToF",
+        18 => "S13 PMW3901 flow",
         STAGE_S1A_PWR_ENTER => "S1a pwr freeze enter",
         STAGE_S1B_PWR_DONE => "S1b pwr freeze done",
         STAGE_S1C_RCC_ENTER => "S1c rcc freeze enter",

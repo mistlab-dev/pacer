@@ -76,6 +76,15 @@ use pacer_core::mavlink::{
 use pacer_core::sensor_input::TofBoundary;
 #[cfg(feature = "tof_vl53l1x")]
 use pacer_core::vl53l1x::Vl53l1x;
+// #86 B：PMW3901 光流驱动 + A 部分换算/积分/仲裁（默认关闭 feature）
+#[cfg(feature = "flow_pmw3901")]
+use pacer_core::flow_gps_arbiter::{clamp_flow_jump, FlowGpsArbiter, PosSourceKind};
+#[cfg(feature = "flow_pmw3901")]
+use pacer_core::optical_flow::{flow_velocity, FlowFrame, OpticalFlowConfig, OpticalFlowIntegrator};
+#[cfg(feature = "flow_pmw3901")]
+use pacer_core::pmw3901::{Pmw3901, Poll as PmwPoll, SpiDev as PmwSpiDev};
+#[cfg(feature = "flow_pmw3901")]
+use pacer_core::position::PosVel;
 use pacer_core::gps_boundary::GpsBoundary;
 use pacer_core::pos_boundary::PosBoundary;
 use rtic::app;
@@ -806,6 +815,14 @@ fn iwdg_feed() {
     iwdg().kr.write(|w| w.key().reset());
 }
 
+/// DWT 周期计数 → 微秒（256MHz → /256；32 位计数器微秒域 2^24µs
+/// ≈16.78s 回绕——#86 B S13 init 窗口 <1s，配合 wrapping_sub 使用）。
+/// 仅 feature `flow_pmw3901` 的 S13 启动段使用。
+#[cfg(feature = "flow_pmw3901")]
+fn dwt_us() -> u64 {
+    (cortex_m::peripheral::DWT::cycle_count() as u64) / 256
+}
+
 /// 等 PVU/RVU 清零（有界；三审建议项：iwdg_slow/iwdg_restore 也在
 /// 启动记录扇区写满擦除时会走到，那里的无上限自旋同样要兜底）。
 /// 返回 false = 超时（寄存器更新位一直不清，LSI 异常或写入不生效）。
@@ -1392,6 +1409,122 @@ type TofDiagState = TofDiag;
 #[cfg(not(feature = "tof_vl53l1x"))]
 type TofDiagState = ();
 
+/* ---- #86 B：PMW3901 光流 SPI 适配器 + 诊断状态 ----
+ * 整段在默认关闭的 feature `flow_pmw3901` 之下——不开 feature 时
+ * 这些类型/函数不编译（避免 dead_code），启动输出与飞行行为与
+ * master 逐字一致。 */
+
+/// SPI1 时钟（config 常量占位 2MHz；Bitcraze 用 4MHz，上板按信号
+/// 质量调整）。
+#[cfg(feature = "flow_pmw3901")]
+const FLOW_SPI_HZ: u32 = config::CFG_FLOW_SPI_HZ;
+
+/// SPI 单字节传输超时（周期数，256MHz 下 ~5ms；2MHz 一字节 4µs，
+/// 5ms 上限与 I2C 寄存器级实现同一纪律）。
+#[cfg(feature = "flow_pmw3901")]
+const SPI_XFER_TIMEOUT: u32 = 1_280_000;
+
+/// PMW3901 SpiDev 适配器：stm32h7xx-hal SPI1（u8 全双工，nb 接口）
+/// + CS GPIO。`xfer` 有界等待（DWT 超时 + 喂狗），CS 由驱动状态机
+/// 控制翻转。
+#[cfg(feature = "flow_pmw3901")]
+struct HalSpi {
+    spi: stm32h7xx_hal::spi::Spi<
+        stm32h7xx_hal::pac::SPI1,
+        stm32h7xx_hal::spi::Enabled,
+        u8,
+    >,
+    cs: PE2<Output<PushPull>>,
+}
+
+#[cfg(feature = "flow_pmw3901")]
+impl PmwSpiDev for HalSpi {
+    type Error = ();
+    fn xfer(&mut self, b: u8) -> Result<u8, ()> {
+        use embedded_hal::spi::FullDuplex;
+        let start = cortex_m::peripheral::DWT::cycle_count();
+        loop {
+            match self.spi.send(b) {
+                Ok(()) => break,
+                Err(NbError::WouldBlock) => {
+                    if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start)
+                        >= SPI_XFER_TIMEOUT
+                    {
+                        return Err(());
+                    }
+                    iwdg_feed();
+                }
+                Err(_) => return Err(()),
+            }
+        }
+        loop {
+            match self.spi.read() {
+                Ok(v) => return Ok(v),
+                Err(NbError::WouldBlock) => {
+                    if cortex_m::peripheral::DWT::cycle_count().wrapping_sub(start)
+                        >= SPI_XFER_TIMEOUT
+                    {
+                        return Err(());
+                    }
+                    iwdg_feed();
+                }
+                Err(_) => return Err(()),
+            }
+        }
+    }
+    fn cs_low(&mut self) {
+        self.cs.set_low();
+    }
+    fn cs_high(&mut self) {
+        self.cs.set_high();
+    }
+}
+
+/// #86 B：光流驱动 + 换算/积分/仲裁状态收敛为单一 Local 资源（
+/// TofDiag 同款模式）。feature `flow_pmw3901` 下是完整状态；不开
+/// feature 时是空元组——RTIC task 属性与解构清单不用 cfg 切换，
+/// 仅类型随 feature 变化，未启用时启动输出/飞行行为与 master 逐字
+/// 一致（不访问 SPI1、无 S13、无 flowdiag 输出）。
+#[cfg(feature = "flow_pmw3901")]
+struct FlowDiag {
+    /// PMW3901 驱动实例（None=启动自检失败/未装——缺席不阻断启动）
+    drv: Option<Pmw3901<HalSpi>>,
+    /// A 部分换算配置（count_scale 等芯片相关参数）
+    cfg: OpticalFlowConfig,
+    /// A 部分速度积分器（相对位移 + 定点原点，与 #79 家点无关）
+    itg: OpticalFlowIntegrator,
+    /// A 部分光流/GPS 互斥仲裁器
+    arb: FlowGpsArbiter,
+    /// 最近一帧运动计数 + 质量（flowdiag 透传）
+    last_dx: i16,
+    last_dy: i16,
+    last_quality: u8,
+    /// 最近一帧换算后的世界系速度（m/s，flowdiag 透传）
+    last_vx: f32,
+    last_vy: f32,
+    /// 最近一帧完成时刻（帧间隔计算）
+    last_frame_us: Option<u64>,
+    /// 最近一次有效换算时刻（CFG_FLOW_LOST_S 失效窗判定）
+    last_good_us: Option<u64>,
+    /// 光流位置跳变防御参照（clamp_flow_jump）
+    prev_pos: Option<(f32, f32)>,
+    /// 最近有效光流位置输出（帧间 sticky，与 pos_boundary peek 语义
+    /// 一致；超窗 None）
+    last_out: Option<(PosVel, u64)>,
+    /// 光流链路不健康（质量低/丢帧超窗——诊断与降级可见）
+    unhealthy: bool,
+    /// 当前活跃位置源（flowdiag 透传）
+    active_src: PosSourceKind,
+    /// 成功帧数 / 总线错误累计（flowdiag 透传）
+    frames: u32,
+    bus_err: u32,
+}
+
+#[cfg(feature = "flow_pmw3901")]
+type FlowDiagState = FlowDiag;
+#[cfg(not(feature = "flow_pmw3901"))]
+type FlowDiagState = ();
+
 /// ESC duty 换算 + 4 通道输出宏 (CH1-3 ComplementaryDisabled, CH4 ComplementaryImpossible)
 /// #35：控制输出按 num_motors 报实际通道数，本步仍只写现有 TIM1 四路
 /// （有效通道恒 4）；换六旋翼时扩展这里，不改控制律。
@@ -1786,6 +1919,11 @@ mod app {
         /// ToF 代码——不驱动 PB5、不访问 0x29、无 S12，启动输出与
         /// 飞行行为与 master 逐字一致）。
         tof_diag: TofDiagState,
+        /// #86 B：光流驱动 + 换算/积分/仲裁收敛为单一资源，类型随
+        /// feature `flow_pmw3901` 切换（开=FlowDiag 完整状态；关=()，
+        /// 不编译不运行任何光流代码——不访问 SPI1、无 S13，启动输出
+        /// 与飞行行为与 master 逐字一致）。
+        flow_diag: FlowDiagState,
         /// #22：GPS/NMEA 输入边界（未装传感器默认；不解析、不记回家点。
         /// 真实串口驱动就绪后把 NMEA 字节流喂 push_bytes()——不猜型号
         /// 与引脚、不占用调试/遥控串口；控制层 fix.valid=false 时不产生
@@ -2318,6 +2456,121 @@ mod app {
     #[cfg(not(feature = "tof_vl53l1x"))]
     let tof_diag: TofDiagState = ();
 
+    // ---- PMW3901 光流（#86 B，S13：SPI1；bootlog stage=18，12~16 被
+    // S1 细阶段占用、17 被 ToF S12 占用）----
+    // 产品审查口径（GPS/ToF 同款）：传感器缺席/自检失败**不阻断启动**，
+    // 打印原因后按"未装"继续——控制层无光流位置时行为与现网逐位一致
+    // （水平位置反馈 None，定点不打开，手动飞行不受影响）。
+    // #86 B：整段在默认关闭的 feature `flow_pmw3901` 之下——不开
+    // feature 时无 S13、不访问 SPI1，启动输出与 master 逐字一致。
+    // SPI 引脚占位（config::CFG_FLOW_SPI_*）：**引脚未定，上板前
+    // 确认**——常量值只是占位，不构成定型依据。
+    #[cfg(feature = "flow_pmw3901")]
+    let flow_diag: FlowDiag = {
+        BOOT_STAGE.store(18, Ordering::Relaxed);
+        {
+            let rec = bootlog_encode(KIND_STAGE_ENTER, 18, rst_code, 0, &[0; 12]);
+            unsafe { bootlog_append(&rec) };
+        }
+        cli_tx.write_blocking("S13 enter: PMW3901\r\n");
+        // SPI1 @ MODE3（Bitcraze SPISettings(4MHz, MSBFIRST, SPI_MODE3)）；
+        // 引脚占位：SCK=PB3 MISO=PB4 MOSI=PB5（AF5）CS=PE2（软件）——
+        // 均为 config::CFG_FLOW_SPI_* 占位值，未定型，上板前确认。
+        let sck = gpiob.pb3.into_alternate::<5>();
+        let miso = gpiob.pb4.into_alternate::<5>();
+        let mosi = gpiob.pb5.into_alternate::<5>();
+        let mut cs = gpioe.pe2.into_push_pull_output();
+        cs.set_high();
+        let spi = dp.SPI1.spi(
+            (sck, miso, mosi),
+            stm32h7xx_hal::spi::MODE_3,
+            FLOW_SPI_HZ.Hz(),
+            ccdr.peripheral.SPI1,
+            &ccdr.clocks,
+        );
+        let mut drv = Pmw3901::new(HalSpi { spi, cs });
+        // 有界 init 轮询（驱动状态机非阻塞；这里循环推进，~125ms 量级：
+        // POR 5ms + 段间 100ms + ~75 条寄存器写）。DWT 微秒口径，
+        // wrapping_sub 使 2^24µs 回绕窗口内判定正确（init 窗口 <1s）。
+        let t0 = dwt_us();
+        let mut init_res: Result<(), pacer_core::pmw3901::PmwError> =
+            Err(pacer_core::pmw3901::PmwError::NotReady);
+        loop {
+            match drv.poll(dwt_us()) {
+                PmwPoll::InitDone => {
+                    init_res = Ok(());
+                    break;
+                }
+                PmwPoll::Failed(e) => {
+                    init_res = Err(e);
+                    break;
+                }
+                _ => {}
+            }
+            iwdg_feed();
+            if dwt_us().wrapping_sub(t0) > 500_000 {
+                break; // 超时：init_res 保持 NotReady（按失败处理）
+            }
+        }
+        let drv = match init_res {
+            Ok(()) => {
+                let mut w: String<96> = String::new();
+                let _ = write!(
+                    w,
+                    "S13 done: PMW3901 OK id=0x{:02X}/0x{:02X} spi={}Hz pins=PB{}/PB{}/PB{}+PE{} (unconfirmed)\r\n",
+                    drv.chip_id,
+                    drv.chip_id_inv,
+                    FLOW_SPI_HZ,
+                    config::CFG_FLOW_SPI_SCK_PIN,
+                    config::CFG_FLOW_SPI_MISO_PIN,
+                    config::CFG_FLOW_SPI_MOSI_PIN,
+                    config::CFG_FLOW_SPI_CS_PIN
+                );
+                cli_tx.write_blocking(w.as_str());
+                Some(drv)
+            }
+            Err(e) => {
+                let mut w: String<96> = String::new();
+                let _ = write!(
+                    w,
+                    "S13 WARN: PMW3901 init FAIL ({:?}), continue without flow\r\n",
+                    e
+                );
+                cli_tx.write_blocking(w.as_str());
+                Some(drv)
+            }
+        };
+        cli_tx.write_blocking("S13 done: PMW3901 stage\r\n");
+        FlowDiag {
+            drv,
+            cfg: OpticalFlowConfig {
+                count_scale: config::CFG_FLOW_COUNT_SCALE_RAD,
+                invert_x: false,
+                invert_y: false,
+                min_quality: Some(config::CFG_FLOW_MIN_QUALITY),
+            },
+            itg: OpticalFlowIntegrator::new(),
+            arb: FlowGpsArbiter::new(),
+            last_dx: 0,
+            last_dy: 0,
+            last_quality: 0,
+            last_vx: 0.0,
+            last_vy: 0.0,
+            last_frame_us: None,
+            last_good_us: None,
+            prev_pos: None,
+            last_out: None,
+            unhealthy: false,
+            active_src: PosSourceKind::None,
+            frames: 0,
+            bus_err: 0,
+        }
+    };
+    // feature 关闭：空状态（无驱动、无诊断），Local 资源类型仍满足
+    // RTIC 清单；不打印任何 S13 行。
+    #[cfg(not(feature = "flow_pmw3901"))]
+    let flow_diag: FlowDiagState = ();
+
     // ---- flash: 零偏持久化扇区 (dual-bank 用 bank2 首扇区, 单 bank 退回 bank1 末扇区) ---- (S7)
     // #39 审查修复 + issue #45 更正：复位原因记录放 **bank2 扇区 2**
     // （0x08140000）——bank1 是程序区（prod 镜像实测用到 0x08024be0，
@@ -2650,6 +2903,10 @@ mod app {
     cli_tx.write_blocking("PACER TOF: VL53L1X driver (feature tof_vl53l1x; see S12 for init result)\r\n");
     #[cfg(not(feature = "tof_vl53l1x"))]
     cli_tx.write_blocking("PACER TOF: NOT INSTALLED (not wired)\r\n");
+    // #86 B：光流行仅 feature 下打印（master 无此行——不开 feature 时
+    // 启动输出与 master 逐字一致）。
+    #[cfg(feature = "flow_pmw3901")]
+    cli_tx.write_blocking("PACER FLOW: PMW3901 driver (feature flow_pmw3901; see S13 for init result)\r\n");
     // #40：最小飞行记录（RAM 环形，满 256 条后覆盖最旧——#80 环形缓冲
     // 写入不搬移）
     let log_buf: FlightLog = FlightLog::new();
@@ -2745,6 +3002,7 @@ mod app {
             gps,
             tof,
             tof_diag,
+            flow_diag,
             pos,
             pos_hold_on,
             prev_flight_state,
@@ -2777,7 +3035,7 @@ mod app {
         telem_last_tick, mav_raw, mav_hdr, hb_last_tick, dbg_enabled, dbg_hz, dbg_seq, dbg_drop_count,
         delay, bias_off, bias_sec, mag_calib, mag_bias_valid,
         imu_last_fp, imu_stale_count, imu_auto_log, rc_pending, rc_pending_overflow, log_buf,
-        log_export_idx, imu_capture, imu_cap_start_cycles, gps, tof, tof_diag, pos, pos_hold_on,
+        log_export_idx, imu_capture, imu_cap_start_cycles, gps, tof, tof_diag, flow_diag, pos, pos_hold_on,
         prev_flight_state], shared = [flash_req, flash_done, bias_bank, param_off, param_sec, rst_persist], binds = TIM2, priority = 1)]
     fn ctrl_tick(mut ctx: ctrl_tick::Context) {
         // 解构 local 资源 (RTIC 生成的字段是 &mut T 引用, marker 为 PhantomData)
@@ -2815,6 +3073,7 @@ mod app {
             gps,
             tof,
             tof_diag,
+            flow_diag,
             pos,
             pos_hold_on: pos_hold_on_ref,
             prev_flight_state: prev_flight_state_ref,
@@ -2863,6 +3122,31 @@ mod app {
         } = tof_diag;
         #[cfg(not(feature = "tof_vl53l1x"))]
         let _ = &tof_diag;
+        // #86 B：光流驱动 + 换算/积分/仲裁在 FlowDiag 内（feature 开
+        // 时拆字段可变借用——直接原地改，无需拍尾写回；关时 flow_diag
+        // 是 &mut ()，绑定到下划线避免 unused）。
+        #[cfg(feature = "flow_pmw3901")]
+        let FlowDiag {
+            drv: flow_drv,
+            cfg: flow_cfg,
+            itg: flow_itg,
+            arb: flow_arb,
+            last_dx: flow_last_dx,
+            last_dy: flow_last_dy,
+            last_quality: flow_last_quality,
+            last_vx: flow_last_vx,
+            last_vy: flow_last_vy,
+            last_frame_us: flow_last_frame_us,
+            last_good_us: flow_last_good_us,
+            prev_pos: flow_prev_pos,
+            last_out: flow_last_out,
+            unhealthy: flow_unhealthy,
+            active_src: flow_active_src,
+            frames: flow_frames,
+            bus_err: flow_bus_err,
+        } = flow_diag;
+        #[cfg(not(feature = "flow_pmw3901"))]
+        let _ = &flow_diag;
         // #53：$PDBG 调试帧状态（拍尾写回）
         let mut dbg_enabled: bool = *dbg_enabled_ref;
         let mut dbg_hz: u8 = *dbg_hz_ref;
@@ -2913,7 +3197,7 @@ mod app {
                     match cli::parse(line) {
                         Some(CliCmd::Help) => {
                             #[cfg(feature = "tof_vl53l1x")]
-                            cli_tx.push_str("\r\nCommands: help status sysinfo imu gps pos mag magtest tofdiag dbg dump log imulog pid set reset confirm mode motor telem scan bias calib config reboot\r\ncalib gyro = still, any attitude; calib accel = still and level, Z up\r\ncalib mag [start|stop|cancel] = magnetometer hard-iron calib (non-blocking, rotate slowly around all axes)\r\nbias mag [x|y|z <v>|reset] = magnetometer offset (LSB)\r\nimulog [start [sec]|stop|clear] = raw IMU capture (disarmed only; export batches)\r\ntofdiag = VL53L1X ToF read-only status (driver/last range/RANGESTATUS/i2c errors)\r\n> ");
+                            cli_tx.push_str("\r\nCommands: help status sysinfo imu gps pos mag magtest tofdiag dbg dump log imulog pid set reset confirm mode motor telem scan bias calib config reboot\r\ncalib gyro = still, any attitude; calib accel = still and level, Z up\r\ncalib mag [start|stop|cancel] = magnetometer hard-iron calib (non-blocking, rotate slowly around all axes)\r\nbias mag [x|y|z <v>|reset] = magnetometer offset (LSB)\r\nimulog [start [sec]|stop|clear] = raw IMU capture (disarmed only; export batches)\r\ntofdiag = VL53L1X ToF read-only status (driver/last range/RANGESTATUS/i2c errors)\r\nflowdiag = PMW3901 flow read-only status (driver/last counts/quality/speed)\r\n> ");
                             #[cfg(not(feature = "tof_vl53l1x"))]
                             cli_tx.push_str("\r\nCommands: help status sysinfo imu gps pos mag magtest dbg dump log imulog pid set reset confirm mode motor telem scan bias calib config reboot\r\ncalib gyro = still, any attitude; calib accel = still and level, Z up\r\ncalib mag [start|stop|cancel] = magnetometer hard-iron calib (non-blocking, rotate slowly around all axes)\r\nbias mag [x|y|z <v>|reset] = magnetometer offset (LSB)\r\nimulog [start [sec]|stop|clear] = raw IMU capture (disarmed only; export batches)\r\n> ");
                         }
@@ -3100,6 +3384,57 @@ mod app {
                                     *tof_i2c_err,
                                     config::CFG_TOF_PERIOD_MS,
                                     config::CFG_TOF_TIMING_BUDGET_US
+                                );
+                                cli_tx.push_str(s.as_str());
+                            }
+                        }
+                        Some(CliCmd::FlowDiag) => {
+                            // #86 B：光流只读状态查询——驱动状态（feature
+                            // 未启用 / 初始化失败 / 正常）、最近运动计数
+                            // 与质量、换算后的世界系速度、活跃位置源。
+                            // 只查询，不改变传感器或总线配置。
+                            #[cfg(not(feature = "flow_pmw3901"))]
+                            {
+                                cli_tx.push_str("flow: feature disabled\r\n> ");
+                            }
+                            #[cfg(feature = "flow_pmw3901")]
+                            {
+                                let drv_s = match flow_drv {
+                                    Some(d) => {
+                                        if d.ready() {
+                                            "ok"
+                                        } else if d.error().is_some() {
+                                            "init fail"
+                                        } else {
+                                            "init.."
+                                        }
+                                    }
+                                    None => "absent",
+                                };
+                                let src_s = match *flow_active_src {
+                                    PosSourceKind::Gps => "gps",
+                                    PosSourceKind::Flow => "flow",
+                                    PosSourceKind::None => "none",
+                                };
+                                let mut s = String::<256>::new();
+                                let _ = write!(
+                                    s,
+                                    "flow drv={} frames={} buserr={} last=({},{}) q={} v=({:.2},{:.2})m/s src={} unhealthy={} scale={} pins=PB{}/PB{}/PB{}+PE{} (unconfirmed)\r\n> ",
+                                    drv_s,
+                                    *flow_frames,
+                                    *flow_bus_err,
+                                    *flow_last_dx,
+                                    *flow_last_dy,
+                                    *flow_last_quality,
+                                    *flow_last_vx,
+                                    *flow_last_vy,
+                                    src_s,
+                                    *flow_unhealthy as u8,
+                                    flow_cfg.count_scale,
+                                    config::CFG_FLOW_SPI_SCK_PIN,
+                                    config::CFG_FLOW_SPI_MISO_PIN,
+                                    config::CFG_FLOW_SPI_MOSI_PIN,
+                                    config::CFG_FLOW_SPI_CS_PIN
                                 );
                                 cli_tx.push_str(s.as_str());
                             }
@@ -4535,6 +4870,156 @@ mod app {
                 }
             }
         }
+        // #86 B：光流采集（feature `flow_pmw3901` 下编译）——驱动就绪
+        // 时每拍非阻塞轮询 poll()（一次最多一个状态步骤，延迟未到期
+        // 立即返回），完整帧（motion bit 置位）→ A 部分换算层：
+        // 计数 × 换算系数 × 高度 / 帧间隔 → 机体系速度（陀螺扣旋转
+        // 假流）→ 世界系速度；高度无效（alt_est.valid=false）不输出
+        // 速度；质量低于 CFG_FLOW_MIN_QUALITY / 丢帧超 CFG_FLOW_LOST_S
+        // 按 Unhealthy 降级（不输出、不积分）。积分位移 → 位置输出
+        // （原点=首次有效帧锚定 (0,0)；失效曾有效过才清——恢复后重建
+        // 参考系，与仿真同一口径）→ 光流/GPS 互斥仲裁（#86 第 6 条）。
+        // 驱动缺席（None）时跳过，水平位置反馈与现网逐位一致。
+        // 失联自主阶段（LostLinkWait/Rth）光流不参与供数（与仿真同一
+        // 口径——返航目标是 #79 家点系坐标，光流参考系与家点无关）。
+        #[cfg(feature = "flow_pmw3901")]
+        let flow_pos_feed: Option<PosVel>;
+        #[cfg(feature = "flow_pmw3901")]
+        {
+            if let Some(drv) = flow_drv {
+                if drv.ready() {
+                    match drv.poll(now_us) {
+                        PmwPoll::Frame(mf) => {
+                            *flow_last_dx = mf.dx;
+                            *flow_last_dy = mf.dy;
+                            *flow_last_quality = mf.quality;
+                            *flow_frames = flow_frames.wrapping_add(1);
+                            // 帧间隔：本帧与上一帧完成时刻的间隔（首帧
+                            // 无基准 → dt=0 → 换算层拒收 BadFrameDt）
+                            let dt_frame_s = match *flow_last_frame_us {
+                                Some(t) => now_us.saturating_sub(t) as f32 / 1_000_000.0,
+                                None => 0.0,
+                            };
+                            *flow_last_frame_us = Some(now_us);
+                            // 高度门：alt_est 无效 → 换算层拒收（不输出
+                            // 速度、不积分——#86 第 6 条）
+                            let alt_valid = ctrl.alt_est.valid;
+                            let height = ctrl.alt_est.z;
+                            // 陀螺：本拍 IMU 样本（帧内平均角速度近似；
+                            // 无样本拍不换算——旋转假流未补偿不得输出）
+                            let yaw_deg = ctrl.filter.attitude().yaw;
+                            let quality_ok =
+                                mf.quality >= config::CFG_FLOW_MIN_QUALITY;
+                            if let Some(g) = sample.map(|s| s.gyro) {
+                                let frame = FlowFrame {
+                                    dx_counts: mf.dx,
+                                    dy_counts: mf.dy,
+                                    quality: Some(mf.quality),
+                                    t_us: mf.t_us,
+                                };
+                                match flow_velocity(
+                                    &frame,
+                                    dt_frame_s,
+                                    height,
+                                    alt_valid,
+                                    g,
+                                    yaw_deg,
+                                    flow_cfg,
+                                ) {
+                                    Ok(v) if quality_ok => {
+                                        *flow_last_vx = v.vx;
+                                        *flow_last_vy = v.vy;
+                                        // 积分器无基准（首次建立参考系/
+                                        // 失效恢复后重建）时锚定 (0,0)
+                                        // ——光流是相对测量；#86 第 7 条：
+                                        // 切入定点时上层用 apply_pos_hold_
+                                        // switch 以当前位置锁定目标，绝不
+                                        // 拉回解锁点（与 #79 家点无关）。
+                                        if flow_itg.origin().is_none() {
+                                            flow_itg.reset_origin_at(0.0, 0.0);
+                                        }
+                                        flow_itg.integrate(v.vx, v.vy, dt_frame_s, mf.t_us);
+                                        *flow_last_good_us = Some(now_us);
+                                        *flow_unhealthy = false;
+                                        if let Some((px, py)) = flow_itg.position() {
+                                            // 跳变防御（积分器异常/垃圾数据）
+                                            let (cx, cy) =
+                                                clamp_flow_jump(*flow_prev_pos, px, py);
+                                            *flow_prev_pos = Some((cx, cy));
+                                            *flow_last_out = Some((
+                                                PosVel {
+                                                    x: cx,
+                                                    y: cy,
+                                                    vx: v.vx,
+                                                    vy: v.vy,
+                                                },
+                                                now_us,
+                                            ));
+                                        }
+                                    }
+                                    _ => {
+                                        // 质量低 / 高度无效 / 帧间隔坏：
+                                        // 本帧不输出速度也不积分（失效期
+                                        // 间累计位移冻结——恢复后不跳变）
+                                    }
+                                }
+                            }
+                        }
+                        PmwPoll::BusError => {
+                            // SPI 传输失败：本拍无新数据（驱动已计数并
+                            // 复位读序，下一拍自动重试）
+                            *flow_bus_err = flow_bus_err.wrapping_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // 连续丢帧/超时判定（CFG_FLOW_LOST_S 无有效帧 → Unhealthy）：
+            // 超窗后清积分器与 sticky 输出（恢复后重建参考系，不带失效
+            // 期间累积的错误位置跳变）。
+            let flow_expired = match *flow_last_good_us {
+                Some(t) => {
+                    now_us.saturating_sub(t)
+                        > (config::CFG_FLOW_LOST_S * 1_000_000.0) as u64
+                }
+                None => tick > 40,
+            };
+            if flow_expired && !*flow_unhealthy {
+                *flow_unhealthy = true;
+                // 只有**曾经有效过**才清积分器与 sticky 输出（从未有效
+                // 过不清——与仿真 be3aaba 同一口径）
+                if flow_last_good_us.is_some() {
+                    flow_itg.reset();
+                    *flow_last_out = None;
+                    *flow_prev_pos = None;
+                }
+            }
+            // sticky 输出：最近有效位置在超时窗内仍可读（帧间/短暂
+            // NoNewData 沿用既有边界 peek 语义）；超窗 None。
+            let mut flow_pos: Option<PosVel> = None;
+            if let Some((pv, t)) = *flow_last_out {
+                if now_us.saturating_sub(t)
+                    <= (config::CFG_FLOW_LOST_S * 1_000_000.0) as u64
+                {
+                    flow_pos = Some(pv);
+                }
+            }
+            // #86 第 6 条：光流/GPS 互斥仲裁（单一活跃源；失效经冷却
+            // 才切换；切换沿上层重置定点目标——apply_pos_hold_switch
+            // 用新源当前位置重锁，不跨源换算）。
+            let flow_for_arb = match ctrl.flight.state {
+                FlightState::LostLinkWait | FlightState::Rth => None,
+                _ => flow_pos,
+            };
+            let (arb_out, src) = flow_arb.update(pos.take(now_us), flow_for_arb, now_us);
+            *flow_active_src = src;
+            if flow_arb.switched_this_tick() && ctrl.pos_hold.target.is_some() {
+                // 切源沿：清定点目标（下面 apply_pos_hold_switch 用新
+                // 源当前位置重锁——目标点=新源当前位置，绝不拉回解锁点）
+                ctrl.pos_hold.disengage();
+            }
+            flow_pos_feed = arb_out;
+        }
         match gps.status() {
             pacer_core::gps_boundary::GpsStatus::Fresh => {
                 if let Some(fix) = gps.take() {
@@ -4571,7 +5056,17 @@ mod app {
         // pacer-core 共享逻辑 apply_rmc_speed_state（与仿真同一实现）。
         let rmc_speed_lost = pos.rmc_speed_lost(now_us);
         ctrl.apply_rmc_speed_state(pos, rmc_speed_lost);
-        ctrl.apply_pos_hold_switch(pos_hold_on, pos.take(now_us));
+        // #86 B：光流位置经仲裁器输出（feature 开时 flow_pos_feed=仲裁
+        // 输出——GPS None 时即光流位置；将来 GPS 接入后由仲裁器互斥）；
+        // feature 关时与 master 逐字一致（仅 pos.take）。
+        // #86 第 7 条：每次切入定点目标=切入时刻当前位置（apply_pos_
+        // hold_switch 内部 engage(pv.x, pv.y)），绝不拉回解锁点；解锁点
+        // 只用于 #79 家点。
+        #[cfg(feature = "flow_pmw3901")]
+        let pos_feed: Option<PosVel> = flow_pos_feed;
+        #[cfg(not(feature = "flow_pmw3901"))]
+        let pos_feed = pos.take(now_us);
+        ctrl.apply_pos_hold_switch(pos_hold_on, pos_feed);
         let out = ctrl.step(
             TickInput {
                 sample,
@@ -4602,7 +5097,7 @@ mod app {
                 // None——控制层据此不接管位置环、不进 Rth（返航需定位），
                 // 失联后停在 LostLinkWait 悬停等待（保守行为，安全链
                 // 仍生效）。没有有效定位时保持现有降级行为，不假装有位置。
-                pos: pos.take(now_us),
+                pos: pos_feed,
             },
             CONTROL_DT,
         );

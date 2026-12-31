@@ -49,6 +49,32 @@ pub const CFG_FLOW_LOST_S: f32 = 0.5;
 /// 等此时长才允许切到另一源（禁止两个 Fresh 源直接互换）。
 pub const CFG_FLOW_GPS_SWITCH_COOLDOWN_S: f32 = 1.0;
 
+/* ==================== 光流 PMW3901 SPI（#86 B 部分，feature flow_pmw3901） ==================== */
+//
+// 以下常量仅在固件 feature `flow_pmw3901`（默认关闭）下使用。
+// **SPI 引脚未定，上板前确认**——引脚常量值只是占位（S13 启动段按
+// 它们接线），不构成定型依据；引脚确认后把确认依据写进 PR 再更新。
+
+/// #86 B：PMW3901 换算系数（rad/count）——Crazyflie 固件 Flow Deck
+/// 同款 0.00043536（A 部分仿真默认值同源）。PX4 用 1/385≈2.597e-3、
+/// ArduPilot 用 1.26e-3（flow_pixel_scaling），三家口径不同——真实
+/// 值以真机标定为准，上板后按标定结果更新本常量。
+pub const CFG_FLOW_COUNT_SCALE_RAD: f32 = 4.3536e-4;
+
+/// #86 B：SPI1 时钟（Hz）。Bitcraze 用 4MHz——占位取保守 2MHz，
+/// 上板按信号质量调整。
+pub const CFG_FLOW_SPI_HZ: u32 = 2_000_000;
+
+/// #86 B：SPI1 SCK 引脚占位（PB3，AF5）。**引脚未定，上板前确认。**
+pub const CFG_FLOW_SPI_SCK_PIN: u8 = 3;
+/// #86 B：SPI1 MISO 引脚占位（PB4，AF5）。**引脚未定，上板前确认。**
+pub const CFG_FLOW_SPI_MISO_PIN: u8 = 4;
+/// #86 B：SPI1 MOSI 引脚占位（PB5，AF5）。**引脚未定，上板前确认。**
+pub const CFG_FLOW_SPI_MOSI_PIN: u8 = 5;
+/// #86 B：光流片选（CS）GPIO 占位（PE2，软件控制）。**引脚未定，
+/// 上板前确认。**
+pub const CFG_FLOW_SPI_CS_PIN: u8 = 2;
+
 /* ==================== 控制频率 ==================== */
 
 pub const CFG_CONTROL_HZ: u32 = 400;

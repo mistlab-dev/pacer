@@ -36,6 +36,7 @@ pub mod motor;
 pub mod optical_flow;
 pub mod params;
 pub mod pid;
+pub mod pmw3901;
 pub mod pos_boundary;
 pub mod position;
 pub mod quad_mixer;
@@ -64,6 +65,7 @@ pub use mag_calib::{
 pub use imu_types::{Attitude, ImuSample, Vec3};
 pub use params::{ParamError, Params, PARAM_COUNT, PARAM_TABLE};
 pub use pid::Pid;
+pub use pmw3901::{MotionFrame, Poll as PmwPoll, Pmw3901, PmwError, SpiDev, CHIP_ID, CHIP_ID_INVERSE};
 pub use pos_boundary::{PosBoundary, PosHealthConfig, PosStatus};
 pub use optical_flow::{
     FlowFrame, FlowReject, FlowVelocity, OpticalFlowConfig, OpticalFlowIntegrator,

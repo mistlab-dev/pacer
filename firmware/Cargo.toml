@@ -12,6 +12,12 @@ diag_no_iwdg = ["panic-halt"]
 # 状态行无 tof 字段），启动输出与飞行行为与 master 逐字一致；
 # CI 同时构建默认配置与启用该 feature 的配置。
 tof_vl53l1x = []
+# #86 B：PMW3901 光流 SPI 驱动接入。默认关闭——不开时固件不编译
+# 不运行任何光流代码（无 S13、不访问 SPI1、无 flowdiag 输出、状态行
+# 无 flow 字段），启动输出与飞行行为与 master 逐字一致。SPI 引脚
+# 占位（config::CFG_FLOW_SPI_*，引脚未定，上板前确认）；启用该
+# feature 的固件由产品在本机另行构建核对。
+flow_pmw3901 = []
 
 [[bin]]
 name = "swd_log_test"

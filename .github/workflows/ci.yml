@@ -48,6 +48,10 @@ jobs:
       # 路径可编译；这里再验证启用 feature 的固件也能编译。
       - name: 构建 thumbv7em-none-eabihf（启用 tof_vl53l1x）
         run: cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf --features tof_vl53l1x
+      # #86 复验阻塞 3：光流驱动同样默认关闭（feature flow_pmw3901）——
+      # 验证启用 feature 的固件也能编译，与默认构建一起通过。
+      - name: 构建 thumbv7em-none-eabihf（启用 flow_pmw3901）
+        run: cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf --features flow_pmw3901
       # 只"编译通过"不代表镜像能跑：链接脚本没生效时 rust-lld 照样成功退出，
       # 产出的 ELF 入口点为 0，烧进去不会启动。直接校验 ELF 头的 e_entry 落在 Flash 应用区。
       - name: 镜像自检（入口点必须落在 Flash 应用区）
