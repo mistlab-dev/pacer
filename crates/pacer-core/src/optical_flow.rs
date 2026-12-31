@@ -323,6 +323,7 @@ pub fn speed_norm(v: &FlowVelocity) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::format;
 
     fn cfg() -> OpticalFlowConfig {
         OpticalFlowConfig::default()
