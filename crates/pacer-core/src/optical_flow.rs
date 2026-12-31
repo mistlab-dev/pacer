@@ -356,7 +356,7 @@ mod tests {
     fn invalid_altitude_returns_none() {
         let f = FlowFrame { dx_counts: 100, dy_counts: 0, quality: None, t_us: 0 };
         let r = flow_velocity(&f, 0.1, 2.0, false, Vec3::new(0.0, 0.0, 0.0), 0.0, &cfg());
-        assert_eq!(r, Err(FlowReject::AltitudeInvalid));
+        assert_eq!(r.err(), Some(FlowReject::AltitudeInvalid));
     }
 
     /// 无效帧间隔（0/负/非有限）→ Err(BadFrameDt)。
@@ -365,7 +365,7 @@ mod tests {
         let f = FlowFrame { dx_counts: 100, dy_counts: 0, quality: None, t_us: 0 };
         for dt in [0.0f32, -0.1, f32::NAN, f32::INFINITY] {
             let r = flow_velocity(&f, dt, 2.0, true, Vec3::new(0.0, 0.0, 0.0), 0.0, &cfg());
-            assert_eq!(r, Err(FlowReject::BadFrameDt), "dt={} 应拒绝", dt);
+            assert_eq!(r.err(), Some(FlowReject::BadFrameDt), "dt={} 应拒绝", dt);
         }
     }
 
