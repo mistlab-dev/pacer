@@ -4696,7 +4696,7 @@ pub fn flow_reentry_hold_origin() -> Report {
         name: "flow_reentry_origin",
         ok,
         detail: format!(
-            "光流接管={} 首次目标{:?} 退出={} 手动飞离{:.2}m 再次目标{:?}（=第二次切入位置且≠首次目标）={} 回家点不变={}",
+            "光流接管={} 首次目标{:?} 退出={} 手动飞离{:.2}m 再次目标{:?}（=第二次切入位置且≠首次目标）={} 回家点不变={}{}",
             flow_source, first_target, disengaged, moved, second_target, target_ok, home_same,
             if ok { " OK" } else { " FAIL" }
         ),
@@ -4856,9 +4856,9 @@ pub fn all() -> Vec<fn() -> Report> {
         mag_spike_reject,
         flow_pos_hold,
         flow_degrade,
-        flow_gyro_comp,
-        flow_reentry_origin,
-        flow_gps_arb,
+        flow_gyro_comp_compare,
+        flow_reentry_hold_origin,
+        flow_gps_arbitration,
     ]
 }
 
