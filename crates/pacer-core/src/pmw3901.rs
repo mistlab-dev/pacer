@@ -789,18 +789,20 @@ mod tests {
             c.writes.contains(&(R_POWER_UP_RESET, 0x5A)),
             "上电复位必须写 0x3A=0x5A"
         );
-        // init 表逐条写入（寄存器文件里可读回）
-        for (reg, val) in INIT_TABLE.iter() {
+        // init 表逐条写入（写事务日志按顺序对账；重复寄存器地址在
+        // 寄存器文件里只剩最后一次写入的值，不能拿 regs 逐条比对）
+        assert_eq!(c.writes.len(), 1 + INIT_TABLE.len());
+        let table_writes = &c.writes[1..1 + INIT_TABLE.len()];
+        for (i, (reg, val)) in INIT_TABLE.iter().enumerate() {
             assert_eq!(
-                c.regs.get(reg).copied(),
-                Some(*val),
-                "init 表 reg 0x{:02X} 未写入期望值 0x{:02X}",
+                table_writes[i],
+                (*reg, *val),
+                "init 表第 {} 条应为 0x{:02X}=0x{:02X}",
+                i,
                 reg,
                 val
             );
         }
-        // 写事务总数 = POR(1) + 表(73)
-        assert_eq!(c.writes.len(), 1 + INIT_TABLE.len());
         // CS 翻转对称（每事务 2 次：低+高）——事务 = POR 写 1 + ID 读 2
         // + drain 读 5 + 表写 73
         let txns = 1 + 2 + 5 + INIT_TABLE.len();
@@ -1036,9 +1038,11 @@ mod tests {
         let mut t: u64 = 1_000_000;
         r.set_motion(true, 1, 1, 100);
         let _ = read_one_frame(&mut r, &mut t);
-        // 最近的读事务应覆盖 0x02..0x07
+        // 最近的读事务应覆盖 0x02..0x07（reads 按时间顺序追加，取
+        // 末尾 6 条即一帧读序，顺序 = 寄存器地址递增）
         let c = r.core.borrow();
-        let regs: Vec<u8> = c.reads.iter().rev().take(6).map(|(x, _)| *x).collect();
+        let n = c.reads.len();
+        let regs: Vec<u8> = c.reads[n - 6..].iter().map(|(x, _)| *x).collect();
         for (i, reg) in regs.iter().enumerate() {
             assert_eq!(*reg, R_MOTION + i as u8, "读序第 {} 个寄存器", i);
         }
