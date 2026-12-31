@@ -243,6 +243,9 @@ pub enum VlxError {
     BootTimeout,
     /// timing budget ≤ TimingGuard 或 > 1.1s
     BadBudget,
+    /// #91：振荡器频率读回 0（或据此算出的 macro period 为 0）——
+    /// 后续 timeout 换算会除零 panic，初始化直接拒绝
+    BadOscFrequency,
     /// 未初始化就调用运行时接口
     NotReady,
 }
@@ -362,6 +365,11 @@ impl<I: I2cDev16> Vl53l1x<I> {
         }
         self.fast_osc_frequency = self.read_reg16(R_OSC_MEASURED__FAST_OSC__FREQUENCY)?;
         self.osc_calibrate_val = self.read_reg16(R_RESULT__OSC_CALIBRATE_VAL)?;
+        // #91：读回 0（芯片异常/总线被干扰）时 calc_macro_period 会除零
+        // panic（no_std 固件直接进 panic handler），这里直接判失败。
+        if self.fast_osc_frequency == 0 {
+            return Err(VlxError::BadOscFrequency);
+        }
 
         // 5. StaticInit（preset LOWPOWER_AUTONOMOUS / standard ranging）：
         //    Pololu 注释——API 本来在 start measurement 时才写这些，
@@ -463,6 +471,11 @@ impl<I: I2cDev16> Vl53l1x<I> {
         // Range A：macro period → phasecal/MM/range timeout
         let vcsel_a = self.read_reg(R_RANGE_CONFIG__VCSEL_PERIOD_A)?;
         let macro_a = self.calc_macro_period(vcsel_a);
+        // #91：macro period 为 0 时 timeout_us_to_mclks 会除零 panic
+        //（fast_osc_frequency 异常大 / 定点移位后归零）
+        if macro_a == 0 {
+            return Err(VlxError::BadOscFrequency);
+        }
         // phasecal timeout 1000us（tuning parm default），clamp 0xFF
         let mut phasecal_mclks = self.timeout_us_to_mclks(1000, macro_a);
         if phasecal_mclks > 0xFF {
@@ -481,6 +494,9 @@ impl<I: I2cDev16> Vl53l1x<I> {
         // Range B：同上（VCSEL B 的 macro period 不同）
         let vcsel_b = self.read_reg(R_RANGE_CONFIG__VCSEL_PERIOD_B)?;
         let macro_b = self.calc_macro_period(vcsel_b);
+        if macro_b == 0 {
+            return Err(VlxError::BadOscFrequency);
+        }
         self.write_reg16(
             R_MM_CONFIG__TIMEOUT_MACROP_B,
             self.encode_timeout(self.timeout_us_to_mclks(1, macro_b)),
@@ -779,6 +795,15 @@ mod tests {
         m.boot_polls_left.set(1000); // 永不就绪
         let mut d = Vl53l1x::new(m);
         assert_eq!(d.init(&mut NoDelay, true), Err(VlxError::BootTimeout));
+    }
+
+    #[test]
+    fn init_rejects_zero_osc_frequency() {
+        // #91：振荡器频率读回 0 → BadOscFrequency（不得除零 panic）
+        let mut m = mock_ready();
+        m.set16(R_OSC_MEASURED__FAST_OSC__FREQUENCY, 0);
+        let mut d = Vl53l1x::new(m);
+        assert_eq!(d.init(&mut NoDelay, true), Err(VlxError::BadOscFrequency));
     }
 
     #[test]

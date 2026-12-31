@@ -434,18 +434,190 @@ unsafe fn bootlog_scan_flash() -> (Option<pacer_core::bootlog::BootLogRec>, usiz
     (bootlog_scan(sector).map(|(rec, _)| rec), bootlog_next_write_slot(sector))
 }
 
+/* ---- #90：bootlog Flash 擦写有界等待（超时兜底） ----
+ *
+ * HAL `stm32h7xx-hal 0.16` 的 `erase_sector()` / `program()` 内部等
+ * BSY/WBNE/QW 全是无超时自旋（flash/operations.rs wait_ready 等）。
+ * bootlog_append 在 S0 done 之后就被调用，此时 IWDG 还没启动
+ * （iwdg_start 在 S1e），Flash 控制器一旦卡在 BSY 就永久停板（实测
+ * 串口停在 "S0 done: early uart+led"，无复位循环）。
+ *
+ * 这里照 HAL 的寄存器时序（RM0433 4.7 / operations.rs 同序）实现带
+ * 轮询上限的 bank2 擦除/编程：BSY 或 WBNE/QW 超过上限仍不清、或
+ * 错误标志置位 → 返回 false，调用方放弃本次记录继续启动（证据留
+ * 串口/灯语），不再永久卡死。
+ *
+ * 超时按空循环轮次计（S0 阶段 DWT 尚未启用作时基）：轮次上限按最慢
+ * 的 HSI 64MHz 估——擦除典型 ~1s，取 2 亿轮（64MHz 下约十几秒量级，
+ * 256MHz 下约数秒）远大于正常擦除时间，只有 BSY 卡死才走超时分支。 */
+
+/// 扇区擦除 BSY 轮询上限（轮次）
+const FLASH_ERASE_POLL_LIMIT: u32 = 200_000_000;
+/// 单次 256-bit 编程 / 写队列排空轮询上限（轮次）
+const FLASH_PROGRAM_POLL_LIMIT: u32 = 20_000_000;
+/// bank2 基址（Pacer 用 dual-bank：bank2 = 0x0810_0000，扇区 3 = 启动记录）
+const FLASH_BANK2_BASE: usize = 0x0810_0000;
+/// 256-bit 闪存字写粒度（RM0433 4.3.9，H7 单/双 bank 均为 32 字节）
+const FLASH_WRITE_WORD_BYTES: usize = 32;
+
+/// 有界等 BSY 清零：超过 `limit` 轮仍为 1 → false。每 64K 轮喂一次狗
+/// （IWDG 未启动时写 KR 无副作用；已启动时擦除期靠 iwdg_slow 放宽）。
+unsafe fn flash_wait_bsy_clear(bank: &pac::flash::BANK, limit: u32) -> bool {
+    let mut n = limit;
+    while bank.sr.read().bsy().bit() {
+        if n == 0 {
+            return false;
+        }
+        n -= 1;
+        if n & 0xFFFF == 0 {
+            iwdg_feed();
+        }
+    }
+    true
+}
+
+/// 清全部错误标志（与 HAL clear_error_flags 同字段，写 1 清）
+unsafe fn flash_hw_clear_errors(bank: &pac::flash::BANK) {
+    bank.sr.modify(|_, w| {
+        w.pgserr()
+            .set_bit()
+            .wrperr()
+            .set_bit()
+            .strberr()
+            .set_bit()
+            .incerr()
+            .set_bit()
+            .operr()
+            .set_bit()
+            .rdperr()
+            .set_bit()
+            .rdserr()
+            .set_bit()
+            .dbeccerr()
+            .set_bit()
+    });
+}
+
+/// 任一 Flash 错误标志是否置位（与 HAL Error::read 同字段）
+unsafe fn flash_hw_has_error(bank: &pac::flash::BANK) -> bool {
+    let sr = bank.sr.read();
+    sr.pgserr().bit()
+        || sr.wrperr().bit()
+        || sr.strberr().bit()
+        || sr.incerr().bit()
+        || sr.operr().bit()
+        || sr.rdperr().bit()
+        || sr.rdserr().bit()
+        || sr.dbeccerr().bit()
+}
+
+/// bank2 解锁（KEY1/KEY2 序列）。HAL `unlock()` 里有 `assert!(!lock)`，
+/// debug 构建解锁失败会 panic——这里改成返回 false 由调用方放弃。
+unsafe fn flash_bank2_unlock(bank: &pac::flash::BANK) -> bool {
+    bank.keyr.write(|w| unsafe { w.keyr().bits(0x4567_0123) });
+    bank.keyr.write(|w| unsafe { w.keyr().bits(0xCDEF_89AB) });
+    !bank.cr.read().lock().bit()
+}
+
+/// 有界扇区擦除（bank2）。时序与 HAL `erase_sector` 一致，等待全部带
+/// 超时。返回 true = 擦除完成且无错误标志。
+unsafe fn bootlog_flash_erase(sector: u8) -> bool {
+    let bank = unsafe { &*pac::FLASH::ptr() }.bank2();
+    // 先挡残留/进行中的 BSY（上一操作超时后还没结束）
+    if !flash_wait_bsy_clear(bank, FLASH_PROGRAM_POLL_LIMIT) {
+        return false;
+    }
+    if !flash_bank2_unlock(bank) {
+        bank.cr.modify(|_, w| w.lock().set_bit());
+        return false;
+    }
+    flash_hw_clear_errors(bank);
+    bank.cr.modify(|_, w| unsafe {
+        w.start()
+            .set_bit()
+            .snb()
+            .bits(sector)
+            .ser()
+            .set_bit()
+            .pg()
+            .clear_bit()
+    });
+    let ready = flash_wait_bsy_clear(bank, FLASH_ERASE_POLL_LIMIT);
+    let err = flash_hw_has_error(bank);
+    bank.cr.modify(|_, w| w.lock().set_bit());
+    ready && !err
+}
+
+/// 有界 256-bit 编程（bank2，单条 32B 记录 = 一个闪存字）。时序与 HAL
+/// `program` 一致：PSIZE=256bit → 写 8 个 32 位字 → 等 WBNE/QW → 等
+/// BSY → 查错误标志。`off` 为 bank 内偏移，必须 32 字节对齐。
+unsafe fn bootlog_flash_program(off: usize, rec: &[u8; BOOTLOG_SIZE]) -> bool {
+    if BOOTLOG_SIZE != FLASH_WRITE_WORD_BYTES || off % FLASH_WRITE_WORD_BYTES != 0 {
+        return false;
+    }
+    let bank = unsafe { &*pac::FLASH::ptr() }.bank2();
+    if !flash_wait_bsy_clear(bank, FLASH_PROGRAM_POLL_LIMIT) {
+        return false;
+    }
+    if !flash_bank2_unlock(bank) {
+        bank.cr.modify(|_, w| w.lock().set_bit());
+        return false;
+    }
+    flash_hw_clear_errors(bank);
+    bank.cr.modify(|_, w| unsafe {
+        w.psize()
+            .bits(0b11) // 256-bit 闪存字
+            .ser()
+            .clear_bit()
+            .pg()
+            .set_bit()
+    });
+    // 写 CR 必须落到器件内存之后才能写 Flash（防 ProgrammingSequence）
+    core::sync::atomic::fence(Ordering::SeqCst);
+
+    let ptr = FLASH_BANK2_BASE as *mut u32;
+    let base = off / 4;
+    for i in 0..(FLASH_WRITE_WORD_BYTES / 4) {
+        let j = i * 4;
+        let word = u32::from_le_bytes([rec[j], rec[j + 1], rec[j + 2], rec[j + 3]]);
+        unsafe { core::ptr::write_volatile(ptr.add(base + i), word) };
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+
+    // 写缓冲空（WBNE=0）+ 编程队列空（QW=0），带轮询上限
+    let mut n = FLASH_PROGRAM_POLL_LIMIT;
+    let queue_ok = loop {
+        let sr = bank.sr.read();
+        if !(sr.wbne().bit_is_set() || sr.qw().bit_is_set()) {
+            break true;
+        }
+        if n == 0 {
+            break false;
+        }
+        n -= 1;
+    };
+    bank.cr.modify(|_, w| w.pg().clear_bit());
+    let ready = flash_wait_bsy_clear(bank, FLASH_PROGRAM_POLL_LIMIT);
+    let err = flash_hw_has_error(bank);
+    bank.cr.modify(|_, w| w.lock().set_bit());
+    queue_ok && ready && !err
+}
+
 /// #45：追加写一条启动记录到 bank2 扇区 3。写满整扇区擦除后从头追加
 /// （c-wind #45：不为记一步擦一次扇区）。扇区独立（#39 复位记录在扇区 2），
 /// 擦除无需保住其他记录。flash 句柄现取（steal+split）——调用点：init
 /// 阶段 / panic / HardFault handler；RTIC 单核下不存在并发写（handler
 /// 抢占一切）。失败静默——证据留灯语通路。
+///
+/// #90：擦写走上面的有界版本（bootlog_flash_erase / bootlog_flash_program），
+/// 超时放弃本次记录继续启动，不再走 HAL 的无超时自旋（S0 阶段 IWDG 未启动，
+/// 卡住即永久停板）。
 unsafe fn bootlog_append(rec: &[u8; BOOTLOG_SIZE]) {
     let dp = unsafe { stm32h7xx_hal::pac::Peripherals::steal() };
     let (_bank1, bank2) = dp.FLASH.split();
-    let mut bank = match bank2 {
-        Some(b) => b,
-        None => return, // 单 bank：无法持久化，只留串口/灯语
-    };
+    if bank2.is_none() {
+        return; // 单 bank：无法持久化，只留串口/灯语
+    }
     let mut slot = BOOTLOG_SLOT.load(Ordering::Relaxed) as usize;
     if !bootlog_full(slot) {
         // 目标槽必须是擦除态；否则（上次写失败/撕裂）跳到后面第一个擦除态槽
@@ -456,22 +628,16 @@ unsafe fn bootlog_append(rec: &[u8; BOOTLOG_SIZE]) {
     }
     if bootlog_full(slot) {
         iwdg_slow();
-        let r = {
-            let mut un = bank.unlocked();
-            un.erase_sector(BOOTLOG_SECTOR)
-        };
+        let ok = unsafe { bootlog_flash_erase(BOOTLOG_SECTOR) };
         iwdg_restore();
-        if r.is_err() {
+        if !ok {
             return;
         }
         slot = 0;
     }
     iwdg_feed();
     let off = BOOT_BANK2_OFF + BOOTLOG_BASE_OFF + slot * BOOTLOG_SIZE;
-    let ok = {
-        let mut un = bank.unlocked();
-        un.program(off, rec.iter()).is_ok()
-    };
+    let ok = unsafe { bootlog_flash_program(off, rec) };
     iwdg_feed();
     if ok {
         BOOTLOG_SLOT.store((slot + 1) as u16, Ordering::Relaxed);
