@@ -725,10 +725,6 @@ mod tests {
             self.core.borrow_mut().set_motion(motion, dx, dy, squal);
         }
 
-        fn set_reg(&self, reg: u8, val: u8) {
-            self.core.borrow_mut().regs.insert(reg, val);
-        }
-
         fn fail_next(&self) {
             self.core.borrow_mut().fail_next.set(true);
         }
