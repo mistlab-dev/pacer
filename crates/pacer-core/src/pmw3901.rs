@@ -341,18 +341,18 @@ impl<S: SpiDev> Pmw3901<S> {
     /// 单字节写事务的两步之一：地址（CS 低 + 地址|写标志）
     fn write_addr(&mut self, reg: u8) -> Result<(), PmwError> {
         self.spi.cs_low();
-        self.spi.xfer(reg | WRITE_FLAG).map_err(|_| PmwError::Bus)
+        self.spi.xfer(reg | WRITE_FLAG).map(|_| ()).map_err(|_| PmwError::Bus)
     }
     /// 单字节写事务的第二步：数据（CS 高）
     fn write_data(&mut self, val: u8) -> Result<(), PmwError> {
-        let r = self.spi.xfer(val).map_err(|_| PmwError::Bus);
+        let r = self.spi.xfer(val).map(|_| ()).map_err(|_| PmwError::Bus);
         self.spi.cs_high();
         r
     }
     /// 单字节读事务的第一步：地址（CS 低 + 地址，无写标志）
     fn read_addr(&mut self, reg: u8) -> Result<(), PmwError> {
         self.spi.cs_low();
-        self.spi.xfer(reg).map_err(|_| PmwError::Bus)
+        self.spi.xfer(reg).map(|_| ()).map_err(|_| PmwError::Bus)
     }
     /// 单字节读事务的第二步：数据（CS 高）
     fn read_data(&mut self) -> Result<u8, PmwError> {
