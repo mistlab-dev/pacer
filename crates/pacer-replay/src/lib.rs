@@ -5,7 +5,6 @@
 
 use pacer_core::dbg_frame::{preview_mix, PdbgFrame};
 use pacer_core::imu_types::{ImuSample, Vec3};
-use pacer_core::mixer::Mixer;
 use pacer_core::quad_mixer::QuadMixer;
 
 pub const DEFAULT_SEGMENTS: &str = "0.5-2,4-37,40.5-42.1";

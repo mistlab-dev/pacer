@@ -30,7 +30,6 @@ const BOOTLOG_VERSION: u8 = 1;
 
 /// 记录类型
 pub const KIND_STAGE_ENTER: u8 = 1;
-pub const KIND_STAGE_DONE: u8 = 2;
 pub const KIND_PANIC: u8 = 3;
 pub const KIND_HARDFAULT: u8 = 4;
 /// 启动外设自检失败（产品审查 2026-12-21）：data[0]=外设 ID

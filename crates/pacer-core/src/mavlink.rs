@@ -150,32 +150,16 @@ impl SysStatusFields {
     }
 }
 
-/// 遥测流调度：按 hz 决定本拍发哪些消息
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TelemSchedule {
-    pub heartbeat_enabled: bool,
-    pub attitude_enabled: bool,
-    pub sys_status_enabled: bool,
-}
-
 /// hz 档位：心跳恒 1Hz；attitude/sys_status 随 telem_hz
-/// 返回 (schedule, heartbeat_due, att_due)
+/// 返回 (heartbeat_due, att_due)
 /// `ticks_since_last`: 距上次遥测节拍经过的控制拍数
-pub fn schedule(telem_hz: u8, control_hz: u32, elapsed_ticks: u32) -> (TelemSchedule, bool, bool) {
+pub fn schedule(telem_hz: u8, control_hz: u32, elapsed_ticks: u32) -> (bool, bool) {
     // 心跳 1Hz
     let hb_due = elapsed_ticks >= control_hz;
     // attitude/sys_status 节拍
     let interval = (control_hz / (telem_hz as u32).max(1)).max(1);
     let att_due = elapsed_ticks >= interval;
-    (
-        TelemSchedule {
-            heartbeat_enabled: true,
-            attitude_enabled: true,
-            sys_status_enabled: true,
-        },
-        hb_due,
-        att_due,
-    )
+    (hb_due, att_due)
 }
 
 #[cfg(test)]
@@ -278,27 +262,27 @@ mod tests {
 
     #[test]
     fn schedule_1hz() {
-        let (_, hb_due, att_due) = schedule(1, 400, 0);
+        let (hb_due, att_due) = schedule(1, 400, 0);
         assert!(!hb_due && !att_due);
-        let (_, hb_due, att_due) = schedule(1, 400, 399);
+        let (hb_due, att_due) = schedule(1, 400, 399);
         assert!(!hb_due && !att_due);
-        let (_, hb_due, att_due) = schedule(1, 400, 400);
+        let (hb_due, att_due) = schedule(1, 400, 400);
         assert!(hb_due && att_due);
     }
 
     #[test]
     fn schedule_10hz() {
         // att 40 拍一次，hb 400 拍一次
-        let (_, hb_due, att_due) = schedule(10, 400, 40);
+        let (hb_due, att_due) = schedule(10, 400, 40);
         assert!(!hb_due && att_due);
-        let (_, hb_due, att_due) = schedule(10, 400, 400);
+        let (hb_due, att_due) = schedule(10, 400, 400);
         assert!(hb_due && att_due);
     }
 
     #[test]
     fn schedule_zero_hz_guard() {
         // hz=0 不 panic（除零防护），退化为 1Hz
-        let (_, hb_due, att_due) = schedule(0, 400, 400);
+        let (hb_due, att_due) = schedule(0, 400, 400);
         assert!(hb_due && att_due);
     }
 }

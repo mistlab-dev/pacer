@@ -53,7 +53,7 @@ pub struct Plant {
     pub dist_pitch: f32,
     /// 电机实际推力（一阶滞后后的值）。#35：按上限 6 定长，四旋翼
     /// 动力学只看前 4 路。
-    pub motors: [f32; pacer_core::mixer::MOTOR_CH_MAX],
+    pub motors: [f32; pacer_core::QUAD_NUM_MOTORS],
     /// 外部竖直加速度（m/s²）—— 阵风、被人托一把，靠加速度计能看见
     pub dist_az: f32,
     /// 临时诊断（跑完删）：置 true 时 IMU 噪声为零
@@ -199,7 +199,7 @@ impl Plant {
     }
 
     /// 走一步：输入归一化推力（#35：切片式输入，四旋翼用前 4 路）
-    pub fn step(&mut self, motors: &[f32; pacer_core::mixer::MOTOR_CH_MAX], dt: f32) {
+    pub fn step(&mut self, motors: &[f32; pacer_core::QUAD_NUM_MOTORS], dt: f32) {
         /* 电机推力一阶滞后：没有这一步，控制输出会变成继电器式抖振 */
         let k = (dt / MOTOR_TAU).min(1.0);
         for i in 0..4 {

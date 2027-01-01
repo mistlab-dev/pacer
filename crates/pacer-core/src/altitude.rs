@@ -107,42 +107,23 @@ impl AltitudeEstimator {
         up - G
     }
 
-    /// 推进一拍
-    ///
-    /// * `tof_mm` —— 本拍测距，`None` 表示没读到
-    /// * `a_vert` —— 竖直线加速度（用 [`vertical_accel`] 算）
-    pub fn update(&mut self, tof_mm: Option<u16>, a_vert: f32, dt: f32) {
-        self.update_impl(tof_mm, None, false, a_vert, dt);
-    }
-
     /// #78：带气压源的推进一拍。
     ///
-    /// * `tof_mm` —— 同 [`update`]
+    /// * `tof_mm` —— 本拍测距，`None` 表示没读到
     /// * `baro_asl_m` —— 本拍气压的 ISA 绝对高度（m，由边界过滤后的
     ///   气压 Pa 经 `baro_boundary::altitude_from_pressure` 换算；None =
     ///   未装/无新数据/不健康/过期，边界已挡下，不假装有读数）
     /// * `grounded` —— 机体在地面静止（未解锁/已解锁未起飞）：基准
     ///   气压只在此状态锚定
-    /// * `a_vert` —— 同 [`update`]
+    /// * `a_vert` —— 竖直线加速度（用 [`vertical_accel`] 算）
     ///
     /// 优先级（#78 正文）：低空且 ToF 有效优先 ToF；ToF 超量程或失效
     /// 时切气压（地面锚定的基准气压即两源口径的"对齐偏移"——气压
     /// 零点对齐到地面；切换沿估计高度经 K_Z 有限增益收敛，无跳变）；
     /// ToF 恢复后同样平滑切回。全部高度源失效时 valid=false（控制层
     /// 按既有口径退悬停油门，不降落）。不供气压（None）时行为与
-    /// [`update`] 逐位一致。
+    /// 既有 ToF-only 路径逐位一致。
     pub fn update_baro(
-        &mut self,
-        tof_mm: Option<u16>,
-        baro_asl_m: Option<f32>,
-        grounded: bool,
-        a_vert: f32,
-        dt: f32,
-    ) {
-        self.update_impl(tof_mm, baro_asl_m, grounded, a_vert, dt);
-    }
-
-    fn update_impl(
         &mut self,
         tof_mm: Option<u16>,
         baro_asl_m: Option<f32>,
@@ -440,8 +421,6 @@ pub struct BlindVz {
     a_lpf: f32,
     /// 低通是否已初始化（首帧锚定，防从 0 爬）
     lpf_init: bool,
-    /// 低通系数（临时诊断可配，跑完删回 const；默认 0.04）
-    pub beta: f32,
     /// 锚定后 raw 直积窗剩余拍数（起飞/交接锚点后动态大、低通滞后
     /// 会造成 τ·Δa 的积分损失——实测起飞 ramp 损失 0.12m/s 永久
     /// 污染盲 vz。锚定后 2s 内 β=1 直积（2s 随机游走 σ=0.0035m/s
@@ -453,8 +432,7 @@ pub struct BlindVz {
 /// 截止）：螺旋桨振动远高于此被压掉，机体竖直动态（<2Hz）保留。
 /// β 越小积分随机游走越慢（σ_vz ≈ σ_a·√(dt/β) 有界），但相位滞后
 /// 越大——伺服增益必须与之匹配。
-/// 临时诊断（跑完删）：β 提为字段级可配（默认 0.04 不变），供实验 bin 切换
-pub const BLIND_A_LPF_BETA_DEFAULT: f32 = 0.04;
+const BLIND_A_LPF_BETA_DEFAULT: f32 = 0.04;
 /// 盲 vz 限幅（m/s）：积分漂移的最终防线。真实等待期 vz 不会超过
 /// 巡航爬升量级（<3 m/s），估计值超限即认为漂移失控。
 const BLIND_VZ_LIMIT: f32 = 4.0;
@@ -468,16 +446,13 @@ impl BlindVz {
     /// 低通先行：原始 a_vert 每拍 ±0.05 m/s² 噪声直通积分 = 随机游走
     /// 无界；低通后噪声被压掉，随机游走有界。
     pub fn update(&mut self, a_vert: f32, dt: f32) {
-        // 刹停段（raw 直积）不加限幅：真实刹车减速度可达 2g（>8m/s²），
-        // 限幅会把盲积分少算一截（实测低估 0.06m/s），限幅只在大噪声
-        // 低通模式下防毛刺。
-        let lim = if self.beta >= 1.0 { 4.0 * A_VERT_LIMIT } else { A_VERT_LIMIT };
-        let a = clampf(a_vert, -lim, lim);
+        // a_vert 限幅：振动毛刺直通积分会把盲 vz 打飞，限幅防毛刺。
+        let a = clampf(a_vert, -A_VERT_LIMIT, A_VERT_LIMIT);
         if !self.lpf_init {
             self.a_lpf = a;
             self.lpf_init = true;
         } else {
-            let beta = if self.fast_ticks > 0 { 1.0 } else { self.beta };
+            let beta = if self.fast_ticks > 0 { 1.0 } else { BLIND_A_LPF_BETA_DEFAULT };
             self.a_lpf += (a - self.a_lpf) * beta;
         }
         if self.fast_ticks > 0 {
@@ -509,7 +484,7 @@ impl BlindVz {
 
 impl Default for BlindVz {
     fn default() -> Self {
-        BlindVz { vz: 0.0, a_lpf: 0.0, lpf_init: false, beta: BLIND_A_LPF_BETA_DEFAULT, fast_ticks: 0 }
+        BlindVz { vz: 0.0, a_lpf: 0.0, lpf_init: false, fast_ticks: 0 }
     }
 }
 
@@ -519,7 +494,7 @@ mod tests {
 
     fn feed(e: &mut AltitudeEstimator, tof_mm: Option<u16>, a: f32, ticks: u32) {
         for _ in 0..ticks {
-            e.update(tof_mm, a, 0.0025);
+            e.update_baro(tof_mm, None, false, a, 0.0025);
         }
     }
 
@@ -560,7 +535,7 @@ mod tests {
         feed(&mut e, Some(1000), 0.0, 40);
         // 持续 1 m/s² 上加速 → 速度应该涨起来，高度也被 ToF 拉住
         for _ in 0..400 {
-            e.update(Some(((e.z) * 1000.0) as u16), 1.0, 0.0025);
+            e.update_baro(Some(((e.z) * 1000.0) as u16), None, false, 1.0, 0.0025);
         }
         assert!(e.vz > 0.3, "速度应积起来，实际 {}", e.vz);
     }
@@ -611,7 +586,7 @@ mod tests {
             let a = (thr - 0.62) * 2.0 * G;
             vz += a * dt;
             z += vz * dt;
-            e.update(Some((z * 1000.0) as u16), 0.0, dt);
+            e.update_baro(Some((z * 1000.0) as u16), None, false, 0.0, dt);
         }
         assert!((z - 1.5).abs() < 0.06, "应稳定在 1.5m，实际 {}", z);
         assert!(vz.abs() < 0.15, "末速度应接近 0，实际 {}", vz);
@@ -656,7 +631,7 @@ mod tests {
         // 失效后衰减与积分平衡：稳态 vz ≈ a·tau = 2×0.5 = 1.0（有界），
         // 没有衰减的话 2.5s 会积到 ~4.9。
         for _ in 0..800 {
-            e.update(None, 2.0, 0.0025); // 2s，失效（>0.3s）后衰减
+            e.update_baro(None, None, false, 2.0, 0.0025); // 2s，失效（>0.3s）后衰减
         }
         assert!(
             e.vz < 2.0 * VZ_DECAY_TAU_S + 0.3,
@@ -674,7 +649,7 @@ mod tests {
         let mut e = AltitudeEstimator::new();
         feed(&mut e, Some(1000), 0.0, 40);
         for _ in 0..400 {
-            e.update(Some(((e.z) * 1000.0) as u16), 2.0, 0.0025);
+            e.update_baro(Some(((e.z) * 1000.0) as u16), None, false, 2.0, 0.0025);
         }
         assert!(e.vz > 0.4, "正常 2 m/s² 不应被限幅影响，实际 vz={}", e.vz);
     }
@@ -861,14 +836,14 @@ mod tests {
         let mut e = AltitudeEstimator::new();
         let dt = 0.0025;
         // ToF 锁高 1m 后撤读数，喂气压=None：估计应失效（现网语义）
-        e.update(Some(1000), 0.0, dt);
+        e.update_baro(Some(1000), None, false, 0.0, dt);
         assert!(e.initialized && e.valid);
         for _ in 0..200 {
             e.update_baro(None, None, false, 0.0, dt);
         }
         assert!(!e.valid, "不供气压时 ToF 超时应照旧判失效");
         // 20m 截断保留：盲积分推高后截在 20
-        e.update(Some(1000), 0.0, dt);
+        e.update_baro(Some(1000), None, false, 0.0, dt);
         for _ in 0..4000 {
             e.update_baro(None, None, false, 8.0, dt);
         }

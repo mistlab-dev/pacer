@@ -1,6 +1,6 @@
-//! 姿态滤波器 — Madgwick + 互补滤波
+//! 姿态滤波器 — Madgwick 梯度下降 + 误差状态 Kalman（ESKF）
 //!
-//! Madgwick 梯度下降姿态估计 (加速度 + 磁力计) 或一阶互补滤波。
+//! Madgwick 梯度下降姿态估计 (加速度 + 磁力计) 或 ESKF 误差状态滤波。
 
 use crate::imu_types::{Attitude, ImuSample, Vec3};
 use crate::mag_quality::{MagQuality, MagQualityConfig, MagStatus};
@@ -12,7 +12,6 @@ const G_STD: f32 = 9.80665;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterType {
     Madgwick,
-    Complementary,
     /// 误差状态 Kalman 滤波（ESKF/MEKF 风格）：
     /// 名义姿态四元数 + 6 维误差状态（姿态误差 3 + 陀螺 bias 误差 3）。
     /// 与 Madgwick 的核心差别：陀螺 bias 由 KF 在飞行中持续估计，
@@ -25,8 +24,6 @@ pub struct FilterConfig {
     pub kind: FilterType,
     /// Madgwick beta (C 默认 0.1)
     pub beta: f32,
-    /// 互补滤波 alpha (C 默认 0.98)
-    pub alpha: f32,
     /// 自适应 beta 开关：按加速度模偏离 1g 的程度压低 beta。
     /// 加速度模 ≠ 1g 意味着机体在加速（线加速度/离心），此时加速度计给出的
     /// "重力方向"是假的，修正只会把噪声喂进姿态——应更信陀螺仪。
@@ -69,12 +66,6 @@ pub struct FilterConfig {
     /// Kalman：磁航向-陀螺一致性门限（度，陀螺积分航向 vs 磁航向）。
     /// 超过则本拍丢磁；<=0 关闭。0 = 旧实现行为（无慢拖防线）。
     pub kf_mag_gyro_drift_deg: f32,
-    /// （已废弃，不再生效）对齐期间磁航向漂移中止门限（度）。
-    /// 首帧取反回放实测：对齐窗口内磁航向不会回到原锁存目标 8° 以内，
-    /// 漂移暂停会把对齐卡住整段飞行——已移除漂移暂停，始终朝原锁存
-    /// 目标对齐，仅偏离超过 30°（KF_MAG_RELATCH_DEG）才重新锁存。
-    /// 字段保留以兼容现有构造点，读取无效果。
-    pub kf_mag_align_drift_deg: f32,
     /// 磁注入单拍限幅（rad）；<=0 关闭（旧实现为 0.3 rad/拍，默认保持）。
     pub kf_mag_inject_max_rad: f32,
     /// 磁航向-陀螺转速一致性门限（°/s）：窗口（0.25s）磁航向变化率与
@@ -110,7 +101,6 @@ impl Default for FilterConfig {
         FilterConfig {
             kind: FilterType::Madgwick,
             beta: 0.1,
-            alpha: 0.98,
             adaptive_beta: true,
             gyro_bias_adapt: true,
             accel_lpf_hz: 25.0,
@@ -138,8 +128,6 @@ impl Default for FilterConfig {
             kf_mag_rate_gate_dps: 8.0,
             // 陀螺积分航向 vs 磁航向分歧门限 25°（已锚定后）；<=0 关闭
             kf_mag_gyro_drift_deg: 25.0,
-            // （已废弃，不再生效）对齐漂移中止门限——已移除漂移暂停逻辑
-            kf_mag_align_drift_deg: 8.0,
             kf_mag_inject_max_rad: 0.3,
         }
     }
@@ -152,10 +140,6 @@ pub struct Filter {
     att: Attitude,
     /// Madgwick 四元数 q = {w, x, y, z}
     q: [f32; 4],
-    /// 互补滤波上一帧角度
-    comp_roll: f32,
-    comp_pitch: f32,
-    comp_yaw: f32,
     /// 加速度计 LPF 状态（世界无关，直接在机体系逐轴滤）
     acc_lpf: Vec3,
     /// LPF 是否已用第一帧初始化（避免首帧从 0 爬升）
@@ -422,9 +406,6 @@ impl Filter {
             cfg,
             att: Attitude::default(),
             q: [1.0, 0.0, 0.0, 0.0],
-            comp_roll: 0.0,
-            comp_pitch: 0.0,
-            comp_yaw: 0.0,
             acc_lpf: Vec3::ZERO,
             acc_lpf_init: false,
             gyro_bias: Vec3::ZERO,
@@ -459,9 +440,6 @@ impl Filter {
     /// 对应 C `filter_reset`
     pub fn reset(&mut self) {
         self.q = [1.0, 0.0, 0.0, 0.0];
-        self.comp_roll = 0.0;
-        self.comp_pitch = 0.0;
-        self.comp_yaw = 0.0;
         self.acc_lpf = Vec3::ZERO;
         self.acc_lpf_init = false;
         self.gyro_bias = Vec3::ZERO;
@@ -506,7 +484,7 @@ impl Filter {
         let s_filt = ImuSample { accel: self.acc_lpf, ..*sample };
 
         /* 陀螺残余 bias 在线估计：静止时慢速 EMA，动时冻结。
-         * 仅 Madgwick / Complementary 路线使用——Kalman 路线的 bias 由
+         * 仅 Madgwick 路线使用——Kalman 路线的 bias 由
          * kalman_update 内的误差状态持续估计（不依赖静止窗口），若 EMA
          * 同时运行会把 gyro_bias 吸向原始读数、与 KF 扣除叠加成双计。
          * 主静止判据用"扣除当前估计后的残差"逐轴判断：
@@ -577,7 +555,6 @@ impl Filter {
 
         match self.cfg.kind {
             FilterType::Madgwick => self.madgwick_update(&s_final, dt),
-            FilterType::Complementary => self.complementary_update(&s_final, dt),
             FilterType::Kalman => self.kalman_update(&s_final, dt),
         }
     }
@@ -647,7 +624,7 @@ impl Filter {
 
     /// 预置陀螺残余 bias 种子（dps）。对应固件"flash bias 持久化"场景：
     /// 上电把上次标定值种进来，在线估计只追温度漂移的慢残余。
-    /// Madgwick/Complementary：不改变估计逻辑本身（后续 EMA 照常迭代）。
+    /// Madgwick：不改变估计逻辑本身（后续 EMA 照常迭代）。
     /// Kalman：同时给 bias 协方差一个小的先验不确定性（种子值可信），
     /// KF 在此基础上继续收敛。
     pub fn set_gyro_bias_seed(&mut self, bias_dps: Vec3) {
@@ -748,9 +725,6 @@ impl Filter {
 
         let self_q = Self::quat_from_rpy_deg(roll, pitch, yaw);
         self.q = self_q;
-        self.comp_roll = roll;
-        self.comp_pitch = pitch;
-        self.comp_yaw = yaw;
         self.att = Attitude { roll, pitch, yaw };
 
         /* Kalman：初始化姿态误差协方差（roll/pitch 已被 accel 观测锚定，
@@ -922,28 +896,6 @@ impl Filter {
         let cosy = 1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3]);
         self.att.yaw = rad2deg(atan2f(siny, cosy));
 
-        self.att
-    }
-
-    /// 一阶互补滤波 (alpha 越大越信任陀螺仪, 典型 0.96~0.99)
-    fn complementary_update(&mut self, s: &ImuSample, dt: f32) -> Attitude {
-        let acc_roll = rad2deg(atan2f(s.accel.y, s.accel.z));
-        let acc_pitch = rad2deg(atan2f(
-            -s.accel.x,
-            sqrtf(s.accel.y * s.accel.y + s.accel.z * s.accel.z),
-        ));
-
-        let a = self.cfg.alpha;
-
-        self.comp_roll = a * (self.comp_roll + s.gyro.x * dt) + (1.0 - a) * acc_roll;
-        self.comp_pitch = a * (self.comp_pitch + s.gyro.y * dt) + (1.0 - a) * acc_pitch;
-        self.comp_yaw += s.gyro.z * dt; /* 无修正, 会漂移 */
-
-        self.att = Attitude {
-            roll: self.comp_roll,
-            pitch: self.comp_pitch,
-            yaw: self.comp_yaw,
-        };
         self.att
     }
 
@@ -1529,7 +1481,6 @@ impl Filter {
                         // 拍尾统一由 self.q 重算 att；本拍不走磁观测，
                         // 不更新局部 w/x/y/z（否则 -D warnings 报 never read）
                         self.q = q_new;
-                        self.comp_yaw = yaw_new;
                     }
                 } // 非降权：if self.mag_degraded else 结束
                 }
@@ -1813,33 +1764,6 @@ mod tests {
                 is_roll
             );
         }
-    }
-
-    /// 恒定角速度积分: 100°/s 绕 roll 转 1s → roll ≈ 100° (修正前的短期行为)
-    #[test]
-    fn complementary_rate_tracking() {
-        let mut f = Filter::new(FilterConfig {
-            kind: FilterType::Complementary,
-            beta: 0.1,
-            alpha: 0.98,
-            ..FilterConfig::default()
-        });
-        let dt = 1.0 / 400.0;
-        let mut s = ImuSample {
-            accel: crate::imu_types::Vec3::new(0.0, 0.0, 9.80665),
-            gyro: crate::imu_types::Vec3::new(100.0, 0.0, 0.0),
-            mag: crate::imu_types::Vec3::ZERO,
-            temperature: 25.0,
-            timestamp_us: 0,
-        };
-        let mut att = Attitude::default();
-        for i in 0..400 {
-            s.timestamp_us = i * 2500;
-            att = f.update(&s, dt);
-        }
-        // 陀螺仪积分主导短期行为；但加速度计每帧向 0° 回拉 2%（alpha=0.98, 400 帧）
-        // 稳态 ≈ 100°/s*dt/(1-alpha) = 12.5°，且滞后于纯积分 → 只断言方向与量级
-        assert!(att.roll > 5.0, "roll too small: {}", att.roll);
     }
 
     /// 回归测试 (对照 C 版 fix/filter-normalize PR #3):
