@@ -203,7 +203,7 @@ const RST_SECTOR_DUAL: u8 = 2;
  * 复位后 RCC 默认：SYSCLK=HSI 64M，APB2 div=1 → PCLK2=64M。此处只用
  * 裸寄存器 bring-up 最小输出通路，不等 PLL/GPIO/其他外设：
  *   1) RCC.RSR 手写分类本次复位原因（存 static，后段不再调 hal 读 RSR）；
- *   2) PE1 灯最小 bring-up——串口之前灯就要可用（#45：串口 0 字节时看灯）；
+ *   2) PG7 灯最小 bring-up——串口之前灯就要可用（#45：串口 0 字节时看灯）；
  *   3) 读 bank2 扇区 3 上次启动记录 + bank2 扇区 2 #39 复位记录
  *      （Flash 内存映射直读，无需任何时钟配置）；
  *   4) USART1 最小 bring-up（BRR 按当前 SWS 实际时钟算，自适应 HSI/PLL）
@@ -269,27 +269,27 @@ unsafe fn early_read_reset_code() -> u8 {
     }
 }
 
-/// PE1 最小 bring-up（RCC.AHB4ENR + MODER 输出），复位后任何时刻可调。
-/// 复位后 GPIO MODER 全 1（analog），PE1 改 output 并拉低（灭）。
-unsafe fn early_pe1_init() {
+/// PG7 最小 bring-up（RCC.AHB4ENR + MODER 输出），复位后任何时刻可调。
+/// 复位后 GPIO MODER 全 1（analog），PG7 改 output 并拉低（灭）。
+unsafe fn early_pg7_init() {
     let rcc = &*pac::RCC::ptr();
-    rcc.ahb4enr.modify(|_, w| w.gpioeen().set_bit());
+    rcc.ahb4enr.modify(|_, w| w.gpiogen().set_bit());
     cortex_m::asm::dsb();
-    let gpioe = &*pac::GPIOE::ptr();
-    gpioe
+    let gpiog = &*pac::GPIOG::ptr();
+    gpiog
         .moder
-        .modify(|r, w| w.bits((r.bits() & !(0b11 << 2)) | (0b01 << 2)));
-    gpioe.bsrr.write(|w| w.br1().set_bit()); // 灭
+        .modify(|r, w| w.bits((r.bits() & !(0b11 << 14)) | (0b01 << 14)));
+    gpiog.bsrr.write(|w| w.br7().set_bit()); // 灭
 }
 
 fn early_led(on: bool) {
     unsafe {
-        let gpioe = &*pac::GPIOE::ptr();
-        gpioe.bsrr.write(|w| {
+        let gpiog = &*pac::GPIOG::ptr();
+        gpiog.bsrr.write(|w| {
             if on {
-                w.bs1().set_bit()
+                w.bs7().set_bit()
             } else {
-                w.br1().set_bit()
+                w.br7().set_bit()
             }
         });
     }
@@ -618,7 +618,7 @@ unsafe fn bootlog_append(rec: &[u8; BOOTLOG_SIZE]) {
 /// （0 字节停住/故障停机）由 boot_led_fault_loop 承担。
 /// 0 字节路径：每次启动早期（串口可能没出来）闪一次上次停住的阶段——
 /// 启动循环卡在同一阶段时，每次复位都重复同样的闪烁（c-wind #45：
-/// 串口一直是 0 字节时，看 PE1 的闪烁次数表示停在哪一步）。
+/// 串口一直是 0 字节时，看 PG7 的闪烁次数表示停在哪一步）。
 fn boot_led_show(stage: u8, fault: bool) {
     if fault {
         // 故障节奏：80ms 亮/80ms 灭 ×2 + 400ms 停
@@ -719,7 +719,7 @@ fn stage_enter(stage: u8, rst_code: u8) {
 /// ③ 四路电机保持停转——本函数在 init 中调用，PWM 要么还没配（S9
 ///    前）要么停在 1000us idle（S9 后），RTIC 控制环尚未启动，没有
 ///    任何路径会推油门；④ 停机等待并持续喂狗（不触发看门狗复位，
-///    避免反复复位把失败记录冲掉），PE1 故障灯语持续可观察等地面介入。
+///    避免反复复位把失败记录冲掉），PG7 故障灯语持续可观察等地面介入。
 fn boot_fail_wait(periph: u8, stage: u8, reason_code: u8, detail: &str) -> ! {
     iwdg_feed();
     BOOT_STAGE.store(stage, Ordering::Relaxed);
@@ -874,7 +874,7 @@ const LSI_RDY_WAIT_LOOPS: u32 = 6_000_000;
 /// 循环（~100ms @HSI）远大于此。
 const IWDG_SR_WAIT_LOOPS: u32 = 6_000_000;
 
-/// 启动 IWDG（500ms）。启动后关不掉。启动点在首行日志 + PE1 灯语
+/// 启动 IWDG（500ms）。启动后关不掉。启动点在首行日志 + PG7 灯语
 /// 之后、电源/时钟初始化之前（产品审查 2026-12-21，改回 cd99729
 /// 之前的位置）：IWDG 由独立 LSI 驱动（RM0433 45.1），写 0xCCCC 时
 /// 硬件强制打开 LSI（RM0433 8.5.2），不需要先完成 PLL/时钟树初始化
@@ -950,7 +950,7 @@ fn i2c_bus_free_timeout() -> bool {
     true
 }
 
-/* ---- 电池 ADC：寄存器级驱动（PA5/ADC1_IN5）----
+/* ---- 电池 ADC：寄存器级驱动（PB1/ADC1_IN5）----
  * 产品审查 2026-12-21 二审第 4 项：HAL 的 Adc::adc1()（power_up 等
  * LDORDY / calibrate 等 ADCAL / enable 等 ADRDY，adc.rs:677/739）和
  * OneShot::read（内部 block! 无限自旋）都是无超时阻塞——硬件异常时
@@ -1038,7 +1038,7 @@ impl BatAdc {
         Ok(())
     }
 
-    /// 启动一次转换（PA5=ADC1_IN5）
+    /// 启动一次转换（PB1=ADC1_IN5）
     fn start_conversion() {
         let adc1 = unsafe { &*pac::ADC1::ptr() };
         adc1.cr.modify(|_, w| w.adstart().set_bit());
@@ -1840,7 +1840,7 @@ mod app {
     // ---- 控制任务独占的状态 (单任务, 无需锁) ----
     #[local]
     struct Local {
-        led: PE1<Output<PushPull>>,
+        led: PG7<Output<PushPull>>,
         cli_tx: UartTxQueue,
         cli_rx: Rx<USART1>,
         remote_rx: Rx<USART3>,
@@ -1951,12 +1951,12 @@ mod app {
     let mut cp = ctx.core;
 
     /* ---- #45 早期启动观测（先于一切时钟/外设初始化）----
-     * 复位后立即（HSI 64M 默认时钟，寄存器级）：读复位原因 → PE1 灯 →
+     * 复位后立即（HSI 64M 默认时钟，寄存器级）：读复位原因 → PG7 灯 →
      * 读上次启动/复位记录 → USART1 打首行 + 回放上次停住点。IWDG 在
      * 首行发出后才启动（首行前启动=早期卡住会在任何输出前被复位）。 */
     let rst_code = unsafe { early_read_reset_code() };
     RST_CODE_NOW.store(rst_code, Ordering::Relaxed);
-    unsafe { early_pe1_init() };
+    unsafe { early_pg7_init() };
     // 上次启动记录（#45）与 #39 复位记录：Flash 内存映射直读
     let (prev_bootlog, bootlog_next) = unsafe { bootlog_scan_flash() };
     let rst_prev_rec_early: Option<(u8, bool)> = unsafe {
@@ -2068,7 +2068,7 @@ mod app {
     }
     // 本次首停阶段记录（S0）落盘；此后每阶段进入各写一条
     stage_enter(0, rst_code);
-    // #45 灯语：每次启动早期用 PE1 闪一轮上次停住的阶段（fault 记录用
+    // #45 灯语：每次启动早期用 PG7 闪一轮上次停住的阶段（fault 记录用
     // 故障节奏）——串口正常时这是无害的补充信息；串口 0 字节时这是
     // 唯一可见的"停在哪一步"（启动循环卡在同一阶段会重复同样闪烁）。
     // 在 IWDG 启动之前闪，不受 500ms 看门狗约束。
@@ -2086,7 +2086,7 @@ mod app {
     let rst_was_abnormal = matches!(rst_code, RST_CODE_IWDG | RST_CODE_WWDG);
 
     // ---- IWDG 启动（产品审查 2026-12-21 改回此处）----
-    // 首行日志 + PE1 灯语已发完、电源/时钟还没动。IWDG 由独立 LSI
+    // 首行日志 + PG7 灯语已发完、电源/时钟还没动。IWDG 由独立 LSI
     // 驱动（RM0433 45.1），写 0xCCCC 时硬件强制打开 LSI（RM0433
     // 8.5.2，LSI 启动最长 ~130µs），不需要先完成 PLL/时钟树初始化。
     // 放回时钟配置之前：电源/时钟配置这一段卡死同样受 500ms 看门狗
@@ -2171,9 +2171,10 @@ mod app {
     let gpiod = dp.GPIOD.split(ccdr.peripheral.GPIOD);
     let gpioa = dp.GPIOA.split(ccdr.peripheral.GPIOA);
     let gpioe = dp.GPIOE.split(ccdr.peripheral.GPIOE);
+    let gpiog = dp.GPIOG.split(ccdr.peripheral.GPIOG);
 
-    // LED: PE1（早期已配置过，这里取正式句柄交给 RTIC 状态灯）
-    let mut led = gpioe.pe1.into_push_pull_output();
+    // LED: PG7（早期已配置过，这里取正式句柄交给 RTIC 状态灯）
+    let mut led = gpiog.pg7.into_push_pull_output();
     led.set_low();
     early_line!("S3 done: GPIO\r\n");
 
@@ -2184,7 +2185,7 @@ mod app {
     let rx1 = gpioa.pa10.into_alternate::<7>();
     // 自检：USART1 初始化失败不再 panic（产品审查 2026-12-21）——
     // 打出串口名 + 失败原因，写 Flash 记录，停机等待并喂狗。
-    // 若调试串口本身坏了，early_uart_write 静默返回，Flash+PE1 灯语兜底。
+    // 若调试串口本身坏了，early_uart_write 静默返回，Flash+PG7 灯语兜底。
     let usart1: Serial<_> = match dp
         .USART1
         .serial(
@@ -2396,11 +2397,7 @@ mod app {
     // 确认**——常量值只是占位，不构成定型依据。
     #[cfg(feature = "flow_pmw3901")]
     let flow_diag: FlowDiag = {
-        BOOT_STAGE.store(18, Ordering::Relaxed);
-        {
-            let rec = bootlog_encode(KIND_STAGE_ENTER, 18, rst_code, 0, &[0; 12]);
-            unsafe { bootlog_append(&rec) };
-        }
+        stage_enter(18, rst_code);
         cli_tx.write_blocking("S13 enter: PMW3901\r\n");
         // SPI1 @ MODE3（Bitcraze SPISettings(4MHz, MSBFIRST, SPI_MODE3)）；
         // 引脚占位：SCK=PB3 MISO=PB4 MOSI=PB5（AF5）CS=PE2（软件）——
@@ -2734,10 +2731,11 @@ mod app {
     // ---- ADC1 电池 ---- (S10)
     stage_enter(10, rst_code);
     cli_tx.write_blocking("S10 enter: ADC1 battery\r\n");
-    // PA5 保持模拟输入态（引脚配置一次即可；采样走 BatAdc 寄存器级
-    // 静态函数，句柄不需要进 Local——原来 bat_pin 传进控制拍是为
-    // OneShot::read 的类型参数，现在已无必要）。
-    let _ = gpioa.pa5.into_analog();
+    // PB1 保持模拟输入态（U9-26；板载无分压网络，需外部按
+    // pacer-core battery.rs 的 R1=33k/R2=10k 分压后接入，ADC 脚不得
+    // 直连电池；采样走 BatAdc 寄存器级静态函数，句柄不需要进 Local——
+    // 原来 bat_pin 传进控制拍是为 OneShot::read 的类型参数，现在已无必要）。
+    let _ = gpiob.pb1.into_analog();
     // ADC 内核时钟默认 mux=PLL2P，但本工程未使能 PLL2_P；切到 PER(HSI)。
     unsafe {
         (*pac::RCC::ptr())

@@ -14,8 +14,9 @@ Rust 编写的四旋翼飞控固件：算法层抽成 no_std 纯逻辑库 `pacer
 | ESC | TIM1 四通道 50 Hz，1000–2000 μs：CH1 FL/PA8、CH2 FR/PE11、CH3 RL/PE13、CH4 RR/PE14 |
 | 遥控 | USART3 PD8/PD9 @ 115200（19 B 帧，`0xAA55`） |
 | 调试 / CLI | USART1 PA9/PA10 @ 115200（板载 CH347 UART0；#53 起默认输出 20Hz `$PDBG` 调试帧） |
-| 电池 | ADC1 PA5，3S LiPo，10 Hz 采样 + 8 点滑动平均 |
-| LED / 看门狗 | PE1；IWDG 500 ms |
+| 电池 | ADC1 PB1（ADC1_INP5），3S LiPo，10 Hz 采样 + 8 点滑动平均；板载无分压网络，需外部 33 kΩ/10 kΩ 分压 |
+| LED / 看门狗 | PG7；IWDG 500 ms |
+| 光流（可选） | PMW3901，SPI1 PB3/PB4/PB5 + 软件 CS PE2；仅 `flow_pmw3901` feature 启用，引脚为占位值，上板前确认 |
 
 ## 分层
 
