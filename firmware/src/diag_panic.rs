@@ -178,8 +178,8 @@ fn main() -> ! {
     ch_rr.enable();
     uart.puts("DIAG STAGE 4: TIM1 PWM OK\r\n");
 
-    // ---- Stage 5: ADC1 PA5 (mirror main.rs init 451-460) ----
-    let _bat_pin = gpioa.pa5.into_analog();
+    // ---- Stage 5: ADC1 PB1/ADC1_IN5 (mirror main.rs init) ----
+    let _bat_pin = gpiob.pb1.into_analog();
     let mut delay = Delay::new(cp.SYST, ccdr.clocks);
     let adc_cal = dp.ADC1.adc(
         ccdr.clocks.per_ck().unwrap_or(Hertz::MHz(25)),

@@ -166,13 +166,14 @@ fn main() -> ! {
         .modify(|_, w| w.dbg_iwdg1().set_bit());
     uart.puts("STAGE0: DWT+DBGMCU OK\r\n");
 
-    // STAGE-gpio: 拆分 GPIOB/D/E，LED PE1 拉低（main.rs init 437-444）
+    // STAGE-gpio: 拆分 GPIOB/D/E/G，LED PG7 拉低（main.rs init）
     let gpiob = dp.GPIOB.split(ccdr.peripheral.GPIOB);
     let gpiod = dp.GPIOD.split(ccdr.peripheral.GPIOD);
     let gpioe = dp.GPIOE.split(ccdr.peripheral.GPIOE);
-    let mut led = gpioe.pe1.into_push_pull_output();
+    let gpiog = dp.GPIOG.split(ccdr.peripheral.GPIOG);
+    let mut led = gpiog.pg7.into_push_pull_output();
     led.set_low();
-    uart.puts("STAGE-gpio: GPIO B/D/E + LED OK\r\n");
+    uart.puts("STAGE-gpio: GPIO B/D/E/G + LED OK\r\n");
 
     // STAGE1: USART3 PD8/PD9 @115200（main.rs init 466-477）
     let tx3 = gpiod.pd8.into_alternate::<7>();
@@ -216,8 +217,8 @@ fn main() -> ! {
     ch_rr.enable();
     uart.puts("STAGE4: TIM1 PWM OK\r\n");
 
-    // STAGE5: ADC1 PA5（main.rs init 551-560）
-    let _bat_pin = gpioa.pa5.into_analog();
+    // STAGE5: ADC1 PB1/ADC1_IN5（main.rs init）
+    let _bat_pin = gpiob.pb1.into_analog();
     let mut delay = Delay::new(cp.SYST, ccdr.clocks);
     // ADC 内核时钟默认 mux=PLL2P，本工程未使能 PLL2_P；切到 PER(HSI)，
     // 否则 HAL 在内核时钟检查 pll2_p_ck().expect 处 panic（adc.rs:401）。
