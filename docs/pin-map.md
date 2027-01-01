@@ -3,7 +3,7 @@
 依据：
 - `LXB743ZI-P1原理图.pdf`（核心板版本 V2.0）：U9、U10 两组 2×30 2.54 mm 排针逐脚定义，板载外设网络，H1 烧录排针。
 - `STM32H743ZI_datasheet.pdf`（DS12110 Rev 11）Table 10 引脚复用功能表、引脚定义表（ADC 通道）。
-- `firmware/src/main.rs` 当前实际初始化代码。
+- 当前 master `3eb0bd3c` 上的 `firmware/src/main.rs` 实际初始化代码，包括默认关闭的 `flow_pmw3901` feature。
 
 ---
 
@@ -36,6 +36,10 @@
 | PE13 | U9-40 | TIM1_CH3 | AF1 | ESC 3（RL） |
 | PE14 | U9-41 | TIM1_CH4 | AF1 | ESC 4（RR） |
 | PB1 | U9-26 | 电池电压采样 | 模拟输入（ADC1_INP5），GPIOB | `battery.rs` 按 R上=33kΩ / R下=10kΩ（分压比 0.2326）换算；**板载没有分压网络**，需外部加分压后再接入，ADC 脚不得直连电池 |
+| PB3 | U10-27 | PMW3901 SPI1_SCK | AF5 | 仅 `flow_pmw3901` feature 启用；当前为占位引脚，上板前确认 |
+| PB4 | U10-28 | PMW3901 SPI1_MISO | AF5 | 仅 `flow_pmw3901` feature 启用；当前为占位引脚，上板前确认 |
+| PB5 | U10-25 | PMW3901 SPI1_MOSI | AF5 | 仅 `flow_pmw3901` feature 启用；当前为占位引脚，上板前确认 |
+| PE2 | U10-20 | PMW3901 片选 CS | GPIO 推挽输出 | 软件 CS，默认拉高；仅 `flow_pmw3901` feature 启用 |
 | PA13 | H1（不在 U9/U10 排针上） | SWDIO | 调试保留 | 应用代码不重配 |
 | PA14 | H1（不在 U9/U10 排针上） | SWCLK | 调试保留 | 应用代码不重配 |
 
@@ -107,10 +111,10 @@
 | 42 | PB11 | 空闲 | I2C2_SDA(AF4) 可作备选；USART3_RX(alt) 因 USART3 已用 PD8/PD9 不可再作独立串口 |
 | 43 | PE15 | 空闲 | — |
 | 44 | PB10 | 空闲 | I2C2_SCL(AF4) 可作备选；USART3_TX(alt) 因 USART3 已用 PD8/PD9 不可再作独立串口 |
-| 45 | PB14 | **预留** | 光流 SPI2_MISO，AF5 |
-| 46 | PB13 | **预留** | 光流 SPI2_SCK，AF5 |
-| 47 | PB12 | **预留** | 光流 SPI2 软件片选 CS（GPIO 输出；SPI2_NSS AF5 可选） |
-| 48 | PB15 | **预留** | 光流 SPI2_MOSI，AF5 |
+| 45 | PB14 | **预留** | 备用 SPI2_MISO，AF5 |
+| 46 | PB13 | **预留** | 备用 SPI2_SCK，AF5 |
+| 47 | PB12 | **预留** | 备用 SPI2 软件片选 CS（GPIO 输出；SPI2_NSS AF5 可选） |
+| 48 | PB15 | **预留** | 备用 SPI2_MOSI，AF5 |
 | 49 | PD8 | **固件占用** | USART3_TX，AF7，遥控/无线 |
 | 50 | PD9 | **固件占用** | USART3_RX，AF7，遥控/无线 |
 | 51 | PD10 | 空闲 | — |
@@ -149,15 +153,15 @@
 | 17 | PE3 | 空闲 | — |
 | 18 | PE4 | 板载 | 摄像头 FPC `DCMI_D4` |
 | 19 | PB8 | 空闲 | I2C1_SCL(U10)/I2C4_SCL(AF6)/UART4_RX(AF8) 备选，未分配 |
-| 20 | PE2 | 空闲 | SPI4_SCK(AF5)，但 SPI4 不完整，不能单独组成 SPI |
-| 21 | PE0 | **预留** | 备用 SPI1 软件片选 CS（GPIO 输出；UART8_RX AF8 备选未用） |
+| 20 | PE2 | **固件占用** | PMW3901 软件 CS（GPIO 输出）；仅 `flow_pmw3901` feature 启用 |
+| 21 | PE0 | 空闲 | UART8_RX(AF8) 备选，未分配 |
 | 22 | PB9 | 空闲 | I2C1_SDA/I2C4_SDA/UART4_TX 备选，未分配 |
 | 23 | PB7 | **固件占用** | I2C1_SDA，AF4 开漏，IMU/ToF |
 | 24 | PE1 | 空闲 | UART8_TX(AF8) 备选，未分配 |
-| 25 | PB5 | **预留** | 备用 SPI1_MOSI，AF5 |
+| 25 | PB5 | **固件占用** | PMW3901 SPI1_MOSI，AF5；仅 `flow_pmw3901` feature 启用 |
 | 26 | PB6 | **固件占用** | I2C1_SCL，AF4 开漏，IMU/ToF |
-| 27 | PB3 | **预留** | 备用 SPI1_SCK，AF5（复位默认 JTDO，使用前须配置为 AF5 且保持 SWD-only 调试） |
-| 28 | PB4 | **预留** | 备用 SPI1_MISO，AF5（复位默认 NJTRST，使用前须配置为 AF5 且保持 SWD-only 调试） |
+| 27 | PB3 | **固件占用** | PMW3901 SPI1_SCK，AF5；仅 `flow_pmw3901` feature 启用 |
+| 28 | PB4 | **固件占用** | PMW3901 SPI1_MISO，AF5；仅 `flow_pmw3901` feature 启用 |
 | 29 | PG14 | 板载 | LCD FPC `SPI6_MOSI` |
 | 30 | PG15 | 板载 | LCD FPC `LCD_DC` |
 | 31 | PG12 | 板载 | LCD FPC `LCD_BL` |
@@ -193,7 +197,7 @@
 
 ---
 
-## 6. 建议预留模块引脚（按实际排针位置重新规划）
+## 6. 建议预留模块引脚（按实际排针位置规划）
 
 | 模块 | 功能信号 | 引脚 | U9/U10 实际位置 | 外设 / 模式 | 备注 |
 |---|---|---|---|---|---|
@@ -202,34 +206,31 @@
 | | PPS（可选） | PD7 | U10-35 | GPIO 输入，EXTI7 | 与 GPS 同区域；不用可悬空 |
 | **气压计** | SCL | PF1 | U10-9 | I2C2_SCL，AF4 | U10 右端（靠近 Type-C/SWD 侧），第 4–5 列 |
 | | SDA | PF0 | U10-8 | I2C2_SDA，AF4 | 独立 I2C2，避开 IMU/ToF 的 I2C1；地址 0x76/0x77 不冲突 |
-| **光流（SPI2）** | SCK | PB13 | U9-46 | SPI2_SCK，AF5 | U9 中左段第 23–24 列，4 个连续脚位块（45–48） |
+| **备用 SPI（SPI2）** | SCK | PB13 | U9-46 | SPI2_SCK，AF5 | U9 中左段第 23–24 列，4 个连续脚位块（45–48） |
 | | MISO | PB14 | U9-45 | SPI2_MISO，AF5 | 同上 |
 | | MOSI | PB15 | U9-48 | SPI2_MOSI，AF5 | 同上 |
-| | 片选 CS | PB12 | U9-47 | GPIO 推挽输出（软件 CS；SPI2_NSS AF5 备用） | 上电默认拉高；紧邻 USART3 PD8/PD9（U9-49/50），电气不冲突 |
+| | 片选 CS | PB12 | U9-47 | GPIO 推挽输出（软件 CS；SPI2_NSS AF5 可选） | 这是备用 SPI，不是 PMW3901 光流引脚；光流当前使用 SPI1 |
 | **备用串口 1（UART4）** | TX | PA0 | U9-10 | UART4_TX，AF8 | U9 右端第 5 列，干净独立区域 |
 | | RX | PA1 | U9-9 | UART4_RX，AF8 | 与 TX 同一列上下排列 |
 | **备用串口 2（UART7）** | TX | PE8 | U9-35 | UART7_TX，AF7 | U9 中左段第 17–18 列 |
 | | RX | PE7 | U9-33 | UART7_RX，AF7 | 紧邻 ESC 的 PE11（U9-38），接线时与 ESC 线束分开走 |
 | **备用 I2C（I2C4）** | SCL | PD12 | U9-59 | I2C4_SCL，AF4 | U9 最左端第 30 列（TF/摄像头端角落），被 QSPI flash 引脚隔开 |
 | | SDA | PD13 | U9-60 | I2C4_SDA，AF4 | 与 SCL 同列 |
-| **备用 SPI（SPI1）** | SCK | PB3 | U10-27 | SPI1_SCK，AF5 | U10 中右段第 13–14 列；复位默认 JTDO |
-| | MISO | PB4 | U10-28 | SPI1_MISO，AF5 | 复位默认 NJTRST |
-| | MOSI | PB5 | U10-25 | SPI1_MOSI，AF5 | 与 I2C1_SCL(PB6/U10-26) 同处一个 2×2 排针小区块，插线时注意避让 IMU 线束 |
-| | 片选 CS | PE0 | U10-21 | GPIO 推挽输出（软件 CS） | 也可选 PA15(U10-44, SPI1_NSS AF5)，但与 GPS 区更近，不推荐 |
 
 ### 6.1 分布与间距说明
 
-- 7 组模块分布在两组排针、6 个不同区域：
-  - **U9（上边缘）**：UART4（右端第 5 列）→ UART7（中左第 17–18 列）→ 光流 SPI2（中左第 23–24 列）→ I2C4（最左端第 30 列）。
-  - **U10（下边缘）**：气压计 I2C2（右端第 4–5 列）→ 备用 SPI1（中右第 11–14 列）→ GPS USART2（中左第 18–19 列）。
-- U9 上相邻两组预留模块之间至少隔 4 列（约 12.7 mm 排针边距，中心距约 15 mm）；U10 上气压计与备用 SPI1、备用 SPI1 与 GPS 中心距均约 15 mm，中间隔着 LCD/摄像头专用列（第 15–17 列）。
-- 所有预留脚均避开：当前固件 14 个引脚、板载 USB/LED/W25Q64/TF/LCD/摄像头 FPC 全部网络、电源/地/VREF/VBAT，以及 H1 排针信号。
+- 6 组预留模块分布在两组排针、6 个不同区域：
+  - **U9（上边缘）**：UART4（右端第 5 列）→ UART7（中左第 17–18 列）→ 备用 SPI2（中左第 23–24 列）→ I2C4（最左端第 30 列）。
+  - **U10（下边缘）**：气压计 I2C2（右端第 4–5 列）→ GPS USART2（中左第 18–19 列）。
+- U10 上 PMW3901 光流当前占用 PB3/PB4/PB5/PE2（第 10、13–14、20 脚附近），因此 SPI1 不再作为备用 SPI 分配；备用 SPI 改到 U9 的 SPI2 脚位。
+- U9 上相邻两组预留模块之间至少隔 4 列（约 12.7 mm 排针边距，中心距约 15 mm）；U10 上气压计与 GPS 中心距约 15 mm，中间隔着 LCD/摄像头专用列。
+- 所有预留脚均避开：当前固件占用引脚、板载 USB/LED/W25Q64/TF/LCD/摄像头 FPC 全部网络、电源/地/VREF/VBAT，以及 H1 排针信号。
 
 ### 6.2 使用预留接口时的硬件注意
 
 - **I2C2（气压计）与 I2C4（备用）需要外部 4.7 kΩ 上拉电阻到 3.3 V**（原理图未给这两组预留脚画上拉）。
-- **光流模块供电请用 3.3 V**（核心板排针 +5V 为 5 V，注意模块电平是否兼容 3.3 V）。
-- **SPI1 的 PB3/PB4** 复位默认是 JTDO/NJTRST（AF0）；启用为 AF5 后调试口只剩 PA13/PA14 两线 SWD，烧录方式保持 SWD。
+- **PMW3901 光流模块供电请用 3.3 V**（核心板排针 +5V 为 5 V，注意模块电平是否兼容 3.3 V）。
+- **PMW3901 的 PB3/PB4** 复位默认是 JTDO/NJTRST（AF0）；启用为 AF5 后调试口只剩 PA13/PA14 两线 SWD，烧录方式保持 SWD。
 - 同一外设的备用引脚不能同时启用：例如 UART4 选了 PA0/PA1 后，PD0/PD1（U10-46/43）不能再作为第二个 UART4；USART3 已用 PD8/PD9 后，PB10/PB11 不能再作独立串口。
 - PC2_C/PC3_C（U9-15/16）是带 `_C` 的直接模拟脚，未作为数字 IO 分配。
 
@@ -242,11 +243,11 @@
 | USART6 | TX：PG14(U10-29，LCD SPI6_MOSI)、PC6(U10-51，摄像头 D0)；RX：PG9(U10-36，摄像头 VSYNC)、PC7(U10-52，摄像头 D1) | 全部被板载外设占用，**无法分配**（旧表 “PG14/PG9 作备用串口 1” 无效，已废弃） |
 | LPUART1 | TX/RX 仅 PA9/PA10（USART1 已用）与 PB6/PB7（I2C1 已用） | 无空闲脚组，**不可用** |
 | I2C3 | SCL：PA8(U10-47，ESC 1 TIM1_CH1) / PH7（未引出到排针）；SDA：PC9(U10-50，TF D1) / PH8（未引出） | 无空闲脚组，**不可用** |
-| SPI4 | 仅 SCK 有 PE12(U9-39)、PE2(U10-20) 空闲；MISO（PE13/PE5）、MOSI（PE14/PE6）、NSS（PE11/PE4）均被 ESC 或摄像头占用 | 缺少 MISO/MOSI/NSS，**不能组成完整 SPI** |
+| SPI4 | SCK 仅剩 PE12(U9-39) 空闲；PE2(U10-20) 已被 PMW3901 CS 占用；MISO（PE13/PE5）、MOSI（PE14/PE6）、NSS（PE11/PE4）均被 ESC 或摄像头占用 | 缺少 MISO/MOSI/NSS，**不能组成完整 SPI** |
 | SPI5 | SCK=PF7、MISO=PF8、NSS=PF6 全被板载 W25Q64（OCTOSPIM/QUADSPI）占用；仅 MOSI=PF11 空闲 | **不可用**（旧表 “PF7/PF8/PF9 作光流 SPI5” 与 W25Q64 冲突，已废弃） |
-| SPI6 | 板载 LCD 使用 PG13(SCK)/PG14(MOSI)/PG8(NSS)；备用脚 PB3/PB4/PB5/PA15 与预留 SPI1 完全共用脚位 | 不能与 LCD 同时使用，也不能作为额外独立 SPI；已让给 SPI1 |
+| SPI6 | 板载 LCD 使用 PG13(SCK)/PG14(MOSI)/PG8(NSS)；备用脚 PB3/PB4/PB5/PA15 与 SPI1 共用脚位 | 不能与 LCD 同时使用，也不能作为额外独立 SPI；SPI1 脚位已由 PMW3901 占用 |
 | SPI3 | 可用脚 PB3/PB4/PB5/PA15 与 SPI1 完全相同（仅 AF 编号不同：AF6/AF7） | 只能与 SPI1 二选一，不能提供额外总线 |
-| USART1 / USART3 的备用脚 | PB14/PB15（USART1 AF4）、PB10/PB11（USART3 AF7 alt）虽空闲，但外设实例已被调试串口/遥控串口占用 | 不能构成新的独立串口；PB14/PB15 已用于光流 SPI2，PB10/PB11 仅保留作 I2C2 备选 |
+| USART1 / USART3 的备用脚 | PB14/PB15（USART1 AF4）、PB10/PB11（USART3 AF7 alt）虽空闲，但外设实例已被调试串口/遥控串口占用 | 不能构成新的独立串口；PB14/PB15 已用于备用 SPI2，PB10/PB11 仅保留作 I2C2 备选 |
 
 ---
 
@@ -264,7 +265,7 @@
 
 ## 9. 冲突检查结论
 
-1. 当前固件实际使用：PG7、PA9/PA10、PD8/PD9、PB6/PB7、PA8、PE11/PE13/PE14、PB1，加上 SWD 的 PA13/PA14，无彼此重复占用，且不再落在 USB、W25Q64、TF、LCD、摄像头 FPC 网络上。
-2. 7 组预留模块均为 STM32H743ZIT6 数据手册中明确标注的复用功能，且与固件占用、板载外设零重叠；同一外设实例不重复分配。
+1. 当前固件实际使用：PG7、PA9/PA10、PD8/PD9、PB6/PB7、PA8、PE11/PE13/PE14、PB1，以及 `flow_pmw3901` 下的 PB3/PB4/PB5/PE2，加上 SWD 的 PA13/PA14，无彼此重复占用，且不再落在 USB、W25Q64、TF、LCD、摄像头 FPC 网络上。
+2. 6 组预留模块均为 STM32H743ZIT6 数据手册中明确标注的复用功能，且与固件占用、板载外设零重叠；同一外设实例不重复分配。
 3. 无法安全分配的 USART6、LPUART1、I2C3、SPI4、SPI5 已明确标注，不再沿用旧表中的错误分配。
-4. 固件构建验证：`cargo build -p pacer-firmware --release --target thumbv7em-none-eabihf` 与附加 `--features tof_vl53l1x` 两种配置均编译通过。
+4. 固件构建验证：默认配置、`tof_vl53l1x` 配置与 `flow_pmw3901` 配置均已编译通过。
