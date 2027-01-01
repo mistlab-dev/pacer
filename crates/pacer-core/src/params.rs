@@ -206,31 +206,38 @@ impl Params {
         }
     }
 
+    /// 遍历 GAIN_MAP 逐项取值并写进本表；`value_for` 返回 None 表示该项跳过。
+    /// `set` 的拒绝结果一律忽略（各入口的来源都被视为必然在区间内）。
+    fn apply_gains<F>(&mut self, mut value_for: F)
+    where
+        F: FnMut(usize, crate::cli::Axis, bool, crate::cli::PidParam) -> Option<f32>,
+    {
+        for (idx, axis, rate_mode, param) in GAIN_MAP {
+            if let Some(v) = value_for(idx, axis, rate_mode, param) {
+                let _ = self.set(idx, v);
+            }
+        }
+    }
+
     /// #25（c-wind 二审）：把 15 个增益项 set 成默认值（其余项不动）。
     /// `reset` 落盘时用——非增益项（hover_thr 等）保留已保存值。
     pub fn reset_gains_to_defaults(&mut self) {
         let d = Self::defaults();
-        for (idx, ..) in GAIN_MAP {
-            if let Some(v) = d.get(idx) {
-                let _ = self.set(idx, v);
-            }
-        }
+        self.apply_gains(|idx, _, _, _| d.get(idx));
     }
 
     /// #25（c-wind 二审）：从控制器现值把 15 个增益项抄进表里
     /// （其余项不动）。`set pid` 落盘时用——增益=内存现值，
     /// 非增益项保留已保存值。
     pub fn copy_gains_from_attitude(&mut self, ac: &crate::attitude::AttitudeCtrl) {
-        for (idx, axis, rate_mode, param) in GAIN_MAP {
-            if let Some((kp, ki, kd)) = ac.rate_gains(axis, rate_mode) {
-                let v = match param {
-                    crate::cli::PidParam::Kp => kp,
-                    crate::cli::PidParam::Ki => ki,
-                    crate::cli::PidParam::Kd => kd,
-                };
-                let _ = self.set(idx, v); // 控制器现值必然在区间内
-            }
-        }
+        self.apply_gains(|_, axis, rate_mode, param| {
+            let (kp, ki, kd) = ac.rate_gains(axis, rate_mode)?;
+            Some(match param {
+                crate::cli::PidParam::Kp => kp,
+                crate::cli::PidParam::Ki => ki,
+                crate::cli::PidParam::Kd => kd,
+            })
+        });
     }
 
     /// Flash 工作任务用：从另一张表把 15 个增益项抄进本表
@@ -238,17 +245,13 @@ impl Params {
     /// 请求 payload（Params 表），worker 落盘时以已保存记录为基底、
     /// 覆盖这份增益快照——中断与 worker 解耦，worker 不需要碰控制器。
     pub fn copy_gains_from(&mut self, src: &Params) {
-        for (idx, ..) in GAIN_MAP {
-            if let Some(v) = src.get(idx) {
-                let _ = self.set(idx, v); // 快照来自合法表，必然在区间内
-            }
-        }
+        self.apply_gains(|idx, _, _, _| src.get(idx));
     }
 
     /// #25/#43：把悬停油门（thr.hover）写进混控器。
     /// `config set hover_thr` 落盘与上电载入持久化记录后调用——
     /// 只改混控器不落盘（旧实现）会在下次上电回到默认值。
-    pub fn apply_hover(&self, mixer: &mut impl crate::mixer::Mixer) {
+    pub fn apply_hover(&self, mixer: &mut crate::quad_mixer::QuadMixer) {
         if let Some(v) = self.get(IDX_HOVER_THROTTLE) {
             mixer.set_hover_throttle(v);
         }
@@ -265,23 +268,6 @@ impl Params {
             .iter()
             .find(|(_, a, rm, p)| *a == axis && *rm == rate_mode && *p == param)
             .map(|(idx, _, _, _)| *idx)
-    }
-
-    /// #25：从当前控制器增益读回一份 Params（其余项取默认值），
-    /// 使 `set pid` 走参数表时不会把别的轴意外改回默认。
-    pub fn from_attitude(ac: &crate::attitude::AttitudeCtrl) -> Self {
-        let mut p = Self::defaults();
-        for (idx, axis, rate_mode, param) in GAIN_MAP {
-            if let Some((kp, ki, kd)) = ac.rate_gains(axis, rate_mode) {
-                let v = match param {
-                    crate::cli::PidParam::Kp => kp,
-                    crate::cli::PidParam::Ki => ki,
-                    crate::cli::PidParam::Kd => kd,
-                };
-                let _ = p.set(idx, v); // 控制器现值必然在区间内
-            }
-        }
-        p
     }
 
     /// 序列化：magic(4) + version(1) + count(1) + reserved(2) + 24×f32(96) + crc32(4)

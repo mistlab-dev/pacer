@@ -42,25 +42,12 @@ pub enum PosSourceKind {
     Flow,
 }
 
-/// 仲裁配置
-#[derive(Debug, Clone, Copy)]
-pub struct FlowGpsArbiterConfig {
-    /// 源切换冷却时长（s）。活跃源失效后至少等此时长才允许切到另一
-    /// 源（与 pos_boundary Unhealthy/超时语义同量级；禁止 Fresh 直换）。
-    pub switch_cooldown_s: f32,
-    /// 活跃源失效判定窗（s）：活跃源超过此时长无 Fresh 输出即判失效
-    /// （进入冷却）。与 PosHealthConfig::max_age_s 同量级。
-    pub active_lost_s: f32,
-}
-
-impl Default for FlowGpsArbiterConfig {
-    fn default() -> Self {
-        FlowGpsArbiterConfig {
-            switch_cooldown_s: crate::config::CFG_FLOW_GPS_SWITCH_COOLDOWN_S,
-            active_lost_s: 1.0,
-        }
-    }
-}
+/// 源切换冷却时长（s）：活跃源失效后至少等此时长才允许切到另一源
+/// （与 pos_boundary Unhealthy/超时语义同量级；禁止 Fresh 直换）。
+const SWITCH_COOLDOWN_S: f32 = crate::config::CFG_FLOW_GPS_SWITCH_COOLDOWN_S;
+/// 活跃源失效判定窗（s）：活跃源超过此时长无 Fresh 输出即判失效
+/// （进入冷却）。与 PosHealthConfig::max_age_s 同量级。
+const ACTIVE_LOST_S: f32 = 1.0;
 
 /// 光流 / GPS 位置源仲裁器
 ///
@@ -69,7 +56,6 @@ impl Default for FlowGpsArbiterConfig {
 /// None 语义一致），返回本拍应交给控制器的位置（活跃源的数据）。
 #[derive(Debug, Clone, Copy)]
 pub struct FlowGpsArbiter {
-    cfg: FlowGpsArbiterConfig,
     /// 当前活跃源
     active: PosSourceKind,
     /// 活跃源最近一次 Fresh 的时刻（μs）
@@ -78,23 +64,15 @@ pub struct FlowGpsArbiter {
     cooldown_start_us: Option<u64>,
     /// 本拍是否发生了源切换（诊断/上层重置定点目标用）
     switched_this_tick: bool,
-    /// 切换后的新活跃源（诊断可见；未切换时与 active 相同）
-    last_switch_from: Option<PosSourceKind>,
 }
 
 impl FlowGpsArbiter {
     pub fn new() -> Self {
-        Self::with_config(FlowGpsArbiterConfig::default())
-    }
-
-    pub fn with_config(cfg: FlowGpsArbiterConfig) -> Self {
         FlowGpsArbiter {
-            cfg,
             active: PosSourceKind::None,
             active_fresh_us: None,
             cooldown_start_us: None,
             switched_this_tick: false,
-            last_switch_from: None,
         }
     }
 
@@ -102,18 +80,9 @@ impl FlowGpsArbiter {
         self.active
     }
 
-    pub fn config(&self) -> &FlowGpsArbiterConfig {
-        &self.cfg
-    }
-
     /// 本拍是否发生源切换（上层据此重置定点目标为新源当前位置）
     pub fn switched_this_tick(&self) -> bool {
         self.switched_this_tick
-    }
-
-    /// 上一次切换的（旧源 → 新源）记录（诊断可见）
-    pub fn last_switch(&self) -> Option<PosSourceKind> {
-        self.last_switch_from
     }
 
     /// 每拍仲裁。
@@ -126,7 +95,7 @@ impl FlowGpsArbiter {
     /// 1. 无活跃源：任一源 Fresh → 直接建立（GPS 优先；初始建立/
     ///    全失效恢复不算「切换」，无需冷却）；
     /// 2. 活跃源 Fresh → 直接输出（稳定性优先，绝不切换）；
-    /// 3. 活跃源 None/失效（超 active_lost_s 无 Fresh）→ 进入冷却；
+    /// 3. 活跃源 None/失效（超 ACTIVE_LOST_S 无 Fresh）→ 进入冷却；
     /// 4. 冷却期内：不切换（即使另一源 Fresh）——输出 None（上层
     ///    定点按既有语义断开交回手动）；
     /// 5. 冷却期满：另一源 Fresh → 切换（switched_this_tick=true）；
@@ -138,8 +107,8 @@ impl FlowGpsArbiter {
         now_us: u64,
     ) -> (Option<PosVel>, PosSourceKind) {
         self.switched_this_tick = false;
-        let cooldown_us = (self.cfg.switch_cooldown_s * 1_000_000.0) as u64;
-        let lost_us = (self.cfg.active_lost_s * 1_000_000.0) as u64;
+        let cooldown_us = (SWITCH_COOLDOWN_S * 1_000_000.0) as u64;
+        let lost_us = (ACTIVE_LOST_S * 1_000_000.0) as u64;
 
         // 0. 无活跃源：任一源 Fresh → 直接建立（初始建立/全失效恢复
         //    不算「切换」，无需冷却——冷却只约束两个已建立源之间的
@@ -198,7 +167,6 @@ impl FlowGpsArbiter {
 
         // 4. 冷却期满：另一源 Fresh → 切换；否则清活跃源
         if let Some(pv) = other {
-            let from = self.active;
             self.active = match self.active {
                 PosSourceKind::Gps => PosSourceKind::Flow,
                 PosSourceKind::Flow => PosSourceKind::Gps,
@@ -206,7 +174,6 @@ impl FlowGpsArbiter {
             };
             if self.active != PosSourceKind::None {
                 self.switched_this_tick = true;
-                self.last_switch_from = Some(from);
                 self.active_fresh_us = Some(now_us);
                 self.cooldown_start_us = None;
                 return (Some(pv), self.active);
@@ -217,14 +184,6 @@ impl FlowGpsArbiter {
         self.active_fresh_us = None;
         self.cooldown_start_us = None;
         (None, PosSourceKind::None)
-    }
-
-    /// 上层在切源沿调用：清定点目标（之后 apply_pos_hold_switch 用
-    /// 新源当前位置重锁——目标点=新源当前位置，不跨源换算）。
-    /// 这里只提供语义说明与辅助判定，实际清目标由上层对
-    /// `ControlLoop::pos_hold` 调 `disengage()` 完成。
-    pub fn should_reset_hold_target(&self) -> bool {
-        self.switched_this_tick
     }
 }
 
@@ -275,7 +234,7 @@ mod tests {
     fn switch_requires_cooldown() {
         let mut a = FlowGpsArbiter::new();
         a.update(pv(1.0, 1.0), None, 0);
-        // GPS 失效 1.1s（超 active_lost_s），光流同拍 Fresh
+        // GPS 失效 1.1s（超失效判定窗），光流同拍 Fresh
         let t = 1_100_000;
         let (out, act) = a.update(None, pv(100.0, 200.0), t);
         assert_eq!(act, PosSourceKind::Gps, "冷却期内不得切换");
@@ -318,9 +277,9 @@ mod tests {
     }
 
     /// 切换时目标点重置语义：switched_this_tick=true 供上层清定点
-    /// 目标（重锁用新源当前位置）。这里断言标志与诊断记录。
+    /// 目标（重锁用新源当前位置）。
     #[test]
-    fn switch_flag_and_diagnostics() {
+    fn switch_flag() {
         let mut a = FlowGpsArbiter::new();
         a.update(pv(1.0, 1.0), None, 0);
         assert!(!a.switched_this_tick());
@@ -328,8 +287,6 @@ mod tests {
         assert!(!a.switched_this_tick(), "冷却期不切换");
         let _ = a.update(None, pv(100.0, 200.0), 2_100_000);
         assert!(a.switched_this_tick());
-        assert!(a.should_reset_hold_target());
-        assert_eq!(a.last_switch(), Some(PosSourceKind::Gps), "记录旧源");
     }
 
     /// 只有光流：无 GPS 时光流独立建立活跃并持续供数（室内无 GPS
@@ -428,7 +385,7 @@ mod tests {
     fn brief_nonewdata_keeps_active() {
         let mut a = FlowGpsArbiter::new();
         a.update(pv(1.0, 1.0), None, 0);
-        // 宽限期内（< active_lost_s）GPS 无数据：不切换
+        // 宽限期内（< 失效判定窗）GPS 无数据：不切换
         let (out, act) = a.update(None, pv(9.0, 9.0), 500_000);
         assert_eq!(act, PosSourceKind::Gps, "宽限期内保持活跃源");
         assert!(out.is_none());

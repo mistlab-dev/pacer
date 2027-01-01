@@ -15,8 +15,7 @@ use crate::altitude::{AltitudeEstimator, AltitudeHold, LAND_TOUCHDOWN_M};
 use crate::imu_types::{Attitude, ImuSample};
 use crate::math_util::clampf;
 use crate::position::{PosHoldCtrl, PosVel};
-use crate::mixer::{Mixer, MOTOR_CH_MAX};
-use crate::quad_mixer::QuadMixer;
+use crate::quad_mixer::{QuadMixer, QUAD_NUM_MOTORS};
 
 /// 连续丢帧超过该数量即判定 IMU 失效（禁止解锁）
 pub const IMU_MISS_LIMIT: u32 = 10;
@@ -51,12 +50,8 @@ pub struct TickInput {
 /// 单拍输出
 #[derive(Debug, Clone, Copy)]
 pub struct TickOutput {
-    /// 电机归一化推力 0.0~1.0。#35：通道数不再写死为 4，数组按
-    /// 上限 6 定长，实际有效通道数见 num_motors（当前四旋翼 = 4，
-    /// 5/6 号通道恒为 0）。
-    pub motors: [f32; MOTOR_CH_MAX],
-    /// 实际有效电机通道数（来自分配层）
-    pub num_motors: usize,
+    /// 电机归一化推力 0.0~1.0，顺序 [FL, FR, RL, RR]。
+    pub motors: [f32; QUAD_NUM_MOTORS],
     pub state: FlightState,
     pub attitude: Attitude,
     /// 本拍产生的状态机事件（解锁/起飞/降落/上锁）
@@ -77,16 +72,11 @@ pub struct TickOutput {
     pub pos_hold_active: bool,
 }
 
-/// 飞控闭环状态
-/// 飞控闭环状态（#35：分配层经泛型 `M: Mixer` 机型解耦——no_std 无
-/// alloc，trait 对象 `Box<dyn Mixer>` 不可用，改用编译期泛型分发，
-/// 行为等价且零堆开销。默认实现 = X 型四旋翼 QuadMixer）。
-pub struct ControlLoop<M: Mixer = QuadMixer> {
+/// 飞控闭环状态（当前唯一机型实现 = X 型四旋翼 QuadMixer）
+pub struct ControlLoop {
     pub filter: Filter,
     pub att_ctrl: AttitudeCtrl,
-    /// #35：分配层按机型无关的 Mixer trait 持有，控制律不依赖四旋翼
-    /// 类型。默认 X 型四旋翼实现（行为与之前一致）。
-    pub mixer: M,
+    pub mixer: QuadMixer,
     pub flight: FlightManager,
     pub battery_filter: BatteryFilter,
     pub battery_v: f32,
@@ -175,21 +165,14 @@ pub struct ControlLoop<M: Mixer = QuadMixer> {
     rth_hover_thr: f32,
 }
 
-impl Default for ControlLoop<QuadMixer> {
+impl Default for ControlLoop {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ControlLoop<QuadMixer> {
-    /// 默认闭环 = X 型四旋翼（兼容旧调用方签名）
+impl ControlLoop {
     pub fn new() -> Self {
-        Self::with_mixer(QuadMixer::default())
-    }
-}
-
-impl<M: Mixer> ControlLoop<M> {
-    pub fn with_mixer(mixer: M) -> Self {
         ControlLoop {
             // 姿态滤波器：ESKF（误差状态 Kalman）。硬件 H7 带 FPU 算力充足，
             // 用户拍板弃 Madgwick 省资源的方案——KF 的 bias 在飞行中持续
@@ -200,7 +183,7 @@ impl<M: Mixer> ControlLoop<M> {
                 ..FilterConfig::default()
             }),
             att_ctrl: AttitudeCtrl::new(),
-            mixer,
+            mixer: QuadMixer::default(),
             flight: FlightManager::new(),
             battery_filter: BatteryFilter::new(),
             battery_v: 0.0,
@@ -445,8 +428,7 @@ impl<M: Mixer> ControlLoop<M> {
 
         /* 5. 姿态控制 + 分配 → 电机推力（#35：控制输出机体指令，
          * 分配层负责电机化） */
-        let mut motors = [0.0f32; MOTOR_CH_MAX];
-        let num_motors = self.mixer.num_channels();
+        let mut motors = [0.0f32; QUAD_NUM_MOTORS];
         let mut alt_hold_active = false;
         let mut pos_hold_active = false;
         // 定高开着但 ToF 失效 → 立刻交回手动，不允许拿旧高度硬撑
@@ -513,7 +495,7 @@ impl<M: Mixer> ControlLoop<M> {
                         out.pitch = clampf(out.pitch - 0.08 * self.last_sample.gyro.y, -1.0, 1.0);
                     }
                 }
-                let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
+                let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
                 motors = m.motor;
             }
             FlightState::Landing => {
@@ -546,7 +528,7 @@ impl<M: Mixer> ControlLoop<M> {
                         } else {
                             self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                             let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                            let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
+                            let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
                             motors = m.motor;
                         }
                     }
@@ -559,7 +541,7 @@ impl<M: Mixer> ControlLoop<M> {
                     let thr = self.flight.landing_step(dt);
                     self.att_ctrl.set_input(thr, 0.0, 0.0, 0.0);
                     let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                    let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
+                    let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
                     motors = m.motor;
                 }
             }
@@ -678,7 +660,7 @@ impl<M: Mixer> ControlLoop<M> {
                         out.pitch = p0 * s;
                     }
                 }
-                let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
+                let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
                 motors = m.motor;
                 /* 返航不可行（无定位）时不发明新动作，继续等待。 */
                 if self.flight.lostlink_timer >= crate::config::CFG_LOSTLINK_WAIT_SEC
@@ -748,7 +730,7 @@ impl<M: Mixer> ControlLoop<M> {
                             0.0,
                         );
                         let out = self.att_ctrl.update(&att, &self.last_sample, dt);
-                        let m = self.mixer.mix(out.throttle, out.roll, out.pitch, out.yaw);
+                        let m = self.mixer.update(out.throttle, out.roll, out.pitch, out.yaw);
                         motors = m.motor;
                     }
                     None => {
@@ -772,12 +754,7 @@ impl<M: Mixer> ControlLoop<M> {
                 self.att_ctrl.set_enabled(true);
             }
             FlightState::Disarmed | FlightState::Emergency => {
-                /* #38：故障动作由机型策略决定。当前四旋翼 = 全停桨
-                 * （StopAllMotors），行为不变；六旋翼等机型可给出
-                 * 不同动作，控制层不再假定全停是唯一结果。 */
-                match self.mixer.fault_action() {
-                    crate::mixer::FaultAction::StopAllMotors => self.mixer.disarm(),
-                }
+                self.mixer.disarm();
                 self.att_ctrl.set_enabled(false);
             }
         }
@@ -812,7 +789,6 @@ impl<M: Mixer> ControlLoop<M> {
 
         TickOutput {
             motors,
-            num_motors,
             state: self.flight.state,
             attitude: att,
             flight_ev,
@@ -1135,7 +1111,7 @@ mod tests {
         );
         assert_eq!(out.state, FlightState::Flying);
         assert_eq!(out.flight_ev, Some(FlightEvent::Takeoff));
-        let thrust = out.motors[..out.num_motors.min(4)].iter().sum::<f32>() / 4.0;
+        let thrust = out.motors.iter().sum::<f32>() / 4.0;
         assert!((thrust - 0.6).abs() < 0.05, "起飞油门 {}", thrust);
 
         // 油门收回空闲位 → 自动降落

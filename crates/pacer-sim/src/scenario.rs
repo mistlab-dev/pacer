@@ -1221,7 +1221,7 @@ impl Rig {
         if !self.seen.contains(&out.state) {
             self.seen.push(out.state);
         }
-        let thrust = out.motors[..out.num_motors.min(4)].iter().sum::<f32>() / 4.0;
+        let thrust = out.motors.iter().sum::<f32>() / 4.0;
         if (self.ctrl.ticks % RECORD_EVERY) == 0 {
             let rc_fresh = self.rc_freshness.fresh_at((self.t * 1000.0) as u32);
             self.frames.push(Frame {
@@ -3482,7 +3482,7 @@ pub fn mixer_desat_high_throttle() -> Report {
         }
         // 倾斜保护停桨：上一拍还在转、本拍全停
         if prev_motors[..4].iter().any(|&v| v > 0.0)
-            && out.motors[..out.num_motors.min(4)].iter().all(|&v| v == 0.0)
+            && out.motors.iter().all(|&v| v == 0.0)
         {
             tilt_stop = true;
         }
@@ -3505,7 +3505,7 @@ pub fn mixer_desat_high_throttle() -> Report {
             tilt_stop = true;
         }
         if prev_motors[..4].iter().any(|&v| v > 0.0)
-            && out.motors[..out.num_motors.min(4)].iter().all(|&v| v == 0.0)
+            && out.motors.iter().all(|&v| v == 0.0)
         {
             tilt_stop = true;
         }

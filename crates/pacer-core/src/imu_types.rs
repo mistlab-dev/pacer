@@ -35,21 +35,3 @@ pub struct ImuSample {
     pub timestamp_us: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ImuConfig {
-    pub i2c_addr: u8,
-    pub sample_rate_hz: u16,
-    pub accel_range_g: i32,
-    pub gyro_range_dps: i32,
-}
-
-impl Default for ImuConfig {
-    fn default() -> Self {
-        ImuConfig {
-            i2c_addr: crate::config::CFG_IMU_I2C_ADDR,
-            sample_rate_hz: crate::config::CFG_IMU_SAMPLE_HZ,
-            accel_range_g: crate::config::CFG_IMU_ACCEL_RANGE_G,
-            gyro_range_dps: crate::config::CFG_IMU_GYRO_RANGE_DPS,
-        }
-    }
-}

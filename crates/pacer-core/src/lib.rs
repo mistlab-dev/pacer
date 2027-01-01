@@ -31,7 +31,6 @@ pub mod math_util;
 pub mod mavlink;
 pub mod mag_quality;
 pub mod mag_calib;
-pub mod mixer;
 pub mod motor;
 pub mod optical_flow;
 pub mod params;
@@ -52,11 +51,10 @@ pub use control::{ControlLoop, TickInput, TickOutput};
 pub use filter::{Filter, FilterConfig, FilterType};
 pub use flight_log::{FlightLog, LogEntry, RawImuCapture, RawImuStop, RAW_IMU_CAP, FLIGHT_LOG_CAP};
 pub use flow_gps_arbiter::{
-    FlowGpsArbiter, FlowGpsArbiterConfig, PosSourceKind, FLOW_POS_JUMP_LIMIT_M,
+    FlowGpsArbiter, PosSourceKind, FLOW_POS_JUMP_LIMIT_M,
 };
 pub use gps::{Gps, GpsFix, GpsQualityConfig, HomePoint, LocalPos, local_pos_from_fix};
 pub use gps_boundary::{GpsBoundary, GpsStatus};
-pub use mixer::{FaultAction, Mixer, MotorMix, MOTOR_CH_MAX, QUAD_MOTOR_CH};
 pub use mag_quality::{MagQuality, MagQualityConfig, MagStatus};
 pub use mag_calib::{
     MagCalibFail, MagHardIronCalib, MAG_CALIB_MIN_SAMPLES, MAG_CALIB_MIN_SECONDS,
@@ -71,7 +69,7 @@ pub use optical_flow::{
     FlowFrame, FlowReject, FlowVelocity, OpticalFlowConfig, OpticalFlowIntegrator,
     flow_velocity, frame_is_fresh,
 };
-pub use quad_mixer::{MixerConfig, QuadMixer};
+pub use quad_mixer::{MixerConfig, MixerOutput, QuadMixer, QUAD_NUM_MOTORS};
 pub use remote_fsm::{RemoteCmd, RemoteFsm, RemoteFreshness};
 pub use sensor_input::{SampleStatus, TofBoundary, TofHealthConfig};
 pub use telemetry::{TelemetryData, TELEM_FRAME_SIZE};

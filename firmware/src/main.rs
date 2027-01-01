@@ -56,7 +56,6 @@ use pacer_core::rst_store::{
     RST_CODE_PIN, RST_CODE_POR, RST_CODE_SW, RST_CODE_WWDG, RSTREC_SIZE,
 };
 use pacer_core::params::Params;
-use pacer_core::mixer::Mixer as MixerTrait;
 #[allow(unused_imports)]
 use pacer_core::icm20948::{DelayUs, I2cDev, IcmError, Icm20948};
 #[allow(unused_imports)]
@@ -116,38 +115,37 @@ const BIAS_SECTOR_DUAL: u8 = 0;
 const BIAS_OFFSET_SINGLE: usize = 0x1_E0000; // bank1 末扇区
 const BIAS_SECTOR_SINGLE: u8 = 15;
 
-/// 把当前 IMU 零偏写入 flash 持久化扇区
-/// (扇区擦除期间 hal 内部自旋、无法喂狗, 先临时放宽 IWDG 超时)
-fn bias_flash_save(
+/// 通用记录落盘：擦除指定扇区后写入编码字节。
+/// (扇区擦除期间 hal 内部自旋、无法喂狗, 先临时放宽 IWDG 超时，写完恢复)
+fn flash_save_record(
     bank: &mut stm32h7xx_hal::flash::LockedFlashBank,
     offset: usize,
     sector: u8,
-    rec: &BiasRecord,
+    bytes: &[u8],
 ) -> Result<(), ()> {
     iwdg_slow();
     let r = (|| {
         let mut un = bank.unlocked();
         un.erase_sector(sector).map_err(|_| ())?;
-        un.program(offset, rec.encode().iter()).map_err(|_| ())
+        un.program(offset, bytes.iter()).map_err(|_| ())
     })();
     iwdg_restore();
     r
 }
 
-/// 从 flash 读回零偏记录 (magic/version/CRC 校验, 失败返回 None)
-/// #63：按 v2 的 48 字节读；旧 v1 记录在扇区里只有 36 字节有效、
-/// 后面是擦除态 0xFF，decode 的 v1 分支只看前 36 字节，不受影响。
-fn bias_flash_load(
+/// 通用记录读回：越界返回 None；字节缓冲交给解码函数做
+/// magic/version/CRC 校验，失败由解码侧返回 None。
+fn flash_load_record<const N: usize>(
     bank: &stm32h7xx_hal::flash::LockedFlashBank,
     offset: usize,
-) -> Option<BiasRecord> {
+) -> Option<[u8; N]> {
     let data = bank.read_all();
-    if offset + BIAS_RECORD_SIZE > data.len() {
+    if offset + N > data.len() {
         return None;
     }
-    let mut buf = [0u8; BIAS_RECORD_SIZE];
-    buf.copy_from_slice(&data[offset..offset + BIAS_RECORD_SIZE]);
-    BiasRecord::decode(&buf)
+    let mut buf = [0u8; N];
+    buf.copy_from_slice(&data[offset..offset + N]);
+    Some(buf)
 }
 
 /// #63：按"磁偏置是否有效"构造落盘记录。
@@ -178,38 +176,9 @@ const PARAM_SECTOR_DUAL: u8 = 1;
 const PARAM_OFFSET_SINGLE: usize = 0x1_C0000; // bank1 扇区 14
 const PARAM_SECTOR_SINGLE: u8 = 14;
 
-fn params_flash_save(
-    bank: &mut stm32h7xx_hal::flash::LockedFlashBank,
-    offset: usize,
-    sector: u8,
-    p: &Params,
-) -> Result<(), ()> {
-    iwdg_slow();
-    let r = (|| {
-        let mut un = bank.unlocked();
-        un.erase_sector(sector).map_err(|_| ())?;
-        un.program(offset, p.encode().iter()).map_err(|_| ())
-    })();
-    iwdg_restore();
-    r
-}
-
-fn params_flash_load(
-    bank: &stm32h7xx_hal::flash::LockedFlashBank,
-    offset: usize,
-) -> Option<Params> {
-    let data = bank.read_all();
-    if offset + pacer_core::params::PARAM_RECORD_SIZE > data.len() {
-        return None;
-    }
-    let mut buf = [0u8; pacer_core::params::PARAM_RECORD_SIZE];
-    buf.copy_from_slice(&data[offset..offset + pacer_core::params::PARAM_RECORD_SIZE]);
-    Params::decode(&buf)
-}
-
 /// #25（c-wind 二审）→ #43 验收（c-wind 二审补充）：「落盘基底=已保存
 /// 参数记录，非增益项不写回默认」的逻辑已并入 #[idle] 任务（FlashReq
-/// 各分支：`params_flash_load` 起步 + `copy_gains_from`/`reset_gains_to_`
+/// 各分支：`flash_load_record` 起步 + `copy_gains_from`/`reset_gains_to_`
 /// `defaults`/`set_by_name`）。Flash 擦写不允许发生在 400Hz 控制中断里。
 
 /* ---- #39：复位原因持久化记录 ----
@@ -712,11 +681,6 @@ fn boot_led_fault_loop() -> ! {
     }
 }
 
-/// confirm 改写持久化记录用的原因码：地面确认属软件动作（abnormal=0）
-fn rst_code_prev_confirmed() -> u8 {
-    RST_CODE_SW
-}
-
 /// S1 细阶段号（core::bootlog 定义，固件侧别名——细化启动定位，
 /// 产品审查 2026-12-21：细阶段要写 Flash 启动记录，串口静默时灯语
 /// 也能区分停在哪一小步）
@@ -736,6 +700,15 @@ fn bootlog_stage_detail(stage: u8, line: &str) {
     unsafe { bootlog_append(&rec) };
     unsafe { early_uart_write(line) };
     iwdg_feed();
+}
+
+/// 阶段入场通用写法（不含串口行，供 cli_tx 尚未建立的早期站点使用）：
+/// 推进 BOOT_STAGE + 落盘 StageEnter 记录。rst_code 由调用方传入，
+/// 与各站点原记录里的原因码逐字一致。
+fn stage_enter(stage: u8, rst_code: u8) {
+    BOOT_STAGE.store(stage, Ordering::Relaxed);
+    let rec = bootlog_encode(KIND_STAGE_ENTER, stage, rst_code, 0, &[0; 12]);
+    unsafe { bootlog_append(&rec) };
 }
 
 /// 启动外设自检失败统一处理（产品审查 2026-12-21 新增）：
@@ -1125,14 +1098,9 @@ impl DelayUs for BusyDelay {
     }
 }
 
-impl stm32h7xx_hal::hal::blocking::delay::DelayUs<u8> for BusyDelay {
-    fn delay_us(&mut self, us: u8) {
-        DelayUs::delay_us(self, us as u32)
-    }
-}
-
+#[cfg(feature = "tof_vl53l1x")]
 /// #77：VL53L1X 驱动的 DelayUs（驱动自带 trait，与 embedded-hal 同名
-/// 方法歧义时用完全限定调用）
+/// 方法歧义时用完全限定调用）；仅 ToF feature 启用时编译。
 impl pacer_core::vl53l1x::DelayUs for BusyDelay {
     fn delay_us(&mut self, us: u32) {
         DelayUs::delay_us(self, us)
@@ -1526,12 +1494,9 @@ type FlowDiagState = FlowDiag;
 type FlowDiagState = ();
 
 /// ESC duty 换算 + 4 通道输出宏 (CH1-3 ComplementaryDisabled, CH4 ComplementaryImpossible)
-/// #35：控制输出按 num_motors 报实际通道数，本步仍只写现有 TIM1 四路
-/// （有效通道恒 4）；换六旋翼时扩展这里，不改控制律。
 macro_rules! esc_set {
     ($fl:expr, $fr:expr, $rl:expr, $rr:expr, $motor:expr) => {{
         let unit = $fl.get_max_duty() / 20_000; // 1μs duty
-        debug_assert!($motor.num_motors <= $motor.motors.len());
         $fl.set_duty(unit * power_to_pulse($motor.motors[0]));
         $fr.set_duty(unit * power_to_pulse($motor.motors[1]));
         $rl.set_duty(unit * power_to_pulse($motor.motors[2]));
@@ -1705,13 +1670,9 @@ fn mav_serialize_send<D: MessageData>(
 
 /// #36：维护类串口命令的统一飞行限制判断（一处集中，不再各条自己判）。
 /// scan / reboot / calib / bias 写入 / motor 手动输出只允许在 Disarmed
-/// 执行。返回 Err(false) 表示拒绝（调用方用既有 [ERR] not disarmed 风格提示）。
-fn maintenance_allowed(state: FlightState) -> Result<(), ()> {
-    if state == FlightState::Disarmed {
-        Ok(())
-    } else {
-        Err(())
-    }
+/// 执行。返回 false 表示拒绝（调用方用既有 [ERR] not disarmed 风格提示）。
+fn maintenance_allowed(state: FlightState) -> bool {
+    state == FlightState::Disarmed
 }
 
 /* ---- panic / HardFault 诊断（#45：寄存器级通路）----
@@ -2106,11 +2067,7 @@ mod app {
         early_uart_write("S0 done: early uart+led\r\n");
     }
     // 本次首停阶段记录（S0）落盘；此后每阶段进入各写一条
-    BOOT_STAGE.store(0, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 0, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(0, rst_code);
     // #45 灯语：每次启动早期用 PE1 闪一轮上次停住的阶段（fault 记录用
     // 故障节奏）——串口正常时这是无害的补充信息；串口 0 字节时这是
     // 唯一可见的"停在哪一步"（启动循环卡在同一阶段会重复同样闪烁）。
@@ -2172,11 +2129,7 @@ mod app {
         }};
     }
     let rcc = dp.RCC.constrain();
-    BOOT_STAGE.store(1, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 1, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(1, rst_code);
     early_line!("S1 enter: clock PLL\r\n");
     // S1 细阶段（产品审查 2026-12-21）：不只发串口，同时写入 Flash
     // 启动记录并推进 BOOT_STAGE——串口 0 字节时灯语也能区分停在哪
@@ -2197,11 +2150,7 @@ mod app {
     early_line!("S1 done: clock PLL 256M\r\n");
 
     // ---- DWT ---- (S2)
-    BOOT_STAGE.store(2, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 2, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(2, rst_code);
     early_line!("S2 enter: DWT\r\n");
     let mut dcb = cp.DCB;
     dcb.enable_trace();
@@ -2216,11 +2165,7 @@ mod app {
         .modify(|_, w| w.dbg_iwdg1().set_bit());
 
     // ---- GPIO ---- (S3)
-    BOOT_STAGE.store(3, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 3, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(3, rst_code);
     early_line!("S3 enter: GPIO\r\n");
     let gpiob = dp.GPIOB.split(ccdr.peripheral.GPIOB);
     let gpiod = dp.GPIOD.split(ccdr.peripheral.GPIOD);
@@ -2233,11 +2178,7 @@ mod app {
     early_line!("S3 done: GPIO\r\n");
 
     // ---- USART1 正式: PA9/PA10 @115200 (CLI/调试) ---- (S4)
-    BOOT_STAGE.store(4, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 4, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(4, rst_code);
     early_line!("S4 enter: USART1 CLI\r\n");
     let tx1 = gpioa.pa9.into_alternate::<7>();
     let rx1 = gpioa.pa10.into_alternate::<7>();
@@ -2262,11 +2203,7 @@ mod app {
     cli_tx.write_blocking("S4 done: USART1 CLI @115200\r\nType 'help' for CLI commands\r\n> ");
 
     // ---- USART3: PD8/PD9 @115200 (遥控/无线回传) ---- (S5)
-    BOOT_STAGE.store(5, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 5, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(5, rst_code);
     cli_tx.write_blocking("S5 enter: USART3 remote\r\n");
     let tx3 = gpiod.pd8.into_alternate::<7>();
     let rx3 = gpiod.pd9.into_alternate::<7>();
@@ -2286,11 +2223,7 @@ mod app {
     cli_tx.write_blocking("S5 done: USART3 remote\r\n");
 
     // ---- I2C1 + ICM20948 ---- (S6)
-    BOOT_STAGE.store(6, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 6, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(6, rst_code);
     cli_tx.write_blocking("S6 enter: I2C1+IMU\r\n");
     let scl = gpiob.pb6.into_alternate::<4>().set_open_drain();
     let sda = gpiob.pb7.into_alternate::<4>().set_open_drain();
@@ -2397,11 +2330,7 @@ mod app {
     // 引脚确认后如需硬复位再按确认依据接入可配置常量。
     #[cfg(feature = "tof_vl53l1x")]
     let tof_diag: TofDiag = {
-        BOOT_STAGE.store(17, Ordering::Relaxed);
-        {
-            let rec = bootlog_encode(KIND_STAGE_ENTER, 17, rst_code, 0, &[0; 12]);
-            unsafe { bootlog_append(&rec) };
-        }
+        stage_enter(17, rst_code);
         cli_tx.write_blocking("S12 enter: VL53L1X\r\n");
         let drv = {
             let mut drv = Vl53l1x::new(HalI2c16 { addr7: config::CFG_TOF_I2C_ADDR });
@@ -2579,11 +2508,7 @@ mod app {
     // （扇区 2），三个扇区互不覆盖；#45 启动记录在扇区 3（追加式，
     // early 阶段已直读扫描）。rst_persist 只在 dual-bank 时为 true；
     // 单 bank 下 bank2 不存在，复位/启动记录均无法持久化。
-    BOOT_STAGE.store(7, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 7, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(7, rst_code);
     cli_tx.write_blocking("S7 enter: FLASH split\r\n");
     let (bank1, bank2) = dp.FLASH.split();
     let has_bank2 = bank2.is_some();
@@ -2647,15 +2572,13 @@ mod app {
     }
 
     // ---- IMU 零偏加载 / 上电标定 ---- (S8：阻塞段，静置标定 ~2.5s)
-    BOOT_STAGE.store(8, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 8, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(8, rst_code);
     cli_tx.write_blocking("S8 enter: IMU bias load/calib\r\n");
     // #63：磁偏置有效标志的运行时来源（沿控制拍 local 资源延用）
     let mut mag_bias_valid = false;
-    if let Some(rec) = bias_flash_load(&bias_bank, bias_off) {
+    if let Some(rec) = flash_load_record::<BIAS_RECORD_SIZE>(&bias_bank, bias_off)
+        .and_then(|b| BiasRecord::decode(&b))
+    {
         // 有效记录: 直接加载, 免去上电静置标定
         imu.set_gyro_bias(&rec.gyro);
         imu.set_accel_bias(&rec.accel);
@@ -2696,7 +2619,7 @@ mod app {
             // #63：无有效记录 → 磁偏置标志为 false，落盘用 BiasRecord::new
             // （磁偏置 0、标记无效），避免没做过磁校准的板子被记成有效。
             let rec = build_bias_record(&imu, mag_bias_valid);
-            let _ = bias_flash_save(&mut bias_bank, bias_off, bias_sec, &rec);
+            let _ = flash_save_record(&mut bias_bank, bias_off, bias_sec, &rec.encode());
             cli_tx.write_blocking( "PACER IMU OK\r\nPACER IMU CAL DONE\r\n");
         } else {
             cli_tx.write_blocking("PACER IMU OK\r\nPACER IMU CAL PARTIAL\r\n");
@@ -2725,7 +2648,9 @@ mod app {
     } else {
         (PARAM_OFFSET_SINGLE, PARAM_SECTOR_SINGLE)
     };
-    match params_flash_load(&bias_bank, param_off) {
+    match flash_load_record::<{ pacer_core::params::PARAM_RECORD_SIZE }>(&bias_bank, param_off)
+        .and_then(|b| Params::decode(&b))
+    {
         Some(p) => {
             p.apply_to_attitude(&mut ctrl.att_ctrl);
             // #25（#43 验收修正）：持久化参数里的悬停油门同样要应用
@@ -2743,11 +2668,7 @@ mod app {
     cli_tx.write_blocking("S8 done: IMU bias/params\r\n");
 
     // ---- TIM1 PWM: 联调锁死 1000μs ---- (S9)
-    BOOT_STAGE.store(9, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 9, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(9, rst_code);
     cli_tx.write_blocking("S9 enter: TIM1 PWM\r\n");
     let pwm_pins = (
         gpioa.pa8.into_alternate::<1>(),
@@ -2811,11 +2732,7 @@ mod app {
     );
 
     // ---- ADC1 电池 ---- (S10)
-    BOOT_STAGE.store(10, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 10, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(10, rst_code);
     cli_tx.write_blocking("S10 enter: ADC1 battery\r\n");
     // PA5 保持模拟输入态（引脚配置一次即可；采样走 BatAdc 寄存器级
     // 静态函数，句柄不需要进 Local——原来 bat_pin 传进控制拍是为
@@ -2929,11 +2846,7 @@ mod app {
     };
 
     // ---- TIM2: 400Hz 控制节拍中断 (替代忙等主循环) ---- (S11)
-    BOOT_STAGE.store(11, Ordering::Relaxed);
-    {
-        let rec = bootlog_encode(KIND_STAGE_ENTER, 11, rst_code, 0, &[0; 12]);
-        unsafe { bootlog_append(&rec) };
-    }
+    stage_enter(11, rst_code);
     cli_tx.write_blocking("S11 enter: TIM2/RTIC\r\n");
     cli_tx.write_blocking("S11 tim2 timer 400Hz\r\n");
     let mut tim2 = dp.TIM2.timer(
@@ -3505,7 +3418,7 @@ mod app {
                             // 拍），Flash 扇区擦写移交给低优先级 worker——
                             // 擦除 ~1s 自旋不能发生在 400Hz 中断里。落盘
                             // 只能未解锁（地面），飞行中拒绝。
-                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                            if !maintenance_allowed(ctrl.flight.state) {
                                 cli_tx.push_str("\r\n[ERR] not disarmed (pid changes only on ground)\r\n> ");
                             } else {
                             // #25：串口改参数必须经参数表上下限，不再直接
@@ -3656,7 +3569,7 @@ mod app {
                             // 不影响飞行控制。
                             match action {
                                 ImuLogAction::Start(sec) => {
-                                    if maintenance_allowed(ctrl.flight.state).is_err() {
+                                    if !maintenance_allowed(ctrl.flight.state) {
                                         cli_tx.push_str("\r\n[ERR] not disarmed (imu capture only on ground)\r\n> ");
                                     } else if imu_capture.active() {
                                         cli_tx.push_str("\r\n[ERR] imulog already capturing\r\n> ");
@@ -3802,7 +3715,7 @@ mod app {
                         Some(CliCmd::ResetPid) => {
                             // #43 验收修正：同 set pid——内存复位立即生效，
                             // Flash 擦写移交低优先级 worker；只能未解锁（地面）。
-                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                            if !maintenance_allowed(ctrl.flight.state) {
                                 cli_tx.push_str("\r\n[ERR] not disarmed (pid changes only on ground)\r\n> ");
                             } else {
                             // 默认值统一从参数表取（rate + angle 两环都复位），
@@ -3846,7 +3759,7 @@ mod app {
                         Some(CliCmd::Motor { ch, power }) => {
                             if let Some(ch) = ch {
                                 // 单/全通道手动输出 (#36：仅 Disarmed 下允许, 走集中判断)
-                                if maintenance_allowed(ctrl.flight.state).is_ok() {
+                                if maintenance_allowed(ctrl.flight.state) {
                                     let pulse = power_to_pulse(power);
                                     let unit = ch_fl.get_max_duty() / 20_000;
                                     match ch {
@@ -3969,7 +3882,7 @@ mod app {
                         Some(CliCmd::Reboot) => {
                             // #36：reboot 与 calib/bias/scan 同一限制——
                             // 飞行中误发会立刻复位、电机回 1000μs
-                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                            if !maintenance_allowed(ctrl.flight.state) {
                                 cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                             } else {
                                 cli_tx.push_str("\r\n[OK] rebooting...\r\n");
@@ -3983,7 +3896,7 @@ mod app {
                             // 磁力计 master 链路现场诊断（只读配置 + 触发一次
                             // SLV4 读），仅 Disarmed；输出每个 MST_CTRL 变体的
                             // USER_CTRL / 逐毫秒 MST_STATUS / EXT_SENS_DATA[0]
-                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                            if !maintenance_allowed(ctrl.flight.state) {
                                 cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                             } else {
                                 match imu.magtest(&mut *delay) {
@@ -4027,7 +3940,7 @@ mod app {
                         Some(CliCmd::Scan) => {
                             // #36：scan 只允许 Disarmed（长时间占用 IMU 所在
                             // 的 I2C 总线，跑在控制中断里）
-                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                            if !maintenance_allowed(ctrl.flight.state) {
                                 cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                             } else {
                             // I2C 总线扫描: 0x08~0x77 逐地址探测
@@ -4074,7 +3987,7 @@ mod app {
                                     cli_tx.push_str(s.as_str());
                                 }
                                 (Some(bs), Some(ax)) => {
-                                    if maintenance_allowed(ctrl.flight.state).is_err() {
+                                    if !maintenance_allowed(ctrl.flight.state) {
                                         // #36：统一走集中判断（写 flash 期间控制环阻塞 ~1s, 仅地面允许）
                                         cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                                     } else {
@@ -4105,7 +4018,7 @@ mod app {
                                     // 把"磁偏置无效"改成有效，也避免抹掉有效磁偏置）
                                     let rec = build_bias_record(&imu, mag_bias_valid);
                                     let sv = ctx.shared.bias_bank.lock(|b| {
-                                        b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
+                                        b.as_mut().map(|bank| flash_save_record(bank, *bias_off_ref, *bias_sec_ref, &rec.encode()).is_ok()).unwrap_or(false)
                                     });
                                     let mut s = String::<80>::new();
                                     let _ = write!(s, "\r\n[OK] {} bias set{}\r\n> ", label,
@@ -4118,7 +4031,7 @@ mod app {
                         Some(CliCmd::Calib { sensor }) => {
                             if !imu_ok {
                                 cli_tx.push_str("\r\n[ERR] no IMU\r\n> ");
-                            } else if maintenance_allowed(ctrl.flight.state).is_err() {
+                            } else if !maintenance_allowed(ctrl.flight.state) {
                                 // #36：统一走集中判断（阻塞标定 + flash 擦除会把 400Hz 控制环冻结数秒, 仅地面允许）
                                 cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                             } else {
@@ -4142,7 +4055,7 @@ mod app {
                                         // 时保持无效（不会凭空变成有效）
                                         let rec = build_bias_record(&imu, mag_bias_valid);
                                         let sv = ctx.shared.bias_bank.lock(|b| {
-                                            b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
+                                            b.as_mut().map(|bank| flash_save_record(bank, *bias_off_ref, *bias_sec_ref, &rec.encode()).is_ok()).unwrap_or(false)
                                         });
                                         // 零偏变了，加速度创新门可能把旧姿态锁住；
                                         // 用新读数重新对准滤波器。
@@ -4169,7 +4082,7 @@ mod app {
                         Some(CliCmd::BiasMagReset) => {
                             // #63：bias mag reset — 清除磁偏置（置 0、标记
                             // 无效）并保存；保存记录保留当前 gyro/accel 零偏
-                            if maintenance_allowed(ctrl.flight.state).is_err() {
+                            if !maintenance_allowed(ctrl.flight.state) {
                                 cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                             } else {
                                 imu.set_mag_offset(&pacer_core::imu_types::Vec3::ZERO);
@@ -4181,7 +4094,7 @@ mod app {
                                     imu.accel_bias(),
                                 );
                                 let sv = ctx.shared.bias_bank.lock(|b| {
-                                    b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
+                                    b.as_mut().map(|bank| flash_save_record(bank, *bias_off_ref, *bias_sec_ref, &rec.encode()).is_ok()).unwrap_or(false)
                                 });
                                 let mut s = String::<80>::new();
                                 let _ = write!(s, "\r\n[OK] mag bias cleared{}\r\n> ",
@@ -4195,7 +4108,7 @@ mod app {
                             // maintenance_allowed() 门控
                             match action {
                                 cli::MagCalibAction::Start => {
-                                    if maintenance_allowed(ctrl.flight.state).is_err() {
+                                    if !maintenance_allowed(ctrl.flight.state) {
                                         cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                                     } else if !imu_ok {
                                         cli_tx.push_str("\r\n[ERR] no IMU\r\n> ");
@@ -4212,7 +4125,7 @@ mod app {
                                     // #63 复验阻塞项：先判门控再 take()——解锁前
                                     // 拒绝时必须保留采集状态与已累计样本，不能把
                                     // mag_calib 取走丢弃
-                                    if maintenance_allowed(ctrl.flight.state).is_err() {
+                                    if !maintenance_allowed(ctrl.flight.state) {
                                         cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                                     } else {
                                         match mag_calib.take() {
@@ -4249,7 +4162,7 @@ mod app {
                                                     mag_bias_valid = true;
                                                     let rec = build_bias_record(&imu, mag_bias_valid);
                                                     let sv = ctx.shared.bias_bank.lock(|b| {
-                                                        b.as_mut().map(|bank| bias_flash_save(bank, *bias_off_ref, *bias_sec_ref, &rec).is_ok()).unwrap_or(false)
+                                                        b.as_mut().map(|bank| flash_save_record(bank, *bias_off_ref, *bias_sec_ref, &rec.encode()).is_ok()).unwrap_or(false)
                                                     });
                                                     let mut s = String::<96>::new();
                                                     let _ = write!(
@@ -4304,7 +4217,7 @@ mod app {
                                     // 已改、落盘被拒、下次上电回退；③落盘
                                     // 异步移交 worker，此处只回 pending，
                                     // 最终结果以 flash_done 播报为准。
-                                    if maintenance_allowed(ctrl.flight.state).is_err() {
+                                    if !maintenance_allowed(ctrl.flight.state) {
                                         cli_tx.push_str("\r\n[ERR] not disarmed\r\n> ");
                                     } else if !(pacer_core::config::CFG_HOVER_THROTTLE_MIN
                                         ..=pacer_core::config::CFG_HOVER_THROTTLE_MAX)
@@ -5279,53 +5192,38 @@ mod app {
                 Some(r) => r,
                 None => { continue; }
             };
+            // 一次取 bias_bank / param_off / param_sec 三把锁：load 基底记录
+            // → 套用闭包变异 → 落盘；闭包返回 false 则不写扇区。锁顺序与原实现一致。
+            let mut with_params = |mutate: &mut dyn FnMut(&mut Params) -> bool| -> bool {
+                ctx.shared.bias_bank.lock(|b| {
+                    ctx.shared.param_off.lock(|off| {
+                        ctx.shared.param_sec.lock(|sec| {
+                            b.as_mut()
+                                .map(|bank| {
+                                    let mut p =
+                                        flash_load_record::<{ pacer_core::params::PARAM_RECORD_SIZE }>(bank, *off)
+                                            .and_then(|b| Params::decode(&b))
+                                            .unwrap_or_else(Params::defaults);
+                                    if !mutate(&mut p) {
+                                        return false;
+                                    }
+                                    flash_save_record(bank, *off, *sec, &p.encode()).is_ok()
+                                })
+                                .unwrap_or(false)
+                        })
+                    })
+                })
+            };
             let ok = match req {
-                FlashReq::SaveGains(snap) => {
-                    // 基底=已保存记录（读不到才用默认），覆盖增益快照——
-                    // hover_thr 等非增益项保留已保存值。bias_bank 与参数位置
-                    // 同圈 lock 取用（RTIC 单核优先级锁，无并发冲突）。
-                    ctx.shared.bias_bank.lock(|b| {
-                        ctx.shared.param_off.lock(|off| {
-                            ctx.shared.param_sec.lock(|sec| {
-                                b.as_mut().map(|bank| {
-                                    let mut p = params_flash_load(bank, *off)
-                                        .unwrap_or_else(Params::defaults);
-                                    p.copy_gains_from(&snap);
-                                    params_flash_save(bank, *off, *sec, &p).is_ok()
-                                }).unwrap_or(false)
-                            })
-                        })
-                    })
-                }
-                FlashReq::ResetGains => {
-                    ctx.shared.bias_bank.lock(|b| {
-                        ctx.shared.param_off.lock(|off| {
-                            ctx.shared.param_sec.lock(|sec| {
-                                b.as_mut().map(|bank| {
-                                    let mut p = params_flash_load(bank, *off)
-                                        .unwrap_or_else(Params::defaults);
-                                    p.reset_gains_to_defaults();
-                                    params_flash_save(bank, *off, *sec, &p).is_ok()
-                                }).unwrap_or(false)
-                            })
-                        })
-                    })
-                }
-                FlashReq::SetHoverThr(value) => {
-                    ctx.shared.bias_bank.lock(|b| {
-                        ctx.shared.param_off.lock(|off| {
-                            ctx.shared.param_sec.lock(|sec| {
-                                b.as_mut().map(|bank| {
-                                    let mut p = params_flash_load(bank, *off)
-                                        .unwrap_or_else(Params::defaults);
-                                    let set_ok = p.set_by_name("thr.hover", value).is_ok();
-                                    if !set_ok { return false; }
-                                    params_flash_save(bank, *off, *sec, &p).is_ok()
-                                }).unwrap_or(false)
-                            })
-                        })
-                    })
-                }
+                FlashReq::SaveGains(snap) => with_params(&mut |p| {
+                    p.copy_gains_from(&snap);
+                    true
+                }),
+                FlashReq::ResetGains => with_params(&mut |p| {
+                    p.reset_gains_to_defaults();
+                    true
+                }),
+                FlashReq::SetHoverThr(value) => with_params(&mut |p| p.set_by_name("thr.hover", value).is_ok()),
                 FlashReq::ConfirmReset => {
                     // 复位记录改写为"已确认"（abnormal=0）。记录在 bank2
                     // 扇区 2（issue #45 更正：不能放 bank1 程序区）。单 bank
@@ -5344,7 +5242,7 @@ mod app {
                                     let e = un.erase_sector(RST_SECTOR_DUAL);
                                     let p = un.program(
                                         RST_OFFSET_DUAL,
-                                        rst_encode(rst_code_prev_confirmed(), false).iter(),
+                                        rst_encode(RST_CODE_SW, false).iter(),
                                     );
                                     e.is_ok() && p.is_ok()
                                 };

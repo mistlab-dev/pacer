@@ -18,9 +18,6 @@ pub const RST_CODE_WWDG: u8 = 4;
 pub const RST_CODE_IWDG: u8 = 5;
 pub const RST_CODE_OTHER: u8 = 6;
 
-/// confirm 改写持久化记录用的原因码：地面确认属软件动作（abnormal=0）
-pub const RST_CODE_CONFIRMED: u8 = RST_CODE_SW;
-
 use crate::bias_store::crc32;
 
 /// 编码一条复位记录
@@ -136,9 +133,10 @@ mod tests {
     fn confirm_clears_lock_then_record_updates() {
         // 异常落盘（前置）
         let _ = rst_next_record(None, RST_CODE_IWDG, true);
-        // confirm：地面显式动作，无条件改写为已确认（固件 idle 直接 encode）
-        let rec = rst_encode(RST_CODE_CONFIRMED, false);
-        assert_eq!(rst_decode(&rec), Some((RST_CODE_CONFIRMED, false)));
+        // confirm：地面显式动作，无条件改写为已确认（固件 idle 直接 encode）；
+        // 确认属软件动作，原因码复用 RST_CODE_SW（数值不变）。
+        let rec = rst_encode(RST_CODE_SW, false);
+        assert_eq!(rst_decode(&rec), Some((RST_CODE_SW, false)));
         // 之后正常上电：正常更新（不再保留旧记录）
         let prev = rst_decode(&rec);
         let rec = rst_next_record(prev, RST_CODE_PIN, false);

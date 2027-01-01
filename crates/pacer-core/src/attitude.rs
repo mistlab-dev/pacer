@@ -15,18 +15,6 @@ pub enum AttMode {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct AttitudeDebug {
-    pub roll: f32,
-    pub pitch: f32,
-    pub roll_rate: f32,
-    pub pitch_rate: f32,
-    pub yaw_rate: f32,
-    pub roll_target: f32,
-    pub pitch_target: f32,
-    pub yaw_target: f32,
-}
-
-#[derive(Debug, Clone, Default)]
 pub struct AttitudeOutput {
     pub throttle: f32,
     pub roll: f32,
@@ -56,7 +44,6 @@ pub struct AttitudeCtrl {
     /// 陀螺低通状态
     gyro_lp: [f32; 3],
     pub output: AttitudeOutput,
-    pub debug: AttitudeDebug,
 }
 
 impl Default for AttitudeCtrl {
@@ -113,16 +100,11 @@ impl AttitudeCtrl {
             gyro_tau: 0.004,
             gyro_lp: [0.0; 3],
             output: AttitudeOutput::default(),
-            debug: AttitudeDebug::default(),
         }
     }
 
     pub fn mode(&self) -> AttMode {
         self.mode
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     /// 对应 C `attitude_update`
@@ -175,17 +157,6 @@ impl AttitudeCtrl {
             yaw: clampf(yaw_out, -1.0, 1.0),
         };
 
-        self.debug = AttitudeDebug {
-            roll: att.roll,
-            pitch: att.pitch,
-            roll_rate,
-            pitch_rate,
-            yaw_rate,
-            roll_target: self.target_roll,
-            pitch_target: self.target_pitch,
-            yaw_target: target_yaw_rate,
-        };
-
         &self.output
     }
 
@@ -235,18 +206,6 @@ impl AttitudeCtrl {
             self.output = AttitudeOutput::default();
         }
         self.enabled = on;
-    }
-
-    /// 对应 C `attitude_set_rate_gains`
-    pub fn set_rate_gains(
-        &mut self,
-        roll: (f32, f32, f32),
-        pitch: (f32, f32, f32),
-        yaw: (f32, f32, f32),
-    ) {
-        self.pid_roll_rate.set_gains(roll.0, roll.1, roll.2);
-        self.pid_pitch_rate.set_gains(pitch.0, pitch.1, pitch.2);
-        self.pid_yaw_rate.set_gains(yaw.0, yaw.1, yaw.2);
     }
 
     /// 单轴单参数读取 (CLI set/pid 查询用)。返回 Some((kp, ki, kd))。

@@ -95,6 +95,15 @@ impl QuadMixer {
         self.enabled
     }
 
+    /// 悬停油门参考（CLI 可调）
+    pub fn hover_throttle(&self) -> f32 {
+        self.cfg.throttle_hover
+    }
+
+    pub fn set_hover_throttle(&mut self, v: f32) {
+        self.cfg.throttle_hover = v;
+    }
+
     /// 对应 C `quad_mixer_update`
     pub fn update(&self, throttle: f32, roll: f32, pitch: f32, yaw: f32) -> MixerOutput {
         let mut out = MixerOutput::default();
@@ -223,49 +232,6 @@ impl QuadMixer {
         out.motor = m;
 
         out
-    }
-}
-
-/* ---- #35：四旋翼分配实现接入机型无关的分配层接口 ----
- * 控制层经 crate::mixer::Mixer trait 调用，不再直接依赖 QuadMixer。
- * mix() 与 update() 数学完全一致，行为不变。 */
-impl crate::mixer::Mixer for QuadMixer {
-    fn mix(&self, throttle: f32, roll: f32, pitch: f32, yaw: f32) -> crate::mixer::MotorMix {
-        let q = self.update(throttle, roll, pitch, yaw);
-        let mut out = crate::mixer::MotorMix {
-            motor: [0.0; crate::mixer::MOTOR_CH_MAX],
-            num_channels: crate::mixer::QUAD_MOTOR_CH,
-        };
-        out.motor[..crate::mixer::QUAD_MOTOR_CH].copy_from_slice(&q.motor);
-        out
-    }
-    fn arm(&mut self) {
-        QuadMixer::arm(self)
-    }
-    fn disarm(&mut self) {
-        QuadMixer::disarm(self)
-    }
-    fn stop(&mut self) {
-        QuadMixer::stop(self)
-    }
-    fn is_armed(&self) -> bool {
-        QuadMixer::is_armed(self)
-    }
-    fn is_enabled(&self) -> bool {
-        QuadMixer::is_enabled(self)
-    }
-    fn num_channels(&self) -> usize {
-        QUAD_NUM_MOTORS
-    }
-    fn hover_throttle(&self) -> f32 {
-        self.cfg.throttle_hover
-    }
-    fn set_hover_throttle(&mut self, v: f32) {
-        self.cfg.throttle_hover = v;
-    }
-    /// #38：当前四旋翼故障动作 = 全部停桨（行为不变）
-    fn fault_action(&self) -> crate::mixer::FaultAction {
-        crate::mixer::FaultAction::StopAllMotors
     }
 }
 

@@ -208,7 +208,6 @@ fn legacy_config() -> FilterConfig {
         mag_dip_gate_deg: 0.0,
         kf_mag_rate_gate_dps: 0.0,
         kf_mag_gyro_drift_deg: 0.0,
-        kf_mag_align_drift_deg: 0.0,
         kf_mag_inject_max_rad: 0.3,
         kf_mag_horiz_min2: 1e-4,
         ..FilterConfig::default()
