@@ -438,8 +438,8 @@ pub const CFG_BATTERY_SAMPLE_HZ: u32 = 10;
 
 /* ==================== LED ==================== */
 
-/// PE1 = 4*16+1
-pub const CFG_LED_PIN: u8 = 65;
+/// PG7 = 6*16+7（#97：板载 LED 已从 PE1 改到 PG7，见 docs/pin-map.md）
+pub const CFG_LED_PIN: u8 = 103;
 
 #[cfg(test)]
 mod tests {

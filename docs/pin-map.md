@@ -153,7 +153,7 @@
 | 17 | PE3 | 空闲 | — |
 | 18 | PE4 | 板载 | 摄像头 FPC `DCMI_D4` |
 | 19 | PB8 | 空闲 | I2C1_SCL(U10)/I2C4_SCL(AF6)/UART4_RX(AF8) 备选，未分配 |
-| 20 | PE2 | **固件占用** | PMW3901 软件 CS（GPIO 输出）；仅 `flow_pmw3901` feature 启用 |
+| 20 | PE2 | **固件占用** | PMW3901 软件 CS（GPIO 输出）；仅 `flow_pmw3901` feature 启用；**占位引脚，上板前确认** |
 | 21 | PE0 | 空闲 | UART8_RX(AF8) 备选，未分配 |
 | 22 | PB9 | 空闲 | I2C1_SDA/I2C4_SDA/UART4_TX 备选，未分配 |
 | 23 | PB7 | **固件占用** | I2C1_SDA，AF4 开漏，IMU/ToF |
