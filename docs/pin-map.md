@@ -39,7 +39,7 @@
 | PB3 | U10-27 | PMW3901 SPI1_SCK | AF5 | 仅 `flow_pmw3901` feature 启用；当前为占位引脚，上板前确认 |
 | PB4 | U10-28 | PMW3901 SPI1_MISO | AF5 | 仅 `flow_pmw3901` feature 启用；当前为占位引脚，上板前确认 |
 | PB5 | U10-25 | PMW3901 SPI1_MOSI | AF5 | 仅 `flow_pmw3901` feature 启用；当前为占位引脚，上板前确认 |
-| PE2 | U10-20 | PMW3901 片选 CS | GPIO 推挽输出 | 软件 CS，默认拉高；仅 `flow_pmw3901` feature 启用 |
+| PE2 | U10-20 | PMW3901 片选 CS | GPIO 推挽输出 | 软件 CS，默认拉高；仅 `flow_pmw3901` feature 启用；当前为占位引脚，上板前确认 |
 | PA13 | H1（不在 U9/U10 排针上） | SWDIO | 调试保留 | 应用代码不重配 |
 | PA14 | H1（不在 U9/U10 排针上） | SWCLK | 调试保留 | 应用代码不重配 |
 
